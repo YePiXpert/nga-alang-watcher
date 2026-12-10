@@ -8,7 +8,7 @@ set -euo pipefail
 #
 # 也支持环境变量免交互部署：
 #   WEB_PORT=8765 WEB_PASSWORD='your_password' NGA_UID='123456' NGA_CID='xxx' \
-#   BARK_URL='https://api.day.app/xxx' SERVERCHAN_SENDKEY='SCTxxx' \
+#   BARK_URL='https://api.day.app/xxx' SERVERCHAN_SENDKEY='scx-1024-xxx' \
 #   curl -fsSL https://raw.githubusercontent.com/YePiXpert/nga-alang-watcher/main/deploy/install.sh | sudo -E bash
 
 REPO_SLUG="${REPO_SLUG:-YePiXpert/nga-alang-watcher}"
@@ -130,7 +130,7 @@ if [[ "${IS_UPGRADE}" == "0" ]]; then
     prompt_input "Bark 推送 URL（例如 https://api.day.app/你的Key，可留空）: " BARK_URL_IN 0
   fi
   if [[ -z "${SERVERCHAN_KEY_IN}" ]]; then
-    prompt_input "Server酱 SendKey（支持 SCT... 与 Server酱³ sctp...，可留空）: " SERVERCHAN_KEY_IN 0
+    prompt_input "Server酱·Max / SC3 / Turbo SendKey（如 scx-uid-token，可留空）: " SERVERCHAN_KEY_IN 0
   fi
 else
   echo ">>> 检测到已有配置文件 ${APP_DIR}/config.json，将无损保留你的账号与推送配置并补齐新版本默认项。"

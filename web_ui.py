@@ -794,7 +794,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <!-- Tab 3: 手机推送 -->
     <div id="panel-push" class="panel card">
-      <p class="hint" style="margin-top:0;">填哪个渠道就推哪个，留空自动关闭。推荐 <strong>Bark + Server酱</strong> 双通道（支持 Server酱 Turbo <code>SCT...</code> 与 Server酱³ <code>sctp...</code>），也兼容飞书 / 钉钉 / 企业微信 / PushPlus。</p>
+      <p class="hint" style="margin-top:0;">填哪个渠道就推哪个，留空自动关闭。推荐 <strong>Bark + Server酱·Max</strong> 双通道（自动识别 Max <code>scx-...</code>、Server酱³ <code>sctp...</code> 与 Turbo <code>SCT...</code>），也兼容飞书 / 钉钉 / 企业微信 / PushPlus。</p>
       <div class="grid">
         <div>
           <label>iPhone Bark URL（推荐）</label>
@@ -805,8 +805,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <input id="cfgBarkSound" type="text" placeholder="留空使用系统默认，重点消息自动穿透专注模式" />
         </div>
         <div>
-          <label>Server酱 SendKey 或推送 URL（支持 Turbo 与 Server酱³）</label>
-          <input id="cfgServerchan" type="text" placeholder="填入 SCT... / sctp... 或完整推送 URL" />
+          <label>Server酱·Max / SC3 / Turbo SendKey（或推送 URL）</label>
+          <input id="cfgServerchan" type="text" placeholder="填入 scx-uid-token（Max）/ sctp... / SCT... 或完整 URL" />
         </div>
         <div>
           <label>微信 PushPlus Token（选填）</label>

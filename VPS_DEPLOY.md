@@ -24,7 +24,7 @@ curl -fsSL https://raw.githubusercontent.com/YePiXpert/nga-alang-watcher/main/de
 WEB_PORT=8765 WEB_PASSWORD='你的强密码' \
 NGA_UID='你的UID' NGA_CID='你的CID' \
 BARK_URL='https://api.day.app/你的Key' \
-SERVERCHAN_SENDKEY='你的SCT或sctpKey' \
+SERVERCHAN_SENDKEY='scx-你的UID-你的Token' \
 curl -fsSL https://raw.githubusercontent.com/YePiXpert/nga-alang-watcher/main/deploy/install.sh | sudo -E bash
 ```
 
@@ -39,7 +39,7 @@ curl -fsSL https://raw.githubusercontent.com/YePiXpert/nga-alang-watcher/main/de
 2. 手机或电脑浏览器打开：`http://你的VPS公网IP:8765`，输入安装完成时打印的密码即可登录。
 3. 首次验收顺序：
    - 先点 **「👀 查看最新 5 条」**（或在 SSH 运行 `nga-watcher test`），确认 VPS 机房 IP 可正常访问 NGA 无 403/校验；
-   - 切到 **「手机推送渠道」** 填入 **Bark URL** 与 **Server酱 SendKey**（支持 `SCT...` 与 Server酱³ `sctp...`），点 **「💾 保存并发送测试推送」**；
+   - 切到 **「手机推送渠道」** 填入 **Bark URL** 与 **Server酱·Max SendKey**（支持 `scx-<uid>-<token>`、Server酱³ `sctp...` 与 Turbo `SCT...`），点 **「💾 保存并发送测试推送」**；
    - 点 **「▶ 启动高频监控」**（配置好 Cookie 后服务重启也会自动拉起）。
 
 > **重要提醒**：切到 VPS 后请关闭本地电脑桌面版监控（或关掉本地版的 Bark/Server酱），避免同一条发言手机重复推送两遍。

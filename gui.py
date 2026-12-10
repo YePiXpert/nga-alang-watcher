@@ -273,7 +273,7 @@ class NgaWatcherApp:
         push_fields = [
             ("iPhone Bark URL：", self.var_bark, "飞书 Webhook：", self.var_feishu),
             ("钉钉 Webhook（关键词填 阿狼）：", self.var_dingtalk, "企业微信 Webhook：", self.var_wecom),
-            ("微信 PushPlus Token：", self.var_pushplus, "微信 Server酱 SendKey：", self.var_serverchan),
+            ("微信 PushPlus Token：", self.var_pushplus, "Server酱 Max/Turbo Key：", self.var_serverchan),
         ]
         for r_idx, (l1, v1, l2, v2) in enumerate(push_fields):
             ttk.Label(tab_push, text=l1).grid(row=r_idx, column=0, sticky=tk.W, pady=3, padx=(0, 4))

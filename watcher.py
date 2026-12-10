@@ -1325,33 +1325,28 @@ def send_notifications(
     serverchan_key = str(notify_cfg.get("serverchan_sendkey", "")).strip()
     if serverchan_key:
         try:
-            sc_url = build_serverchan_url(serverchan_key)
             sc_desp = body.replace("\n", "  \n")
             if image_url:
                 sc_desp += f"\n\n![附件图片]({image_url})"
             short_preview = re.sub(r"\s+", " ", body).strip()[:64]
-            sc_payload: dict[str, str] = {
-                "title": title[:32],
-                "desp": sc_desp,
-                "short": short_preview,
-            }
-            if level == "timeSensitive":
-                sc_payload["tags"] = "重点|NGA"
-            else:
-                sc_payload["tags"] = "NGA"
-            form = urllib_parse.urlencode(sc_payload).encode("utf-8")
-            req = urllib_request.Request(
-                sc_url,
-                data=form,
-                headers={"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"},
-                method="POST",
+            sc_tags = "重点|NGA" if level == "timeSensitive" else "NGA"
+            sc_url, sc_data, sc_headers = build_serverchan_request(
+                serverchan_key,
+                title=title,
+                desp=sc_desp,
+                short=short_preview,
+                tags=sc_tags,
             )
+            req = urllib_request.Request(sc_url, data=sc_data, headers=sc_headers, method="POST")
             with urllib_request.urlopen(req, timeout=10) as resp:
                 resp_raw = resp.read().decode("utf-8", errors="replace")
             try:
                 resp_json = json.loads(resp_raw)
-                if isinstance(resp_json, dict) and resp_json.get("code") not in (None, 0):
-                    raise RuntimeError(f"API 返回错误 code={resp_json.get('code')}: {resp_json.get('message', '')}")
+                if isinstance(resp_json, dict):
+                    if resp_json.get("ok") is False:
+                        raise RuntimeError(f"API 返回失败: {resp_json.get('error') or resp_json.get('message') or resp_raw[:120]}")
+                    if resp_json.get("code") not in (None, 0):
+                        raise RuntimeError(f"API 返回错误 code={resp_json.get('code')}: {resp_json.get('message', '')}")
             except json.JSONDecodeError:
                 pass
             sent.append("serverchan")
@@ -1362,15 +1357,66 @@ def send_notifications(
 
 
 def build_serverchan_url(key_or_url: str) -> str:
-    """自动识别 Server酱 Turbo (SCT...)、Server酱³ (sctp{uid}t...) 或完整推送 URL。"""
+    """自动识别 Server酱·Max (scx-<uid>-<token>)、Server酱³ (sctp<uid>t...)、Turbo (SCT...) 或完整 URL。"""
     s = (key_or_url or "").strip()
     if s.startswith(("http://", "https://")):
         return s
+    m_max = re.match(r"^scx-(\d+)-", s)
+    if m_max:
+        uid = m_max.group(1)
+        return f"https://{uid}.max.ft07.com/v1/send"
     m_v3 = re.match(r"^sctp(\d+)t", s, flags=re.IGNORECASE)
     if m_v3:
         uid = m_v3.group(1)
         return f"https://{uid}.push.ft07.com/send/{urllib_parse.quote(s)}.send"
     return f"https://sctapi.ftqq.com/{urllib_parse.quote(s)}.send"
+
+
+def build_serverchan_request(
+    key_or_url: str,
+    title: str,
+    desp: str,
+    short: str = "",
+    tags: str = "NGA",
+) -> tuple[str, bytes, dict[str, str]]:
+    """根据 SendKey 类型构造对应的 Server酱 HTTP POST 请求 (url, body_bytes, headers)。"""
+    s = (key_or_url or "").strip()
+    sc_url = build_serverchan_url(s)
+
+    # 1. Server酱·Max (scx-<uid>-<token> 或 *.max.ft07.com URL) -> JSON + Bearer 鉴权
+    is_max_key = bool(re.match(r"^scx-(\d+)-", s))
+    is_max_url = ".max.ft07.com" in sc_url.lower()
+    if is_max_key or is_max_url:
+        payload: dict[str, str] = {
+            "title": title[:64],
+            "desp": desp,
+            "short": short,
+            "tags": tags,
+        }
+        headers = {"Content-Type": "application/json; charset=utf-8"}
+        if is_max_key:
+            headers["Authorization"] = f"Bearer {s}"
+        return sc_url, json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers
+
+    # 2. Server酱³ (sctp<uid>t...) -> JSON
+    if re.match(r"^sctp(\d+)t", s, flags=re.IGNORECASE) or ".push.ft07.com" in sc_url.lower():
+        payload = {
+            "title": title[:64],
+            "desp": desp,
+            "short": short,
+            "tags": tags,
+        }
+        headers = {"Content-Type": "application/json; charset=utf-8"}
+        return sc_url, json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers
+
+    # 3. Server酱·Turbo (SCT...) -> 经典表单 POST
+    form_payload = {
+        "title": title[:32],
+        "desp": desp,
+        "short": short,
+    }
+    headers = {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"}
+    return sc_url, urllib_parse.urlencode(form_payload).encode("utf-8"), headers
 
 
 def append_markdown_archive(archive_path: Path, posts: list[NgaPost]) -> None:

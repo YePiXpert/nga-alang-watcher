@@ -6,9 +6,9 @@
 
 - **交易时段高频 + 连发爆发跟盯**：A 股交易时段（周一至周五 `09:15–11:35`、`12:55–15:30`）默认 `18–28s` 轮询；捕获新发言后 3 分钟内自动切入 `10–15s` 爆发跟盯；非交易时段与周末自动降频至 `5–10 分钟`（不漏周末复盘）。
 - **卡审乱序不漏帖 & 原楼编辑检测**：通过 `baseline_pid + seen_pids` 杜绝 NGA 审核延迟放行导致的漏帖；记录最近发言内容指纹，原楼二次补充编辑自动补推 `[补充编辑]`。
-- **Bark + Server酱 双强推送**：
+- **Bark + Server酱·Max 双强推送**：
   - **Bark**：命中重点操作词（如 `加仓/减仓/清仓/止损/二买/170/半导体/放量/跳水`）自动走 `timeSensitive` 穿透专注模式，支持自定义重点铃声；自动提取 `img.nga.cn` 图片直链在锁屏通知直接看图。
-  - **Server酱**：同时自动兼容 **Server酱 Turbo（`SCT...`）** 与 **Server酱³（`sctp...`）** 以及完整推送 URL，Markdown 排版并内嵌原帖图片。
+  - **Server酱·Max / SC3 / Turbo 全兼容**：自动识别 **Server酱·Max（`scx-<uid>-<token>`，走官方专属域名 `/v1/send` + Bearer 鉴权）**、**Server酱³（`sctp...`）** 与 **Server酱·Turbo（`SCT...`）**，Markdown 排版并内嵌原帖图片。
   - 同时兼容飞书、钉钉、企业微信、PushPlus 与 Windows 桌面弹窗。
 - **盘面发言附带实时行情**：推送 `[盘面]` 发言时自动附带一行 `科创50 / 588170 / 两市成交额`（代码可自定义，超快不阻塞主流程）。
 - **防轰炸与高可用**：单次积压 ≥3 条自动合并摘要推送；网络/SSL 抖动前两次 `6s/12s` 快重试（交易时段退避上限 `90s`），连续异常 ≥3 次发送告警、恢复后自动发恢复通知；低频巡检作者是否新开主题帖并提醒；日志自动 `5MB × 3` 轮转，Web 后台重启自动回填最近 100 条历史发言。
@@ -31,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/YePiXpert/nga-alang-watcher/main/de
 WEB_PORT=8765 WEB_PASSWORD='你的强密码' \
 NGA_UID='你的UID' NGA_CID='你的CID' \
 BARK_URL='https://api.day.app/你的Key' \
-SERVERCHAN_SENDKEY='你的SCT或sctpKey' \
+SERVERCHAN_SENDKEY='scx-你的UID-你的Token' \
 curl -fsSL https://raw.githubusercontent.com/YePiXpert/nga-alang-watcher/main/deploy/install.sh | sudo -E bash
 ```
 
@@ -61,7 +61,7 @@ nga-watcher restart      # 重启服务
 | 渠道 | 配置项 | 说明 |
 | :--- | :--- | :--- |
 | **Bark（iPhone 强烈推荐）** | `bark_url`、`bark_urgent_sound` | 填入 `https://api.day.app/你的Key`，支持锁屏直接看图、重点消息 `timeSensitive` 强提醒 |
-| **Server酱（微信 / App）** | `serverchan_sendkey` | 同时支持 Server酱 Turbo (`SCT...`)、Server酱³ (`sctp...`) 或完整 URL，自动 Markdown 排版与嵌图 |
+| **Server酱·Max / SC3 / Turbo** | `serverchan_sendkey` | 自动识别 Server酱·Max (`scx-<uid>-<token>` 专属域名 `/v1/send`)、Server酱³ (`sctp...`) 与 Turbo (`SCT...`)，Markdown 排版并嵌图 |
 | **其他渠道（选填）** | `pushplus_token` / `feishu_webhook` / `dingtalk_webhook` / `wecom_webhook` | 留空即关闭，填多个则同时推送 |
 
 ---

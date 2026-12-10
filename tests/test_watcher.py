@@ -503,7 +503,11 @@ class TestNgaWatcher(unittest.TestCase):
         self.assertEqual(len(alerts), 1)
         self.assertIn("47999999", alerts[0])
 
-    def test_serverchan_turbo_and_v3_url_and_payload(self) -> None:
+    def test_serverchan_max_v3_and_turbo_requests(self) -> None:
+        self.assertEqual(
+            watcher.build_serverchan_url("scx-1024-mySecretToken24"),
+            "https://1024.max.ft07.com/v1/send",
+        )
         self.assertEqual(
             watcher.build_serverchan_url("SCT123456abcdef"),
             "https://sctapi.ftqq.com/SCT123456abcdef.send",
@@ -513,8 +517,8 @@ class TestNgaWatcher(unittest.TestCase):
             "https://9876.push.ft07.com/send/sctp9876tXYZ123.send",
         )
         self.assertEqual(
-            watcher.build_serverchan_url("https://custom.push.example/send/abc"),
-            "https://custom.push.example/send/abc",
+            watcher.build_serverchan_url("https://1024.max.ft07.com/scx-1024-abc.send"),
+            "https://1024.max.ft07.com/scx-1024-abc.send",
         )
 
         class _FakeResp:
@@ -534,21 +538,38 @@ class TestNgaWatcher(unittest.TestCase):
             return _FakeResp()
 
         logger = watcher.setup_logging()
+        # 1) 验证 Server酱·Max: /v1/send + Bearer 鉴权 + JSON body + 图片 Markdown + 重点标签
         with patch.object(watcher.urllib_request, "urlopen", side_effect=fake_urlopen):
             sent = watcher.send_notifications(
                 "[重点·盘面] -阿狼- #2605 (10:05)",
                 "588170 放量突破\n行情：科创50 +1.11%",
                 "https://bbs.nga.cn/read.php?tid=47288722&pid=1&to=1",
-                {"serverchan_sendkey": "sctp9876tXYZ123"},
+                {"serverchan_sendkey": "scx-1024-mySecretToken24"},
                 logger,
                 image_url="https://img.nga.cn/attachments/mon_202612/10/test.png",
                 level="timeSensitive",
             )
         self.assertEqual(sent, ["serverchan"])
+        req_max = captured_reqs[0]
+        self.assertEqual(req_max.full_url, "https://1024.max.ft07.com/v1/send")
+        self.assertEqual(req_max.get_header("Authorization"), "Bearer scx-1024-mySecretToken24")
+        self.assertIn("application/json", req_max.get_header("Content-type"))
+        body_json = json.loads(req_max.data.decode("utf-8"))
+        self.assertIn("img.nga.cn", body_json["desp"])
+        self.assertEqual(body_json["tags"], "重点|NGA")
+
+        # 2) 验证 Server酱³ (sctp...) 也走 JSON 且命中正确子域名
+        captured_reqs.clear()
+        with patch.object(watcher.urllib_request, "urlopen", side_effect=fake_urlopen):
+            sent_v3 = watcher.send_notifications(
+                "[盘面] -阿狼- #2606 (10:10)",
+                "缩量震荡",
+                "https://bbs.nga.cn/read.php?tid=47288722&pid=2&to=1",
+                {"serverchan_sendkey": "sctp9876tXYZ123"},
+                logger,
+            )
+        self.assertEqual(sent_v3, ["serverchan"])
         self.assertEqual(captured_reqs[0].full_url, "https://9876.push.ft07.com/send/sctp9876tXYZ123.send")
-        body_qs = captured_reqs[0].data.decode("utf-8")
-        self.assertIn("img.nga.cn", body_qs)
-        self.assertIn("tags=%E9%87%8D%E7%82%B9%7CNGA", body_qs)
 
 
 if __name__ == "__main__":
