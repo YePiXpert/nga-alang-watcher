@@ -775,7 +775,13 @@ class TestNgaWatcher(unittest.TestCase):
 
             def read(self):
                 return json.dumps({
-                    "choices": [{"message": {"content": "情绪温度：52分 - 分歧回温\n核心分歧与线索：关注170长上影承接"}}]
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": {
+                            "reasoning_content": "先分析楼友正反情绪与关键位...",
+                            "content": "情绪温度：52分 - 分歧回温\n核心分歧与线索：关注170长上影承接",
+                        },
+                    }]
                 }).encode("utf-8")
 
         def fake_urlopen(req, timeout=20):
@@ -809,6 +815,8 @@ class TestNgaWatcher(unittest.TestCase):
             self.assertEqual(len(captured_reqs), 1)
             self.assertEqual(captured_reqs[0].full_url, "https://api.deepseek.com/v1/chat/completions")
             self.assertEqual(captured_reqs[0].get_header("Authorization"), "Bearer sk-test-123456")
+            req_payload = json.loads(captured_reqs[0].data.decode("utf-8"))
+            self.assertGreaterEqual(req_payload.get("max_tokens", 0), 4096)
             self.assertEqual(len(pushed), 1)
             self.assertIn("AI全楼简报 15:08", pushed[0][0])
             self.assertIn("分歧回温", pushed[0][1])

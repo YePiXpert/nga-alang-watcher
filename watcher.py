@@ -2109,7 +2109,8 @@ def generate_ai_crowd_digest(
         base_url = "https://api.deepseek.com/v1"
     endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
     model = str(ai_cfg.get("model", "deepseek-chat")).strip() or "deepseek-chat"
-    timeout_sec = max(5, int(ai_cfg.get("timeout_sec", 35) or 35))
+    timeout_sec = max(5, int(ai_cfg.get("timeout_sec", 45) or 45))
+    max_tokens = max(512, int(ai_cfg.get("max_tokens", 4096) or 4096))
     custom_prompt = str(ai_cfg.get("custom_prompt", "") or "")
 
     messages = build_ai_crowd_prompt(
@@ -2123,7 +2124,7 @@ def generate_ai_crowd_digest(
         "model": model,
         "messages": messages,
         "temperature": 0.3,
-        "max_tokens": 650,
+        "max_tokens": max_tokens,
     }
     headers = {
         "Content-Type": "application/json; charset=utf-8",
@@ -2146,7 +2147,12 @@ def generate_ai_crowd_digest(
         msg = choices[0].get("message") or {}
         content = str(msg.get("content", "")).strip()
         if not content:
-            raise ValueError("AI 返回正文为空")
+            finish_reason = choices[0].get("finish_reason")
+            usage_details = (resp_obj.get("usage") or {}).get("completion_tokens_details") or {}
+            reasoning_tokens = usage_details.get("reasoning_tokens")
+            raise ValueError(
+                f"AI 返回正文为空 (finish_reason={finish_reason}, reasoning_tokens={reasoning_tokens})"
+            )
         return {
             "slot": slot_label,
             "model": model,
