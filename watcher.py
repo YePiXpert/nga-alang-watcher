@@ -260,11 +260,23 @@ def default_config() -> dict[str, Any]:
             "watch_authors": [],
             "watch_author_names": {},
             "push_watch_authors": True,
-            "high_score_threshold": 8,
+            "high_score_threshold": 12,
+            "high_score_min_chars": 35,
+            "high_score_require_market": True,
             "push_high_score": True,
             "digest_enabled": True,
-            "digest_times": ["10:30", "11:32", "14:40"],
+            "digest_times": ["10:30", "11:32", "14:40", "15:08"],
         },
+        "ai": {
+            "enabled": False,
+            "base_url": "https://api.deepseek.com/v1",
+            "api_key": "",
+            "model": "deepseek-chat",
+            "timeout_sec": 35,
+            "use_in_digest": True,
+            "custom_prompt": "",
+        },
+        "urgent_keywords": list(DEFAULT_URGENT_KEYWORDS),
         "web": {
             "host": "0.0.0.0",
             "port": 8765,
@@ -1739,35 +1751,51 @@ def fetch_full_thread_recent(
     chat_keywords: list[str] | None = None,
     market_keywords: list[str] | None = None,
 ) -> tuple[int, list[NgaPost]]:
-    """拉取全楼最近 N 页发言（不限作者），按 pid/lou 升序去重返回 (末页页码, 发言列表)。"""
+    """拉取全楼最近 N 页发言（不限作者），含临时空页容错重抓，按 pid/lou 升序去重返回。"""
     page_count = max(1, min(3, int(pages)))
-    last_page = fetch_nga_page(
-        tid=tid,
-        author_id=0,
-        page="e",
-        cookie=cookie,
-        timeout=timeout,
-        chat_keywords=chat_keywords,
-        market_keywords=market_keywords,
-    )
+    try:
+        last_page = fetch_nga_page(
+            tid=tid,
+            author_id=0,
+            page="e",
+            cookie=cookie,
+            timeout=timeout,
+            chat_keywords=chat_keywords,
+            market_keywords=market_keywords,
+        )
+    except NgaFetchError:
+        time.sleep(1.2)
+        last_page = fetch_nga_page(
+            tid=tid,
+            author_id=0,
+            page="e",
+            cookie=cookie,
+            timeout=timeout,
+            chat_keywords=chat_keywords,
+            market_keywords=market_keywords,
+        )
     by_pid: dict[int, NgaPost] = {p.pid: p for p in last_page.posts}
     cur_p = last_page.current_page
     for step in range(1, page_count):
         target_p = cur_p - step
         if target_p < 1:
             break
-        time.sleep(0.4)
-        prev = fetch_nga_page(
-            tid=tid,
-            author_id=0,
-            page=target_p,
-            cookie=cookie,
-            timeout=timeout,
-            chat_keywords=chat_keywords,
-            market_keywords=market_keywords,
-        )
-        for p in prev.posts:
-            by_pid.setdefault(p.pid, p)
+        time.sleep(0.8)
+        try:
+            prev = fetch_nga_page(
+                tid=tid,
+                author_id=0,
+                page=target_p,
+                cookie=cookie,
+                timeout=timeout,
+                chat_keywords=chat_keywords,
+                market_keywords=market_keywords,
+            )
+            for p in prev.posts:
+                by_pid.setdefault(p.pid, p)
+        except NgaFetchError:
+            # 历史前页遇临时空页时保留已抓到的末页数据，避免整轮中断告警
+            continue
     ordered = sorted(by_pid.values(), key=lambda p: (p.pid, p.lou))
     return cur_p, ordered
 
@@ -1939,6 +1967,199 @@ def format_crowd_digest(
     return title, "\n".join(lines), url
 
 
+def is_high_value_crowd_post(
+    post: NgaPost,
+    crowd_cfg: dict[str, Any],
+    market_keywords: list[str] | None = None,
+) -> bool:
+    """高赞干货过滤器：过滤短句玩梗/纯闲聊，只保留有盘面讨论价值的干货推手机。"""
+    threshold = max(2, int(crowd_cfg.get("high_score_threshold", 12) or 12))
+    if post.score < threshold:
+        return False
+
+    min_chars = max(0, int(crowd_cfg.get("high_score_min_chars", 35) or 0))
+    compact_len = len(re.sub(r"\s+", "", post.body_text or ""))
+    if post.image_count == 0 and compact_len < min_chars:
+        return False
+
+    require_market = bool(crowd_cfg.get("high_score_require_market", True))
+    if not require_market:
+        return True
+
+    if post.category == "闲聊":
+        return False
+    if post.image_count > 0 or post.score >= threshold * 2:
+        return True
+
+    combined = f"{post.quote_text}\n{post.body_text}".lower()
+    m_kws = market_keywords if market_keywords is not None else DEFAULT_MARKET_KEYWORDS
+    if any(str(kw).lower() in combined for kw in m_kws if kw):
+        return True
+    for _, kws in CROWD_TOPIC_RULES:
+        if any(str(kw).lower() in combined for kw in kws if kw):
+            return True
+    return False
+
+
+def format_crowd_hot_batch(posts: list[NgaPost], tid: int) -> tuple[str, str, str]:
+    """同轮命中多个高赞干货时合并为 1 条摘要推送，避免连续震动轰炸。"""
+    ordered = sorted(posts, key=lambda p: p.score, reverse=True)
+    top = ordered[0]
+    title = f"[全楼高赞汇总 ({len(ordered)}条)] 最高 👍{top.score} {top.author_name}"
+    lines: list[str] = []
+    for p in ordered[:5]:
+        short_t = p.post_date.split(" ")[-1] if " " in p.post_date else p.post_date
+        snip = re.sub(r"\s+", " ", p.body_text).strip()
+        if len(snip) > 100:
+            snip = snip[:97] + "..."
+        lines.append(f"• 👍{p.score} [{p.author_name}] #{p.lou} ({short_t})：{snip}")
+    if len(ordered) > 5:
+        lines.append(f"（另有 {len(ordered) - 5} 条高赞发言，请在网页全楼观察页查看）")
+    url = top.url or f"https://bbs.nga.cn/read.php?tid={tid}&page=e"
+    lines.append("")
+    lines.append(f"热楼直达：{url}")
+    return title, "\n".join(lines), url
+
+
+def save_latest_ai_summary(path: Path, summary: dict[str, Any]) -> None:
+    """持久化最近一次 AI 全楼解读摘要，供网页后台重启回显。"""
+    if not summary:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def load_latest_ai_summary(path: Path) -> dict[str, Any]:
+    """读取最近一次持久化的 AI 全楼解读摘要。"""
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def build_ai_crowd_prompt(
+    crowd_posts: list[dict[str, Any]],
+    primary_posts: list[dict[str, Any]],
+    market_snapshot: str,
+    slot_label: str,
+    custom_prompt: str = "",
+) -> list[dict[str, str]]:
+    """构造 OpenAI 兼容消息列表，识别反话/阴阳/FOMO 与隐藏线索。"""
+    sys_prompt = (
+        "你是A股实战盘面观察助手，擅长阅读NGA股版黑话（如170/铁盒指588170科创半导体ETF、大光/光大哥指中际旭创、二光指新易盛、"
+        "队长/GJD/汪汪队指国家队、拔网线指权重/核心大票强行稳盘缩量、隔山打牛指长上影试盘消化套牢区）并识破反话、阴阳怪气与FOMO情绪。\n"
+        "请基于以下帖子实时发言，输出结构紧凑、可直接推到手机阅读的中文简报，控制总字数在380字以内，使用如下4行结构：\n"
+        "情绪温度：<0-100分> - <一句话定性（明确区分真实恐慌/真实亢奋/嘴硬反话）>\n"
+        "核心分歧与线索：<2-3句话总结多空主要争论、小作文或板块轮动线索、关键点位>\n"
+        "精选楼友观点：<2-3条最有干货的正反观点，格式如 • [昵称 #楼层] 观点>\n"
+        "纪律提示：<1句客观仓位与风控提醒，不构成投资建议>"
+    )
+    if custom_prompt.strip():
+        sys_prompt += f"\n\n用户补充要求：{custom_prompt.strip()}"
+
+    lines: list[str] = [f"简报节点：{slot_label}"]
+    if market_snapshot:
+        lines.append(f"实时行情快照：{market_snapshot}")
+
+    if primary_posts:
+        lines.append("\n=== 主关注作者（-阿狼-）近期发言 ===")
+        for p in primary_posts[:10]:
+            body = re.sub(r"\s+", " ", str(p.get("body_text", ""))).strip()[:160]
+            lines.append(f"#{p.get('lou')} ({p.get('post_date', '')})：{body}")
+
+    non_primary = [p for p in crowd_posts if str(p.get("role", "")) != "primary"][:65]
+    lines.append(f"\n=== 全楼其他楼友近期发言（共 {len(non_primary)} 条）===")
+    for p in non_primary:
+        sc = int(p.get("score") or 0)
+        sc_tag = f" 👍{sc}" if sc > 0 else ""
+        q = f" [回{p.get('quote_author')}]" if p.get("quote_author") else ""
+        body = re.sub(r"\s+", " ", str(p.get("body_text", ""))).strip()[:180]
+        lines.append(f"#{p.get('lou')} [{p.get('author_name')}]{sc_tag}{q}：{body}")
+
+    return [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": "\n".join(lines)},
+    ]
+
+
+def generate_ai_crowd_digest(
+    cfg: dict[str, Any],
+    crowd_posts: list[dict[str, Any]],
+    primary_posts: list[dict[str, Any]],
+    logger: logging.Logger,
+    market_snapshot: str = "",
+    slot_label: str = "实时解读",
+    force: bool = False,
+) -> dict[str, Any] | None:
+    """零依赖调用 OpenAI 兼容 /chat/completions 接口生成全楼情绪与干货总结，失败返回 None。"""
+    ai_cfg = cfg.get("ai") or {}
+    if not force and not ai_cfg.get("enabled", False):
+        return None
+    api_key = str(ai_cfg.get("api_key", "")).strip()
+    if not api_key:
+        return None
+
+    base_url = str(ai_cfg.get("base_url", "https://api.deepseek.com/v1")).strip().rstrip("/")
+    if not base_url:
+        base_url = "https://api.deepseek.com/v1"
+    endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+    model = str(ai_cfg.get("model", "deepseek-chat")).strip() or "deepseek-chat"
+    timeout_sec = max(5, int(ai_cfg.get("timeout_sec", 35) or 35))
+    custom_prompt = str(ai_cfg.get("custom_prompt", "") or "")
+
+    messages = build_ai_crowd_prompt(
+        crowd_posts=crowd_posts,
+        primary_posts=primary_posts,
+        market_snapshot=market_snapshot,
+        slot_label=slot_label,
+        custom_prompt=custom_prompt,
+    )
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0.3,
+        "max_tokens": 650,
+    }
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": DEFAULT_USER_AGENT,
+    }
+    req = urllib_request.Request(
+        endpoint,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib_request.urlopen(req, timeout=timeout_sec) as resp:
+            raw_text = resp.read().decode("utf-8", errors="replace")
+        resp_obj = json.loads(raw_text)
+        choices = resp_obj.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            raise ValueError("AI 接口未返回 choices 内容")
+        msg = choices[0].get("message") or {}
+        content = str(msg.get("content", "")).strip()
+        if not content:
+            raise ValueError("AI 返回正文为空")
+        return {
+            "slot": slot_label,
+            "model": model,
+            "generated_at": datetime.now(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+            "market_snapshot": market_snapshot,
+            "sample_count": len([p for p in crowd_posts if str(p.get("role", "")) != "primary"][:65]),
+            "content": content,
+        }
+    except Exception as exc:
+        logger.warning("AI 全楼解读调用失败，自动降级为规则简报：%s", exc)
+        return None
+
+
 def check_crowd_once(
     cfg: dict[str, Any],
     state: dict[str, Any],
@@ -1947,7 +2168,7 @@ def check_crowd_once(
     now_ts: float | None = None,
     force: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """执行一次全楼观察抓取：更新缓存与赞数、推送副观察名单发言、全楼高赞神评及定时情绪简报。"""
+    """执行一次全楼观察抓取：更新缓存与赞数、推送副观察名单、高赞干货（过滤+合并）及定时 AI/规则简报。"""
     crowd_cfg = cfg.get("crowd") or {}
     if not force and not crowd_cfg.get("enabled", False):
         cached = load_recent_posts_jsonl(crowd_jsonl_path, limit=120)
@@ -1968,11 +2189,12 @@ def check_crowd_once(
     cookie = str(cfg.get("nga_cookie", ""))
     notify_cfg = cfg.get("notify", {})
     features = cfg.get("features") or {}
+    market_kws = cfg.get("market_keywords", DEFAULT_MARKET_KEYWORDS)
     pages = int(crowd_cfg.get("fetch_pages", 2) or 2)
     watch_authors = {int(x) for x in (crowd_cfg.get("watch_authors") or []) if str(x).isdigit()}
     watch_names = crowd_cfg.get("watch_author_names") or {}
     push_watch = bool(crowd_cfg.get("push_watch_authors", True))
-    hot_threshold = max(2, int(crowd_cfg.get("high_score_threshold", 8) or 8))
+    hot_threshold = max(2, int(crowd_cfg.get("high_score_threshold", 12) or 12))
     push_hot = bool(crowd_cfg.get("push_high_score", True))
 
     _, fetched = fetch_full_thread_recent(
@@ -1980,7 +2202,7 @@ def check_crowd_once(
         cookie=cookie,
         pages=pages,
         chat_keywords=cfg.get("chat_keywords", DEFAULT_CHAT_KEYWORDS),
-        market_keywords=cfg.get("market_keywords", DEFAULT_MARKET_KEYWORDS),
+        market_keywords=market_kws,
     )
     state["crowd_last_poll_ts"] = cur_ts
 
@@ -2033,14 +2255,22 @@ def check_crowd_once(
             logger.info("捕获副观察发言：%s | %s", title, p.body_text.replace("\n", " ")[:80])
             send_notifications(title, "\n".join(lines), p.url, notify_cfg, logger, **extra_kw)
 
-    # 2) 全楼高赞神评推送（单条达到赞数阈值且未推过）
+    # 2) 全楼高赞神评推送（先经过干货过滤；短句吐槽不推手机；单轮多条自动合并推送）
     if push_hot:
+        hot_candidates: list[NgaPost] = []
         for p in fetched:
             if p.author_id == primary_author_id or p.score < hot_threshold:
                 continue
             if p.pid in pushed_hot:
                 continue
             pushed_hot.add(p.pid)
+            if is_high_value_crowd_post(p, crowd_cfg, market_keywords=market_kws):
+                hot_candidates.append(p)
+            else:
+                logger.info("高赞但判定为短句/闲聊，仅留网页端展示不推手机：#%d [%s] 👍%d", p.lou, p.author_name, p.score)
+
+        if len(hot_candidates) == 1:
+            p = hot_candidates[0]
             short_t = p.post_date.split(" ")[-1] if " " in p.post_date else p.post_date
             title = f"[全楼高赞 👍{p.score}] {p.author_name} #{p.lou} ({short_t})"
             lines = []
@@ -2051,18 +2281,27 @@ def check_crowd_once(
             extra_kw = {"group": "NGA-Crowd"}
             if p.image_urls:
                 extra_kw["image_url"] = p.image_urls[0]
-            logger.info("捕获全楼高赞发言：%s | %s", title, p.body_text.replace("\n", " ")[:80])
+            logger.info("捕获全楼高赞干货：%s | %s", title, p.body_text.replace("\n", " ")[:80])
             send_notifications(title, "\n".join(lines), p.url, notify_cfg, logger, **extra_kw)
+        elif len(hot_candidates) >= 2:
+            h_title, h_body, h_url = format_crowd_hot_batch(hot_candidates, tid=tid)
+            first_img = next((u for item in hot_candidates for u in item.image_urls), "")
+            extra_kw = {"group": "NGA-Crowd"}
+            if first_img:
+                extra_kw["image_url"] = first_img
+            logger.info("合并推送 %d 条全楼高赞干货：%s", len(hot_candidates), h_title)
+            send_notifications(h_title, h_body, h_url, notify_cfg, logger, **extra_kw)
 
     state["crowd_pushed_watch_pids"] = sorted(pushed_watch)
     state["crowd_pushed_hot_pids"] = sorted(pushed_hot)
 
-    # 3) 交易日定时全楼观察简报（默认 10:30 / 11:32 / 14:40）
+    # 3) 交易日定时全楼观察简报（默认 10:30 / 11:32 / 14:40 / 15:08，开启 AI 时优先用 AI 总结并可无缝降级）
     if bool(crowd_cfg.get("digest_enabled", True)) and now_bj.weekday() < 5:
         sent_digests = list(state.get("crowd_sent_digests") or [])
         today_str = now_bj.strftime("%Y-%m-%d")
         now_min = now_bj.hour * 60 + now_bj.minute
-        for slot in crowd_cfg.get("digest_times") or ["10:30", "11:32", "14:40"]:
+        ai_cfg = cfg.get("ai") or {}
+        for slot in crowd_cfg.get("digest_times") or ["10:30", "11:32", "14:40", "15:08"]:
             slot_s = str(slot).strip()
             m_t = re.match(r"^(\d{1,2}):(\d{2})$", slot_s)
             if not m_t:
@@ -2073,9 +2312,34 @@ def check_crowd_once(
                 mkt = ""
                 if features.get("attach_market_quote", False):
                     mkt = fetch_market_snapshot(list(features.get("market_quote_codes") or ["sh000688", "sh588170"]), timeout=2.0)
-                d_title, d_body, d_url = format_crowd_digest(summary, tid=tid, slot_label=slot_s, market_snapshot=mkt)
-                logger.info("发送定时全楼观察简报：%s", d_title)
-                send_notifications(d_title, d_body, d_url, notify_cfg, logger, group="NGA-Crowd")
+
+                ai_res: dict[str, Any] | None = None
+                if ai_cfg.get("enabled") and ai_cfg.get("use_in_digest", True) and str(ai_cfg.get("api_key", "")).strip():
+                    primary_recent = load_recent_posts_jsonl(crowd_jsonl_path.parent / "recent_posts.jsonl", limit=15)
+                    ai_res = generate_ai_crowd_digest(
+                        cfg,
+                        crowd_posts=all_cached,
+                        primary_posts=primary_recent,
+                        logger=logger,
+                        market_snapshot=mkt,
+                        slot_label=slot_s,
+                    )
+
+                if ai_res is not None:
+                    save_latest_ai_summary(crowd_jsonl_path.parent / "latest_ai_summary.json", ai_res)
+                    d_url = f"https://bbs.nga.cn/read.php?tid={tid}&page=e"
+                    d_title = f"[AI全楼简报 {slot_s}] {summary['total_count']}条楼友热议"
+                    body_lines = []
+                    if mkt:
+                        body_lines.append(f"盘面：{mkt}\n")
+                    body_lines.append(ai_res["content"])
+                    body_lines.append(f"\n模型：{ai_res['model']} | 直达末页：{d_url}")
+                    logger.info("发送定时 AI 全楼观察简报：%s", d_title)
+                    send_notifications(d_title, "\n".join(body_lines), d_url, notify_cfg, logger, group="NGA-Crowd")
+                else:
+                    d_title, d_body, d_url = format_crowd_digest(summary, tid=tid, slot_label=slot_s, market_snapshot=mkt)
+                    logger.info("发送定时全楼观察简报：%s", d_title)
+                    send_notifications(d_title, d_body, d_url, notify_cfg, logger, group="NGA-Crowd")
                 sent_digests.append(digest_key)
         state["crowd_sent_digests"] = sent_digests[-60:]
 

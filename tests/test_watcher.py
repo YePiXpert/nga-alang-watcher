@@ -612,7 +612,11 @@ class TestNgaWatcher(unittest.TestCase):
 
         p_init = mk(1000, 156800, 11111, "路人甲", "缩量阴跌不敢买半导体", score=2)
         p_watch = mk(1010, 156810, 67373702, "牢宫", "170 今天抗跌，看 10:30 能不能补量", score=3)
-        p_hot = mk(1011, 156811, 22222, "神评哥", "海外链融资盘没出清，先看国产半导体设备", score=10)
+        p_hot = mk(
+            1011, 156811, 22222, "神评哥",
+            "海外链融资盘还没自然洗清，今天缩量反抽很难一口气冲过去，先看国产半导体设备承接力度再说",
+            score=10,
+        )
 
         pushed: list[tuple[str, str, dict]] = []
 
@@ -658,6 +662,170 @@ class TestNgaWatcher(unittest.TestCase):
             ):
                 watcher.check_crowd_once(cfg, state, crowd_jsonl, logger, now_ts=t_digest + 120)
             self.assertEqual(len(pushed), 3)
+
+    def test_crowd_high_score_quality_filter_and_batch_merge(self) -> None:
+        logger = watcher.setup_logging()
+        cfg = watcher.default_config()
+        cfg["notify"] = {"windows_toast": False}
+        cfg["features"]["attach_market_quote"] = False
+        cfg["crowd"]["high_score_threshold"] = 12
+        cfg["crowd"]["high_score_min_chars"] = 35
+        cfg["crowd"]["high_score_require_market"] = True
+        cfg["crowd"]["digest_enabled"] = False
+
+        def mk(pid: int, lou: int, uid: int, name: str, body: str, score: int, cat: str = "盘面", img_cnt: int = 0) -> watcher.NgaPost:
+            return watcher.NgaPost(
+                tid=47288722, pid=pid, lou=lou, author_id=uid, author_name=name,
+                post_date="2026-12-10 13:30", timestamp=pid, raw_content=body,
+                body_text=body, image_count=img_cnt,
+                image_urls=["https://img.nga.cn/attachments/mon_202612/10/a.jpg"] if img_cnt else [],
+                score=score, category=cat,
+                url=f"https://bbs.nga.cn/read.php?tid=47288722&pid={pid}&to=1",
+            )
+
+        p_short_joke = mk(2001, 158300, 30001, "段子手", "笑死，追高今天又挨十个点", score=15)
+        p_chat_long = mk(2002, 158301, 30002, "剧粉", "现发4这期节目笑到抽搐，编剧节奏太稳了完全不需要动脑子看了一整晚", score=18, cat="闲聊")
+        p_good1 = mk(2003, 158302, 30003, "理性派A", "今天588170摸到7.21大级别右肩套牢区才出现放量长上影，重点观察明天回踩缩量承接情况", score=14)
+        p_good2 = mk(2004, 158303, 30004, "理性派B", "大光昨天缩量是拔网线导致，今天半日放量拉不上去就是明证，没自然软着陆前半导体难单边", score=16)
+
+        pushed: list[tuple[str, str, dict]] = []
+
+        def fake_notify(title, body, url, notify_cfg, log, **kwargs):
+            pushed.append((title, body, kwargs))
+            return ["bark"]
+
+        t0 = datetime(2026, 12, 10, 13, 30, tzinfo=watcher.BEIJING_TZ).timestamp()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            crowd_jsonl = Path(tmpdir) / "crowd_posts.jsonl"
+            state = {
+                "crowd_initialized": True,
+                "crowd_baseline_pid": 2000,
+                "crowd_pushed_watch_pids": [],
+                "crowd_pushed_hot_pids": [],
+                "crowd_sent_digests": [],
+            }
+            with (
+                patch.object(watcher, "fetch_full_thread_recent", return_value=(7915, [p_short_joke, p_chat_long, p_good1, p_good2])),
+                patch.object(watcher, "send_notifications", side_effect=fake_notify),
+            ):
+                cached, _ = watcher.check_crowd_once(cfg, state, crowd_jsonl, logger, now_ts=t0, force=True)
+
+            # 4条都进入网页全楼缓存，但手机端仅合并推送 1 条 [全楼高赞汇总 (2条)]
+            self.assertEqual(len(cached), 4)
+            self.assertEqual(len(pushed), 1)
+            self.assertIn("全楼高赞汇总 (2条)", pushed[0][0])
+            self.assertIn("理性派A", pushed[0][1])
+            self.assertIn("理性派B", pushed[0][1])
+            self.assertNotIn("段子手", pushed[0][1])
+            self.assertNotIn("剧粉", pushed[0][1])
+
+    def test_fetch_full_thread_recent_partial_fallback(self) -> None:
+        p_last = watcher.NgaPost(
+            tid=47288722, pid=3002, lou=159001, author_id=12345, author_name="楼友A",
+            post_date="2026-12-10 14:50", timestamp=3002, raw_content="末页数据正常",
+            body_text="末页数据正常", category="盘面",
+            url="https://bbs.nga.cn/read.php?tid=47288722&pid=3002&to=1",
+        )
+
+        def fake_fetch(*, page, **kwargs):
+            if page == "e":
+                return watcher.PageResult(47288722, "t", 7950, 159001, 20, [p_last])
+            raise watcher.NgaFetchError("NGA 页面未包含任何帖子内容，稍后重试。")
+
+        with (
+            patch.object(watcher, "fetch_nga_page", side_effect=fake_fetch),
+            patch.object(watcher.time, "sleep", return_value=None),
+        ):
+            cur_p, posts = watcher.fetch_full_thread_recent(tid=47288722, cookie="dummy=1", pages=2)
+        self.assertEqual(cur_p, 7950)
+        self.assertEqual([p.pid for p in posts], [3002])
+
+    def test_ai_crowd_digest_success_and_fallback(self) -> None:
+        logger = watcher.setup_logging()
+        cfg = watcher.default_config()
+        cfg["notify"] = {"windows_toast": False}
+        cfg["features"]["attach_market_quote"] = False
+        cfg["crowd"]["push_high_score"] = False
+        cfg["crowd"]["digest_times"] = ["15:08"]
+        cfg["ai"] = {
+            "enabled": True,
+            "base_url": "https://api.deepseek.com/v1",
+            "api_key": "sk-test-123456",
+            "model": "deepseek-chat",
+            "timeout_sec": 20,
+            "use_in_digest": True,
+            "custom_prompt": "重点看588170",
+        }
+
+        p_crowd = watcher.NgaPost(
+            tid=47288722, pid=4001, lou=159100, author_id=55555, author_name="楼友X",
+            post_date="2026-12-10 15:05", timestamp=4001, raw_content="170收红其实算抗跌了，别被长上影吓出去",
+            body_text="170收红其实算抗跌了，别被长上影吓出去", score=8, category="盘面",
+            url="https://bbs.nga.cn/read.php?tid=47288722&pid=4001&to=1",
+        )
+
+        captured_reqs: list = []
+
+        class _FakeAiResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({
+                    "choices": [{"message": {"content": "情绪温度：52分 - 分歧回温\n核心分歧与线索：关注170长上影承接"}}]
+                }).encode("utf-8")
+
+        def fake_urlopen(req, timeout=20):
+            captured_reqs.append(req)
+            return _FakeAiResp()
+
+        pushed: list[tuple[str, str]] = []
+
+        def fake_notify(title, body, url, notify_cfg, log, **kwargs):
+            pushed.append((title, body))
+            return ["bark"]
+
+        t_slot = datetime(2026, 12, 10, 15, 10, tzinfo=watcher.BEIJING_TZ).timestamp()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            crowd_jsonl = Path(tmpdir) / "crowd_posts.jsonl"
+            state = {
+                "crowd_initialized": True,
+                "crowd_baseline_pid": 4000,
+                "crowd_pushed_watch_pids": [],
+                "crowd_pushed_hot_pids": [],
+                "crowd_sent_digests": [],
+            }
+            # 1) AI 正常返回 -> 发 [AI全楼简报 15:08] 并持久化 latest_ai_summary.json
+            with (
+                patch.object(watcher, "fetch_full_thread_recent", return_value=(7955, [p_crowd])),
+                patch.object(watcher.urllib_request, "urlopen", side_effect=fake_urlopen),
+                patch.object(watcher, "send_notifications", side_effect=fake_notify),
+            ):
+                watcher.check_crowd_once(cfg, state, crowd_jsonl, logger, now_ts=t_slot, force=True)
+
+            self.assertEqual(len(captured_reqs), 1)
+            self.assertEqual(captured_reqs[0].full_url, "https://api.deepseek.com/v1/chat/completions")
+            self.assertEqual(captured_reqs[0].get_header("Authorization"), "Bearer sk-test-123456")
+            self.assertEqual(len(pushed), 1)
+            self.assertIn("AI全楼简报 15:08", pushed[0][0])
+            self.assertIn("分歧回温", pushed[0][1])
+            saved_ai = watcher.load_latest_ai_summary(Path(tmpdir) / "latest_ai_summary.json")
+            self.assertEqual(saved_ai.get("model"), "deepseek-chat")
+
+            # 2) AI 接口异常时自动降级为规则简报，不抛异常
+            state["crowd_sent_digests"] = []
+            pushed.clear()
+            with (
+                patch.object(watcher, "fetch_full_thread_recent", return_value=(7955, [p_crowd])),
+                patch.object(watcher.urllib_request, "urlopen", side_effect=TimeoutError("ai timeout")),
+                patch.object(watcher, "send_notifications", side_effect=fake_notify),
+            ):
+                watcher.check_crowd_once(cfg, state, crowd_jsonl, logger, now_ts=t_slot, force=True)
+            self.assertEqual(len(pushed), 1)
+            self.assertIn("全楼观察简报 15:08", pushed[0][0])
 
 
 if __name__ == "__main__":

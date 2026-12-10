@@ -223,6 +223,84 @@ class TestWebUiServer(unittest.TestCase):
         self.assertNotIn(67373702, body["crowd"]["watch_authors"])
         self.assertEqual(body["crowd"]["posts"][0]["role"], "crowd")
 
+    def test_ai_config_roundtrip_and_manual_ai_summary_endpoint(self) -> None:
+        code, _ = self._req("/api/login", method="POST", payload={"password": "secret123"})
+        self.assertEqual(code, 200)
+
+        cfg_payload = self.manager.get_editable_config()
+        cfg_payload["urgent_keywords"] = "170, 588170, 二买"
+        cfg_payload["crowd"]["high_score_threshold"] = 14
+        cfg_payload["crowd"]["high_score_min_chars"] = 40
+        cfg_payload["crowd"]["high_score_require_market"] = True
+        cfg_payload["ai"] = {
+            "enabled": True,
+            "use_in_digest": True,
+            "base_url": "https://api.example.com/v1",
+            "api_key": "sk-mock-secret",
+            "model": "gpt-test",
+            "custom_prompt": "关注量能",
+        }
+        code, body = self._req("/api/config", method="POST", payload=cfg_payload)
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+
+        code, body = self._req("/api/config")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["config"]["urgent_keywords"], ["170", "588170", "二买"])
+        self.assertEqual(body["config"]["crowd"]["high_score_threshold"], 14)
+        self.assertEqual(body["config"]["crowd"]["high_score_min_chars"], 40)
+        self.assertTrue(body["config"]["crowd"]["high_score_require_market"])
+        self.assertEqual(body["config"]["ai"]["api_key"], "sk-mock-secret")
+        self.assertEqual(body["config"]["ai"]["model"], "gpt-test")
+
+        # 写入全楼缓存后测试手动触发 AI 解读接口 + 推送
+        p1 = watcher.NgaPost(
+            tid=47288722, pid=2002, lou=156900, author_id=67373702, author_name="牢宫",
+            post_date="2026-12-10 15:05", timestamp=2002, raw_content="588170上影线很正常，明天看缩量",
+            body_text="588170上影线很正常，明天看缩量", score=15, category="盘面",
+            url="https://bbs.nga.cn/read.php?tid=47288722&pid=2002&to=1",
+        )
+        self.manager.crowd_posts = watcher.upsert_crowd_posts_jsonl(
+            self.manager.crowd_jsonl_path,
+            [p1],
+            primary_author_id=150058,
+        )
+
+        mock_ai = {
+            "slot": "手动解读",
+            "model": "gpt-test",
+            "generated_at": "2026-12-10 15:08:00",
+            "market_snapshot": "",
+            "sample_count": 1,
+            "content": "情绪温度：55分 - 多空分歧偏稳\n核心分歧与线索：关注明天回踩缩量",
+        }
+        with (
+            patch.object(watcher, "fetch_market_snapshot", return_value="科创50 +0.51%"),
+            patch.object(watcher, "generate_ai_crowd_digest", return_value=mock_ai),
+            patch.object(watcher, "send_notifications", return_value=["bark", "serverchan"]) as mock_send,
+        ):
+            code, body = self._req("/api/crowd/ai-summary", method="POST", payload={"push": True})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["crowd"]["ai_summary"]["model"], "gpt-test")
+        self.assertIn("多空分歧偏稳", body["crowd"]["ai_summary"]["content"])
+        mock_send.assert_called_once()
+        self.assertTrue((self.base_dir / "logs" / "latest_ai_summary.json").exists())
+
+    def test_https_forwarded_proto_sets_secure_cookie(self) -> None:
+        req = urllib_request.Request(
+            self.base_url + "/api/login",
+            data=json.dumps({"password": "secret123"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Forwarded-Proto": "https"},
+            method="POST",
+        )
+        opener_no_jar = urllib_request.build_opener(urllib_request.ProxyHandler({}))
+        with opener_no_jar.open(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            set_cookie = resp.headers.get("Set-Cookie", "")
+        self.assertIn("HttpOnly", set_cookie)
+        self.assertIn("Secure", set_cookie)
+
 
 if __name__ == "__main__":
     unittest.main()
