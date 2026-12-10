@@ -1,0 +1,1358 @@
+#!/usr/bin/env python3
+"""
+NGA -阿狼- 发言高频监控 VPS 轻量网页管理后台（纯 Python 3 标准库，零第三方依赖）。
+
+特性：
+1. 适配 Linux VPS（Ubuntu / Debian / CentOS）与 Windows，支持手机/电脑浏览器随时访问；
+2. 内置密码登录保护 + HttpOnly Session Cookie + 登录防爆破限速；
+3. 支持在网页随时修改 NGA UID / CID、帖子 TID、作者 UID、轮询频率与 6 大手机推送渠道；
+4. 支持服务启动后自动开启高频监控（VPS 重启不掉线）、手动立即抓一次、预览最新 3 条、测试推送；
+5. 实时发言流（按盘面/闲聊筛选、点击直达原楼）、实时日志查看、一键下载完整 Markdown 存档。
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from dataclasses import asdict
+from datetime import datetime
+import hmac
+from http import cookies as http_cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import logging
+import os
+from pathlib import Path
+import secrets
+import threading
+import time
+from typing import Any
+from urllib import parse as urllib_parse
+
+import watcher
+
+
+class RingLogHandler(logging.Handler):
+    """在内存中保留最近 200 条运行日志供 Web 后台实时查询。"""
+
+    def __init__(self, maxlen: int = 200) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+        self._lines: deque[dict[str, str]] = deque(maxlen=maxlen)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = self.format(record)
+            with self._lock:
+                self._lines.append({"level": record.levelname, "text": msg})
+        except Exception:
+            pass
+
+    def snapshot(self) -> list[dict[str, str]]:
+        with self._lock:
+            return list(self._lines)
+
+
+class MonitorManager:
+    """线程安全的监控控制器与内存发言缓存。"""
+
+    def __init__(self, base_dir: Path, config_path: Path) -> None:
+        self.base_dir = base_dir
+        self.config_path = config_path
+        self.state_path = base_dir / "state.json"
+        self.logs_dir = base_dir / "logs"
+
+        self.log_buffer = RingLogHandler(maxlen=250)
+        self.log_buffer.setFormatter(
+            logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+        )
+        self.logger = watcher.setup_logging(self.logs_dir / "watcher.log")
+        self.logger.addHandler(self.log_buffer)
+
+        self._lock = threading.RLock()
+        self.cfg: dict[str, Any] = watcher.load_config(self.config_path)
+        self.state: dict[str, Any] = watcher.load_state(self.state_path)
+
+        # 确保存在后台登录密码：优先环境变量 WEB_PASSWORD -> config.json -> 自动生成随机密码并写回
+        env_pw = os.environ.get("WEB_PASSWORD", "").strip()
+        web_cfg = self.cfg.setdefault("web", {})
+        if env_pw:
+            web_cfg["password"] = env_pw
+            watcher.save_config(self.config_path, self.cfg)
+        elif not str(web_cfg.get("password", "")).strip():
+            generated = secrets.token_urlsafe(12)
+            web_cfg["password"] = generated
+            watcher.save_config(self.config_path, self.cfg)
+            self.logger.warning(
+                "检测到未设置 Web 后台密码，已自动生成随机密码并写入 config.json：%s（请登录后台或编辑 config.json 修改）",
+                generated,
+            )
+
+        self.recent_posts: deque[dict[str, Any]] = deque(maxlen=100)
+        for item in reversed(watcher.load_recent_posts_jsonl(self.logs_dir / "recent_posts.jsonl", limit=100)):
+            self.recent_posts.appendleft(item)
+        self.is_running = False
+        self.status_text = "已停止"
+        self.status_mode = "stopped"  # stopped | trading | burst | off_hours | paused
+        self.last_error = ""
+        self.next_check_ts = 0.0
+
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+        # Session 与防爆破记录
+        self._sessions: dict[str, float] = {}
+        self._login_failures: dict[str, list[float]] = {}
+
+    @property
+    def archive_path(self) -> Path:
+        return self.logs_dir / f"alang_tid{self.cfg['tid']}.md"
+
+    def get_password(self) -> str:
+        with self._lock:
+            return str(self.cfg.get("web", {}).get("password", ""))
+
+    def verify_login(self, password: str, client_ip: str) -> tuple[bool, str, str]:
+        """校验密码并签发 Session Token，带每 IP 5 分钟 10 次防爆破保护。"""
+        now = time.time()
+        with self._lock:
+            fails = [ts for ts in self._login_failures.get(client_ip, []) if now - ts < 300]
+            self._login_failures[client_ip] = fails
+            if len(fails) >= 10:
+                return False, "", "错误次数过多，请 5 分钟后再试。"
+
+            expected = self.get_password()
+            if expected and hmac.compare_digest(password, expected):
+                self._login_failures.pop(client_ip, None)
+                token = secrets.token_urlsafe(32)
+                self._sessions[token] = now + 7 * 86400  # 7 天有效
+                # 顺手清理过期 session
+                self._sessions = {k: exp for k, exp in self._sessions.items() if exp > now}
+                return True, token, "登录成功"
+
+            fails.append(now)
+            self._login_failures[client_ip] = fails
+            return False, "", "密码错误"
+
+    def is_session_valid(self, token: str) -> bool:
+        if not token:
+            return False
+        now = time.time()
+        with self._lock:
+            exp = self._sessions.get(token, 0.0)
+            if exp > now:
+                return True
+            self._sessions.pop(token, None)
+            return False
+
+    def revoke_session(self, token: str) -> None:
+        with self._lock:
+            self._sessions.pop(token, None)
+
+    def get_public_status(self) -> dict[str, Any]:
+        with self._lock:
+            now = time.time()
+            rem = max(0, int(self.next_check_ts - now)) if self.is_running and self.next_check_ts > 0 else None
+            return {
+                "is_running": self.is_running,
+                "status_text": self.status_text,
+                "status_mode": self.status_mode,
+                "last_error": self.last_error,
+                "next_check_sec": rem,
+                "last_pid": int(self.state.get("last_pid", 0)),
+                "last_checked": str(self.state.get("last_checked", "")),
+                "tid": int(self.cfg.get("tid", 47288722)),
+                "author_id": int(self.cfg.get("author_id", 150058)),
+                "cookie_configured": watcher.is_cookie_configured(str(self.cfg.get("nga_cookie", ""))),
+                "recent_count": len(self.recent_posts),
+                "server_time": datetime.now(watcher.BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+            }
+
+    def get_editable_config(self) -> dict[str, Any]:
+        with self._lock:
+            uid, cid = watcher.extract_uid_cid(str(self.cfg.get("nga_cookie", "")))
+            poll = self.cfg.get("polling", {})
+            notify = self.cfg.get("notify", {})
+            features = self.cfg.get("features", {})
+            web_cfg = self.cfg.get("web", {})
+            return {
+                "nga_uid": uid,
+                "nga_cid": cid,
+                "tid": int(self.cfg.get("tid", 47288722)),
+                "author_id": int(self.cfg.get("author_id", 150058)),
+                "mute_chat_push": bool(self.cfg.get("mute_chat_push", True)),
+                "polling": {
+                    "trading_interval_min_sec": int(poll.get("trading_interval_min_sec", 18)),
+                    "trading_interval_max_sec": int(poll.get("trading_interval_max_sec", 28)),
+                    "burst_duration_sec": int(poll.get("burst_duration_sec", 180)),
+                    "burst_interval_min_sec": int(poll.get("burst_interval_min_sec", 10)),
+                    "burst_interval_max_sec": int(poll.get("burst_interval_max_sec", 15)),
+                    "off_hours_interval_min_sec": int(poll.get("off_hours_interval_min_sec", 300)),
+                    "off_hours_interval_max_sec": int(poll.get("off_hours_interval_max_sec", 600)),
+                },
+                "notify": {
+                    "windows_toast": bool(notify.get("windows_toast", False)),
+                    "bark_url": str(notify.get("bark_url", "")),
+                    "bark_urgent_sound": str(notify.get("bark_urgent_sound", "")),
+                    "feishu_webhook": str(notify.get("feishu_webhook", "")),
+                    "dingtalk_webhook": str(notify.get("dingtalk_webhook", "")),
+                    "wecom_webhook": str(notify.get("wecom_webhook", "")),
+                    "pushplus_token": str(notify.get("pushplus_token", "")),
+                    "serverchan_sendkey": str(notify.get("serverchan_sendkey", "")),
+                },
+                "features": {
+                    "attach_market_quote": bool(features.get("attach_market_quote", True)),
+                    "market_quote_codes": list(features.get("market_quote_codes") or ["sh000688", "sh588170"]),
+                    "detect_edits": bool(features.get("detect_edits", True)),
+                    "check_new_thread": bool(features.get("check_new_thread", True)),
+                    "new_thread_interval_min": int(features.get("new_thread_interval_min", 30)),
+                    "batch_merge_threshold": int(features.get("batch_merge_threshold", 3)),
+                    "error_alert_threshold": int(features.get("error_alert_threshold", 3)),
+                },
+                "web": {
+                    "auto_start": bool(web_cfg.get("auto_start", True)),
+                },
+            }
+
+    def update_config(self, payload: dict[str, Any]) -> tuple[bool, str]:
+        with self._lock:
+            cur_poll = dict(self.cfg.get("polling", {}))
+            try:
+                tid = int(payload.get("tid", self.cfg["tid"]))
+                author_id = int(payload.get("author_id", self.cfg["author_id"]))
+                poll_in = payload.get("polling", {})
+                t_min = max(10, int(poll_in.get("trading_interval_min_sec", cur_poll.get("trading_interval_min_sec", 18))))
+                t_max = max(t_min, int(poll_in.get("trading_interval_max_sec", cur_poll.get("trading_interval_max_sec", 28))))
+                b_dur = max(0, int(poll_in.get("burst_duration_sec", cur_poll.get("burst_duration_sec", 180))))
+                b_min = max(8, int(poll_in.get("burst_interval_min_sec", cur_poll.get("burst_interval_min_sec", 10))))
+                b_max = max(b_min, int(poll_in.get("burst_interval_max_sec", cur_poll.get("burst_interval_max_sec", 15))))
+                o_min = max(60, int(poll_in.get("off_hours_interval_min_sec", cur_poll.get("off_hours_interval_min_sec", 300))))
+                o_max = max(o_min, int(poll_in.get("off_hours_interval_max_sec", cur_poll.get("off_hours_interval_max_sec", 600))))
+            except (TypeError, ValueError):
+                return False, "帖子 TID、作者 UID 和轮询间隔必须是正整数。"
+
+            nga_uid = str(payload.get("nga_uid", "")).strip()
+            nga_cid = str(payload.get("nga_cid", "")).strip()
+            cookie_str = watcher.build_cookie_string(
+                nga_uid,
+                nga_cid,
+                extra_cookie=str(self.cfg.get("nga_cookie", "")),
+            )
+
+            self.cfg["tid"] = tid
+            self.cfg["author_id"] = author_id
+            self.cfg["nga_cookie"] = cookie_str
+            self.cfg["mute_chat_push"] = bool(payload.get("mute_chat_push", True))
+            cur_poll.update(
+                {
+                    "trading_interval_min_sec": t_min,
+                    "trading_interval_max_sec": t_max,
+                    "burst_duration_sec": b_dur,
+                    "burst_interval_min_sec": b_min,
+                    "burst_interval_max_sec": b_max,
+                    "off_hours_interval_min_sec": o_min,
+                    "off_hours_interval_max_sec": o_max,
+                }
+            )
+            self.cfg["polling"] = cur_poll
+
+            notify_in = payload.get("notify", {})
+            if isinstance(notify_in, dict):
+                cur_notify = self.cfg.setdefault("notify", {})
+                cur_notify["windows_toast"] = bool(notify_in.get("windows_toast", False))
+                for key in (
+                    "bark_url",
+                    "bark_urgent_sound",
+                    "feishu_webhook",
+                    "dingtalk_webhook",
+                    "wecom_webhook",
+                    "pushplus_token",
+                    "serverchan_sendkey",
+                ):
+                    if key in notify_in:
+                        cur_notify[key] = str(notify_in[key]).strip()
+
+            feat_in = payload.get("features")
+            if isinstance(feat_in, dict):
+                cur_feat = self.cfg.setdefault("features", {})
+                for bkey in ("attach_market_quote", "detect_edits", "check_new_thread"):
+                    if bkey in feat_in:
+                        cur_feat[bkey] = bool(feat_in[bkey])
+                if "market_quote_codes" in feat_in:
+                    raw_codes = feat_in["market_quote_codes"]
+                    if isinstance(raw_codes, str):
+                        codes = [c.strip().lower() for c in raw_codes.replace("，", ",").split(",") if c.strip()]
+                    elif isinstance(raw_codes, list):
+                        codes = [str(c).strip().lower() for c in raw_codes if str(c).strip()]
+                    else:
+                        codes = ["sh000688", "sh588170"]
+                    cur_feat["market_quote_codes"] = codes or ["sh000688", "sh588170"]
+                try:
+                    if "new_thread_interval_min" in feat_in:
+                        cur_feat["new_thread_interval_min"] = max(10, int(feat_in["new_thread_interval_min"]))
+                    if "batch_merge_threshold" in feat_in:
+                        cur_feat["batch_merge_threshold"] = max(0, int(feat_in["batch_merge_threshold"]))
+                    if "error_alert_threshold" in feat_in:
+                        cur_feat["error_alert_threshold"] = max(1, int(feat_in["error_alert_threshold"]))
+                except (TypeError, ValueError):
+                    return False, "智能告警与合并阈值参数必须是整数。"
+
+            web_in = payload.get("web", {})
+            if isinstance(web_in, dict):
+                cur_web = self.cfg.setdefault("web", {})
+                if "auto_start" in web_in:
+                    cur_web["auto_start"] = bool(web_in["auto_start"])
+                new_pw = str(web_in.get("new_password", "")).strip()
+                if new_pw:
+                    if len(new_pw) < 6:
+                        return False, "新后台密码至少需要 6 位。"
+                    cur_web["password"] = new_pw
+
+            watcher.save_config(self.config_path, self.cfg)
+            self.logger.info("已通过 Web 后台更新配置（tid=%s, author_id=%s）。", tid, author_id)
+            return True, "配置已保存"
+
+    def _record_posts(self, posts: list[watcher.NgaPost], is_preview: bool = False) -> None:
+        with self._lock:
+            existing_keys = {
+                (item.get("pid"), item.get("is_preview", False), item.get("is_edited", False), item.get("body_text", ""))
+                for item in self.recent_posts
+            }
+            for p in posts:
+                key = (p.pid, is_preview, p.is_edited, p.body_text)
+                if key in existing_keys:
+                    continue
+                item = asdict(p)
+                item["is_preview"] = is_preview
+                self.recent_posts.appendleft(item)
+                existing_keys.add(key)
+
+    def start(self) -> tuple[bool, str]:
+        with self._lock:
+            if self.is_running:
+                return True, "监控已在运行中"
+            if not watcher.is_cookie_configured(str(self.cfg.get("nga_cookie", ""))):
+                return False, "尚未填写有效的 NGA UID 和 CID，请先在“账号配置”页保存。"
+            self._stop_event.clear()
+            self._wake_event.clear()
+            self.is_running = True
+            self.last_error = ""
+            self.status_text = "正在启动..."
+            self.status_mode = "trading"
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
+            return True, "高频监控已启动"
+
+    def stop(self) -> tuple[bool, str]:
+        with self._lock:
+            self.is_running = False
+            self._stop_event.set()
+            self._wake_event.set()
+            self.next_check_ts = 0.0
+            self.status_text = "已停止"
+            self.status_mode = "stopped"
+            watcher.save_state(self.state_path, self.state)
+            self.logger.info("监控已停止。")
+            return True, "监控已停止"
+
+    def close(self) -> None:
+        """停止监控并关闭日志文件句柄，确保进程优雅退出。"""
+        self.stop()
+        for handler in list(self.logger.handlers):
+            try:
+                handler.close()
+            except Exception:
+                pass
+            self.logger.removeHandler(handler)
+
+    def trigger_check_now(self) -> tuple[bool, str, list[dict[str, Any]]]:
+        with self._lock:
+            if not watcher.is_cookie_configured(str(self.cfg.get("nga_cookie", ""))):
+                return False, "请先配置有效的 NGA UID 和 CID。", []
+            if self.is_running:
+                self.logger.info("收到 Web 指令：立即触发一次检查...")
+                self._wake_event.set()
+                return True, "已触发后台立即检查，请稍候 2 秒刷新状态。", []
+
+        # 未开启守护循环时直接同步检查一次
+        try:
+            with self._lock:
+                new_posts = watcher.check_once(self.cfg, self.state, self.archive_path, self.logger)
+                watcher.save_state(self.state_path, self.state)
+            if new_posts:
+                self._record_posts(new_posts, is_preview=False)
+                return True, f"捕获 {len(new_posts)} 条新发言！", [asdict(p) for p in new_posts]
+            return True, "检查完成，暂无新发言。", []
+        except Exception as exc:
+            self.logger.error("单次检查失败：%s", exc)
+            return False, str(exc), []
+
+    def fetch_latest_preview(self) -> tuple[bool, str, list[dict[str, Any]]]:
+        with self._lock:
+            if not watcher.is_cookie_configured(str(self.cfg.get("nga_cookie", ""))):
+                return False, "请先配置有效的 NGA UID 和 CID。", []
+            tid = int(self.cfg["tid"])
+            author_id = int(self.cfg["author_id"])
+            cookie = str(self.cfg.get("nga_cookie", ""))
+
+        try:
+            res = watcher.fetch_nga_page(tid=tid, author_id=author_id, page="e", cookie=cookie)
+            latest = res.posts[-5:]
+            self._record_posts(latest, is_preview=True)
+            self.logger.info("预览拉取成功：《%s》第 %d 页，最新 %d 条。", res.thread_title, res.current_page, len(latest))
+            return True, f"拉取成功（第 {res.current_page} 页）", [asdict(p) for p in reversed(latest)]
+        except Exception as exc:
+            self.logger.error("预览拉取失败：%s", exc)
+            return False, str(exc), []
+
+    def test_notify(self) -> tuple[bool, str]:
+        with self._lock:
+            tid = int(self.cfg["tid"])
+            author_id = int(self.cfg["author_id"])
+            notify_cfg = dict(self.cfg.get("notify", {}))
+        title = "[测试] NGA 阿狼监控通知已连通"
+        body = (
+            "如果你在手机上看到了这条消息，说明 VPS 推送配置成功！\n"
+            f"监控帖子：tid={tid} | 作者 UID={author_id}\n"
+            f"测试时间：{datetime.now(watcher.BEIJING_TZ).strftime('%Y-%m-%d %H:%M:%S')}"
+        )
+        url = f"https://bbs.nga.cn/read.php?tid={tid}&authorid={author_id}"
+        channels = watcher.send_notifications(title, body, url, notify_cfg, self.logger)
+        if not channels:
+            return False, "未启用任何手机推送渠道，请先在“手机推送”页填写 Bark/飞书/钉钉/企微/PushPlus/Server酱 并保存。"
+        return True, f"已向以下渠道发送测试消息：{', '.join(channels)}"
+
+    def _loop(self) -> None:
+        tracker = watcher.FailureTracker()
+        self.logger.info("VPS 后台高频监控线程已启动。")
+
+        while not self._stop_event.is_set():
+            now_bj = datetime.now(watcher.BEIJING_TZ)
+            is_trading = watcher.is_a_share_trading_time(now_bj)
+            with self._lock:
+                self.status_mode = "trading" if is_trading else "off_hours"
+                self.status_text = "交易时段高频监控中" if is_trading else "非交易时段低频监控中"
+                cfg_snap = json.loads(json.dumps(self.cfg))
+                state_work = json.loads(json.dumps(self.state))
+                archive_path = self.archive_path
+
+            try:
+                new_posts = watcher.check_once(cfg_snap, state_work, archive_path, self.logger)
+                with self._lock:
+                    self.state = state_work
+                    watcher.save_state(self.state_path, self.state)
+                    self.last_error = ""
+                    state_snap = dict(self.state)
+                if new_posts:
+                    self._record_posts(new_posts, is_preview=False)
+                tracker.record_success(cfg_snap, self.logger)
+                now_after = datetime.now(watcher.BEIJING_TZ)
+                if watcher.is_burst_mode_active(cfg_snap, now_after, state=state_snap):
+                    with self._lock:
+                        self.status_mode = "burst"
+                        self.status_text = "连发爆发跟盯中"
+                sleep_sec = watcher.compute_next_sleep_seconds(cfg_snap, now_after, state=state_snap)
+            except watcher.NgaAuthOrLimitError as exc:
+                self.logger.error("触发安全保护：%s", exc)
+                if exc.requires_pause:
+                    watcher.send_notifications(
+                        "[报警] NGA 阿狼监控已自动暂停",
+                        f"{exc}\n\n请登录 VPS 网页后台更新 UID/CID 后重新点击启动。",
+                        f"https://bbs.nga.cn/read.php?tid={cfg_snap['tid']}&authorid={cfg_snap['author_id']}",
+                        cfg_snap.get("notify", {}),
+                        self.logger,
+                        level="timeSensitive",
+                    )
+                    with self._lock:
+                        self.is_running = False
+                        self.status_mode = "paused"
+                        self.status_text = "已暂停（需检查 UID/CID）"
+                        self.last_error = str(exc)
+                        self.next_check_ts = 0.0
+                    return
+                err_cnt = tracker.record_error(str(exc), cfg_snap, self.logger)
+                sleep_sec = watcher.compute_error_backoff_seconds(err_cnt, is_trading=is_trading, is_rate_limit=True)
+                with self._lock:
+                    self.last_error = str(exc)
+                self.logger.warning("限流退避（第 %d 次），等待 %d 秒后再试。", err_cnt, sleep_sec)
+            except watcher.NgaFetchError as exc:
+                err_cnt = tracker.record_error(str(exc), cfg_snap, self.logger)
+                sleep_sec = watcher.compute_error_backoff_seconds(err_cnt, is_trading=is_trading, is_rate_limit=False)
+                with self._lock:
+                    self.last_error = str(exc)
+                self.logger.warning("抓取异常（第 %d 次）：%s；%d 秒后重试。", err_cnt, exc, sleep_sec)
+            except Exception as exc:
+                err_cnt = tracker.record_error(str(exc), cfg_snap, self.logger)
+                sleep_sec = watcher.compute_error_backoff_seconds(err_cnt, is_trading=is_trading, is_rate_limit=False)
+                with self._lock:
+                    self.last_error = str(exc)
+                self.logger.error("未知异常（第 %d 次）：%s；%d 秒后重试。", err_cnt, exc, sleep_sec)
+
+            with self._lock:
+                self.next_check_ts = time.time() + sleep_sec
+            self._wake_event.clear()
+            self._wake_event.wait(timeout=sleep_sec)
+
+
+HTML_PAGE = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>NGA -阿狼- 高频监控后台</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --card: #1e293b;
+    --card-2: #0b1220;
+    --border: #334155;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --green: #10b981;
+    --blue: #3b82f6;
+    --red: #ef4444;
+    --amber: #f59e0b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 16px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+    margin-bottom: 14px;
+  }
+  .topbar {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
+  }
+  .brand { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+  .pill {
+    font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px;
+    background: #334155; color: #e2e8f0;
+  }
+  .pill.trading { background: #065f46; color: #a7f3d0; }
+  .pill.burst { background: #92400e; color: #fde68a; }
+  .pill.off_hours { background: #1e3a8a; color: #bfdbfe; }
+  .pill.paused { background: #9a3412; color: #fed7aa; }
+  .meta-row { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; color: var(--muted); margin-top: 8px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  button {
+    border: 1px solid var(--border);
+    background: #334155;
+    color: var(--text);
+    padding: 8px 14px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button:hover { filter: brightness(1.12); }
+  button.primary { background: var(--green); border-color: var(--green); color: #022c22; }
+  button.danger { background: var(--red); border-color: var(--red); color: #fff; }
+  button.blue { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+  .tab-btn { background: transparent; border: 1px solid var(--border); color: var(--muted); }
+  .tab-btn.active { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  input[type="text"], input[type="password"], input[type="number"] {
+    width: 100%;
+    padding: 9px 11px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--card-2);
+    color: var(--text);
+    font-size: 14px;
+  }
+  .inline-input { display: flex; gap: 6px; }
+  .check-row { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 12px; font-size: 14px; }
+  .check-row label { display: flex; align-items: center; gap: 6px; color: var(--text); font-size: 14px; margin: 0; cursor: pointer; }
+  .post {
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    margin-bottom: 10px;
+  }
+  .post-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 13px; }
+  .badge { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 5px; }
+  .badge.market { background: #dc2626; color: #fff; }
+  .badge.chat { background: #475569; color: #e2e8f0; }
+  .badge.urgent { background: #d97706; color: #fff; }
+  .badge.edited { background: #7c3aed; color: #fff; }
+  .quote-pill {
+    margin-top: 8px;
+    padding: 5px 9px;
+    border-radius: 6px;
+    background: rgba(16, 185, 129, 0.10);
+    border: 1px solid rgba(16, 185, 129, 0.25);
+    color: #a7f3d0;
+    font-size: 12px;
+  }
+  .img-grid { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  .img-grid img {
+    max-width: 240px; max-height: 180px; border-radius: 8px;
+    border: 1px solid var(--border); object-fit: cover;
+  }
+  .quote {
+    border-left: 3px solid var(--blue);
+    background: rgba(59, 130, 246, 0.08);
+    padding: 6px 10px;
+    margin: 6px 0 8px;
+    border-radius: 0 6px 6px 0;
+    color: #cbd5e1;
+    font-size: 13px;
+    white-space: pre-wrap;
+  }
+  .body { white-space: pre-wrap; font-size: 14px; color: #f8fafc; }
+  .post-foot { margin-top: 8px; font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; }
+  a { color: #60a5fa; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .log-box {
+    background: #020617;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+    height: 420px;
+    overflow-y: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    white-space: pre-wrap;
+  }
+  .log-WARNING { color: #fbbf24; }
+  .log-ERROR { color: #f87171; }
+  .toast {
+    position: fixed; right: 16px; bottom: 16px;
+    background: #0f172a; border: 1px solid var(--blue); color: #fff;
+    padding: 10px 14px; border-radius: 8px; font-size: 13px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45); display: none; z-index: 999;
+  }
+  .login-box { max-width: 380px; margin: 12vh auto; }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .err-banner {
+    background: rgba(239, 68, 68, 0.14); border: 1px solid #ef4444;
+    color: #fecaca; padding: 10px 12px; border-radius: 8px; font-size: 13px; margin-top: 10px; display: none;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <!-- 登录界面 -->
+  <div id="loginView" class="card login-box" style="display:none;">
+    <h2 style="margin-top:0;">NGA -阿狼- 监控后台登录</h2>
+    <p class="hint">保护你的 NGA Cookie 与手机推送令牌，请输入后台访问密码。</p>
+    <label for="loginPw">访问密码</label>
+    <input id="loginPw" type="password" placeholder="输入 config.json 中的后台密码" onkeydown="if(event.key==='Enter') doLogin()" />
+    <div style="margin-top:12px;">
+      <button class="blue" style="width:100%;" onclick="doLogin()">登录后台</button>
+    </div>
+    <div id="loginErr" class="err-banner"></div>
+  </div>
+
+  <!-- 主管理后台 -->
+  <div id="appView" style="display:none;">
+    <div class="card">
+      <div class="topbar">
+        <div class="brand">
+          <span>NGA -阿狼- 高频监控</span>
+          <span id="statusPill" class="pill">加载中...</span>
+        </div>
+        <button onclick="doLogout()">退出登录</button>
+      </div>
+      <div class="meta-row">
+        <span id="metaCountdown">下次检查：--</span>
+        <span id="metaBaseline">当前基线 pid：--</span>
+        <span id="metaLastCheck">上次检查：--</span>
+        <span id="metaServerTime">北京时间：--</span>
+      </div>
+      <div id="errBanner" class="err-banner"></div>
+      <div class="actions">
+        <button id="btnToggle" class="primary" onclick="toggleMonitor()">▶ 启动高频监控</button>
+        <button onclick="checkNow()">⚡ 立即检查一次</button>
+        <button onclick="previewLatest()">👀 查看最新 5 条</button>
+        <button onclick="testNotify()">🔔 测试手机推送</button>
+        <button onclick="window.open('/api/archive/download', '_blank')">📥 下载 Markdown 存档</button>
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab-btn active" onclick="switchTab('feed', this)">实时发言流</button>
+      <button class="tab-btn" onclick="switchTab('account', this)">账号（UID / CID）与频率</button>
+      <button class="tab-btn" onclick="switchTab('push', this)">手机推送渠道</button>
+      <button class="tab-btn" onclick="switchTab('logs', this)">实时运行日志</button>
+    </div>
+
+    <!-- Tab 1: 发言流 -->
+    <div id="panel-feed" class="panel active card">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; flex-wrap:wrap; gap:8px;">
+        <div style="display:flex; gap:8px;">
+          <button id="fltAll" class="blue" onclick="setFilter('all')">全部发言</button>
+          <button id="fltMarket" onclick="setFilter('market')">只看 [盘面]</button>
+        </div>
+        <span class="hint">页面每 8 秒自动同步一次最新状态与发言</span>
+      </div>
+      <div id="feedList"><p class="hint">暂无捕获记录，点击上方“查看最新 5 条”可立即预览验证。</p></div>
+    </div>
+
+    <!-- Tab 2: 账号与监控设置 -->
+    <div id="panel-account" class="panel card">
+      <div class="grid">
+        <div>
+          <label>NGA 账号 UID（ngaPassportUid）</label>
+          <input id="cfgUid" type="text" placeholder="例如：12345678" />
+        </div>
+        <div>
+          <label>NGA 登录 CID（ngaPassportCid）</label>
+          <div class="inline-input">
+            <input id="cfgCid" type="password" placeholder="粘贴你的 ngaPassportCid" />
+            <button type="button" onclick="toggleSecret('cfgCid')">显隐</button>
+          </div>
+        </div>
+        <div>
+          <label>目标帖子 TID</label>
+          <input id="cfgTid" type="number" />
+        </div>
+        <div>
+          <label>目标作者 UID（阿狼为 150058）</label>
+          <input id="cfgAuthor" type="number" />
+        </div>
+        <div>
+          <label>交易时段最小间隔（秒，最低 10）</label>
+          <input id="cfgTradeMin" type="number" />
+        </div>
+        <div>
+          <label>交易时段最大间隔（秒）</label>
+          <input id="cfgTradeMax" type="number" />
+        </div>
+        <div>
+          <label>连发爆发期最小间隔（秒，最低 8）</label>
+          <input id="cfgBurstMin" type="number" />
+        </div>
+        <div>
+          <label>连发爆发期最大间隔（秒）</label>
+          <input id="cfgBurstMax" type="number" />
+        </div>
+        <div>
+          <label>爆发期持续时长（秒，0 表示关闭）</label>
+          <input id="cfgBurstDur" type="number" />
+        </div>
+        <div>
+          <label>非交易时段最小间隔（秒）</label>
+          <input id="cfgOffMin" type="number" />
+        </div>
+        <div>
+          <label>非交易时段最大间隔（秒）</label>
+          <input id="cfgOffMax" type="number" />
+        </div>
+        <div>
+          <label>附加行情代码（逗号分隔，如 sh000688,sh588170）</label>
+          <input id="cfgQuoteCodes" type="text" placeholder="sh000688,sh588170" />
+        </div>
+        <div>
+          <label>积压合并推送阈值（条，0=关闭合并）</label>
+          <input id="cfgBatchMerge" type="number" />
+        </div>
+        <div>
+          <label>连续抓取失败告警阈值（次）</label>
+          <input id="cfgErrAlert" type="number" />
+        </div>
+        <div>
+          <label>换新帖巡检间隔（交易时段分钟）</label>
+          <input id="cfgThreadInt" type="number" />
+        </div>
+        <div>
+          <label>修改后台登录密码（留空则不修改，至少 6 位）</label>
+          <input id="cfgNewPw" type="password" placeholder="不修改请留空" />
+        </div>
+      </div>
+
+      <div class="check-row">
+        <label><input id="cfgMuteChat" type="checkbox" /> 静音 [闲聊/追剧] 推送（仍自动写入存档）</label>
+        <label><input id="cfgAutoStart" type="checkbox" /> VPS 重启后自动开启监控</label>
+        <label><input id="cfgAttachQuote" type="checkbox" /> 盘面推送附带实时行情与两市成交额</label>
+        <label><input id="cfgDetectEdits" type="checkbox" /> 检测原楼二次编辑补充</label>
+        <label><input id="cfgCheckThread" type="checkbox" /> 低频检测作者新开主题帖</label>
+      </div>
+
+      <div class="actions">
+        <button class="primary" onclick="saveConfig()">💾 保存配置</button>
+      </div>
+      <p class="hint">
+        获取方法：浏览器登录 bbs.nga.cn → 按 F12 → Application（应用）→ Cookies → https://bbs.nga.cn → 复制 ngaPassportUid 与 ngaPassportCid。
+      </p>
+    </div>
+
+    <!-- Tab 3: 手机推送 -->
+    <div id="panel-push" class="panel card">
+      <p class="hint" style="margin-top:0;">填哪个渠道就推哪个，留空自动关闭。推荐 <strong>Bark + Server酱</strong> 双通道（支持 Server酱 Turbo <code>SCT...</code> 与 Server酱³ <code>sctp...</code>），也兼容飞书 / 钉钉 / 企业微信 / PushPlus。</p>
+      <div class="grid">
+        <div>
+          <label>iPhone Bark URL（推荐）</label>
+          <input id="cfgBark" type="text" placeholder="https://api.day.app/你的Key" />
+        </div>
+        <div>
+          <label>Bark 重点信号铃声（选填，如 bell / minuet，留空默认）</label>
+          <input id="cfgBarkSound" type="text" placeholder="留空使用系统默认，重点消息自动穿透专注模式" />
+        </div>
+        <div>
+          <label>Server酱 SendKey 或推送 URL（支持 Turbo 与 Server酱³）</label>
+          <input id="cfgServerchan" type="text" placeholder="填入 SCT... / sctp... 或完整推送 URL" />
+        </div>
+        <div>
+          <label>微信 PushPlus Token（选填）</label>
+          <input id="cfgPushplus" type="text" placeholder="粘贴 pushplus.plus 获取的 token" />
+        </div>
+        <div>
+          <label>飞书自定义群机器人 Webhook（选填）</label>
+          <input id="cfgFeishu" type="text" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+        </div>
+        <div>
+          <label>钉钉群机器人 Webhook（选填，安全关键词填：阿狼）</label>
+          <input id="cfgDingtalk" type="text" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..." />
+        </div>
+        <div>
+          <label>企业微信群机器人 Webhook（选填）</label>
+          <input id="cfgWecom" type="text" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." />
+        </div>
+      </div>
+      <div class="actions">
+        <button class="primary" onclick="saveConfig()">💾 保存推送设置</button>
+        <button class="blue" onclick="saveAndTestNotify()">💾 保存并发送测试推送</button>
+      </div>
+    </div>
+
+    <!-- Tab 4: 日志 -->
+    <div id="panel-logs" class="panel card">
+      <div id="logBox" class="log-box"></div>
+    </div>
+  </div>
+</div>
+<div id="toast" class="toast"></div>
+
+<script>
+let currentFilter = 'all';
+let isRunning = false;
+let pollTimer = null;
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => { el.style.display = 'none'; }, 3200);
+}
+
+function esc(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function toggleSecret(id) {
+  const el = document.getElementById(id);
+  el.type = el.type === 'password' ? 'text' : 'password';
+}
+
+function switchTab(name, btn) {
+  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('panel-' + name).classList.add('active');
+  btn.classList.add('active');
+}
+
+function setFilter(f) {
+  currentFilter = f;
+  document.getElementById('fltAll').className = f === 'all' ? 'blue' : '';
+  document.getElementById('fltMarket').className = f === 'market' ? 'blue' : '';
+  refreshAll();
+}
+
+async function api(path, method = 'GET', body = null) {
+  const opts = { method, headers: {} };
+  if (body !== null) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const resp = await fetch(path, opts);
+  const data = await resp.json().catch(() => ({ ok: false, message: '响应解析失败' }));
+  if (resp.status === 401) {
+    showLogin();
+    throw new Error('AUTH_REQUIRED');
+  }
+  return data;
+}
+
+function showLogin() {
+  clearInterval(pollTimer);
+  document.getElementById('appView').style.display = 'none';
+  document.getElementById('loginView').style.display = 'block';
+}
+
+function showApp() {
+  document.getElementById('loginView').style.display = 'none';
+  document.getElementById('appView').style.display = 'block';
+  loadConfig();
+  refreshAll();
+  clearInterval(pollTimer);
+  pollTimer = setInterval(refreshAll, 8000);
+}
+
+async function doLogin() {
+  const pw = document.getElementById('loginPw').value;
+  const errEl = document.getElementById('loginErr');
+  errEl.style.display = 'none';
+  const res = await api('/api/login', 'POST', { password: pw });
+  if (res.ok) {
+    document.getElementById('loginPw').value = '';
+    showApp();
+  } else {
+    errEl.textContent = res.message || '登录失败';
+    errEl.style.display = 'block';
+  }
+}
+
+async function doLogout() {
+  await api('/api/logout', 'POST');
+  showLogin();
+}
+
+async function loadConfig() {
+  try {
+    const res = await api('/api/config');
+    if (!res.ok) return;
+    const c = res.config;
+    document.getElementById('cfgUid').value = c.nga_uid || '';
+    document.getElementById('cfgCid').value = c.nga_cid || '';
+    document.getElementById('cfgTid').value = c.tid;
+    document.getElementById('cfgAuthor').value = c.author_id;
+    document.getElementById('cfgTradeMin').value = c.polling.trading_interval_min_sec;
+    document.getElementById('cfgTradeMax').value = c.polling.trading_interval_max_sec;
+    document.getElementById('cfgBurstMin').value = c.polling.burst_interval_min_sec;
+    document.getElementById('cfgBurstMax').value = c.polling.burst_interval_max_sec;
+    document.getElementById('cfgBurstDur').value = c.polling.burst_duration_sec;
+    document.getElementById('cfgOffMin').value = c.polling.off_hours_interval_min_sec;
+    document.getElementById('cfgOffMax').value = c.polling.off_hours_interval_max_sec;
+    document.getElementById('cfgMuteChat').checked = !!c.mute_chat_push;
+    document.getElementById('cfgAutoStart').checked = !!c.web.auto_start;
+    const f = c.features || {};
+    document.getElementById('cfgAttachQuote').checked = f.attach_market_quote !== false;
+    document.getElementById('cfgDetectEdits').checked = f.detect_edits !== false;
+    document.getElementById('cfgCheckThread').checked = f.check_new_thread !== false;
+    document.getElementById('cfgQuoteCodes').value = (f.market_quote_codes || ['sh000688', 'sh588170']).join(',');
+    document.getElementById('cfgBatchMerge').value = f.batch_merge_threshold ?? 3;
+    document.getElementById('cfgErrAlert').value = f.error_alert_threshold ?? 3;
+    document.getElementById('cfgThreadInt').value = f.new_thread_interval_min ?? 30;
+    document.getElementById('cfgBark').value = c.notify.bark_url || '';
+    document.getElementById('cfgBarkSound').value = c.notify.bark_urgent_sound || '';
+    document.getElementById('cfgFeishu').value = c.notify.feishu_webhook || '';
+    document.getElementById('cfgDingtalk').value = c.notify.dingtalk_webhook || '';
+    document.getElementById('cfgWecom').value = c.notify.wecom_webhook || '';
+    document.getElementById('cfgPushplus').value = c.notify.pushplus_token || '';
+    document.getElementById('cfgServerchan').value = c.notify.serverchan_sendkey || '';
+  } catch (e) {}
+}
+
+function collectConfigPayload() {
+  return {
+    nga_uid: document.getElementById('cfgUid').value.trim(),
+    nga_cid: document.getElementById('cfgCid').value.trim(),
+    tid: Number(document.getElementById('cfgTid').value),
+    author_id: Number(document.getElementById('cfgAuthor').value),
+    mute_chat_push: document.getElementById('cfgMuteChat').checked,
+    polling: {
+      trading_interval_min_sec: Number(document.getElementById('cfgTradeMin').value),
+      trading_interval_max_sec: Number(document.getElementById('cfgTradeMax').value),
+      burst_interval_min_sec: Number(document.getElementById('cfgBurstMin').value),
+      burst_interval_max_sec: Number(document.getElementById('cfgBurstMax').value),
+      burst_duration_sec: Number(document.getElementById('cfgBurstDur').value),
+      off_hours_interval_min_sec: Number(document.getElementById('cfgOffMin').value),
+      off_hours_interval_max_sec: Number(document.getElementById('cfgOffMax').value),
+    },
+    notify: {
+      windows_toast: false,
+      bark_url: document.getElementById('cfgBark').value.trim(),
+      bark_urgent_sound: document.getElementById('cfgBarkSound').value.trim(),
+      feishu_webhook: document.getElementById('cfgFeishu').value.trim(),
+      dingtalk_webhook: document.getElementById('cfgDingtalk').value.trim(),
+      wecom_webhook: document.getElementById('cfgWecom').value.trim(),
+      pushplus_token: document.getElementById('cfgPushplus').value.trim(),
+      serverchan_sendkey: document.getElementById('cfgServerchan').value.trim(),
+    },
+    features: {
+      attach_market_quote: document.getElementById('cfgAttachQuote').checked,
+      market_quote_codes: document.getElementById('cfgQuoteCodes').value.trim(),
+      detect_edits: document.getElementById('cfgDetectEdits').checked,
+      check_new_thread: document.getElementById('cfgCheckThread').checked,
+      new_thread_interval_min: Number(document.getElementById('cfgThreadInt').value),
+      batch_merge_threshold: Number(document.getElementById('cfgBatchMerge').value),
+      error_alert_threshold: Number(document.getElementById('cfgErrAlert').value),
+    },
+    web: {
+      auto_start: document.getElementById('cfgAutoStart').checked,
+      new_password: document.getElementById('cfgNewPw').value.trim(),
+    },
+  };
+}
+
+async function saveConfig() {
+  const res = await api('/api/config', 'POST', collectConfigPayload());
+  toast(res.message || (res.ok ? '已保存' : '保存失败'));
+  if (res.ok) {
+    document.getElementById('cfgNewPw').value = '';
+    refreshAll();
+  }
+  return res.ok;
+}
+
+async function saveAndTestNotify() {
+  const ok = await saveConfig();
+  if (ok) await testNotify();
+}
+
+async function toggleMonitor() {
+  const res = await api(isRunning ? '/api/stop' : '/api/start', 'POST');
+  toast(res.message);
+  refreshAll();
+}
+
+async function checkNow() {
+  toast('正在向 NGA 检查新发言...');
+  const res = await api('/api/check-now', 'POST');
+  toast(res.message);
+  refreshAll();
+}
+
+async function previewLatest() {
+  toast('正在拉取最新发言...');
+  const res = await api('/api/preview', 'POST');
+  toast(res.message);
+  refreshAll();
+}
+
+async function testNotify() {
+  const res = await api('/api/test-notify', 'POST');
+  toast(res.message);
+  refreshAll();
+}
+
+function renderPosts(posts) {
+  const box = document.getElementById('feedList');
+  const filtered = currentFilter === 'market' ? posts.filter(p => p.category === '盘面') : posts;
+  if (!filtered.length) {
+    box.innerHTML = '<p class="hint">当前筛选下暂无发言，可点击“查看最新 5 条”预览或等待新楼层。</p>';
+    return;
+  }
+  box.innerHTML = filtered.map(p => {
+    const badgeCls = p.category === '盘面' ? 'market' : 'chat';
+    const tagText = p.is_preview ? `预览·${p.category}` : p.category;
+    const extraBadges =
+      (p.is_edited ? '<span class="badge edited">补充编辑</span>' : '') +
+      (p.is_urgent ? '<span class="badge urgent">重点</span>' : '');
+    const quoteHtml = p.quote_text
+      ? `<div class="quote">回复 [${esc(p.quote_author || '楼友')}]：${esc(p.quote_text)}</div>`
+      : '';
+    const imgs = Array.isArray(p.image_urls) ? p.image_urls : [];
+    const imgHtml = imgs.length
+      ? `<div class="img-grid">${imgs.map(u => `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer"><img src="${esc(u)}" loading="lazy" referrerpolicy="no-referrer" alt="附件图" /></a>`).join('')}</div>`
+      : '';
+    const mktHtml = p.market_snapshot
+      ? `<div class="quote-pill">当时行情：${esc(p.market_snapshot)}</div>`
+      : '';
+    return `
+      <div class="post">
+        <div class="post-head">
+          <span class="badge ${badgeCls}">${esc(tagText)}</span>
+          ${extraBadges}
+          <strong>${esc(p.author_name)} #${esc(p.lou)}</strong>
+          <span style="color:#94a3b8;">${esc(p.post_date)}</span>
+        </div>
+        ${quoteHtml}
+        <div class="body">${esc(p.body_text)}</div>
+        ${imgHtml}
+        ${mktHtml}
+        <div class="post-foot">
+          <span>pid=${esc(p.pid)}</span>
+          <a href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">直达 NGA 原楼 &gt;&gt;</a>
+        </div>
+      </div>`;
+  }).join('');
+}
+
+async function refreshAll() {
+  try {
+    const res = await api('/api/dashboard');
+    if (!res.ok) return;
+    const st = res.status;
+    isRunning = !!st.is_running;
+    const pill = document.getElementById('statusPill');
+    pill.textContent = '● ' + st.status_text;
+    pill.className = 'pill ' + st.status_mode;
+
+    const btn = document.getElementById('btnToggle');
+    if (isRunning) {
+      btn.textContent = '■ 停止监控';
+      btn.className = 'danger';
+    } else {
+      btn.textContent = '▶ 启动高频监控';
+      btn.className = 'primary';
+    }
+
+    document.getElementById('metaCountdown').textContent =
+      '下次检查：' + (st.next_check_sec !== null ? `${st.next_check_sec} 秒后` : '--');
+    document.getElementById('metaBaseline').textContent =
+      '当前基线 pid：' + (st.last_pid > 0 ? st.last_pid : '首次运行自动建立');
+    document.getElementById('metaLastCheck').textContent =
+      '上次检查：' + (st.last_checked ? st.last_checked.slice(11, 19) : '--');
+    document.getElementById('metaServerTime').textContent = '北京时间：' + st.server_time;
+
+    const errEl = document.getElementById('errBanner');
+    if (st.last_error) {
+      errEl.textContent = '最近异常：' + st.last_error;
+      errEl.style.display = 'block';
+    } else {
+      errEl.style.display = 'none';
+    }
+
+    renderPosts(res.posts || []);
+
+    const logBox = document.getElementById('logBox');
+    logBox.innerHTML = (res.logs || []).map(l =>
+      `<div class="log-${esc(l.level)}">${esc(l.text)}</div>`
+    ).join('');
+    logBox.scrollTop = logBox.scrollHeight;
+  } catch (e) {}
+}
+
+(async function init() {
+  try {
+    const res = await api('/api/session');
+    if (res.authenticated) showApp();
+    else showLogin();
+  } catch (e) {
+    showLogin();
+  }
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def make_handler(manager: MonitorManager) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            # 静默常规 HTTP 访问日志，保持监控日志干净
+            return
+
+        def _client_ip(self) -> str:
+            forwarded = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+            return forwarded or (self.client_address[0] if self.client_address else "unknown")
+
+        def _session_token(self) -> str:
+            raw_cookie = self.headers.get("Cookie", "")
+            if not raw_cookie:
+                return ""
+            jar = http_cookies.SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+            except Exception:
+                return ""
+            morsel = jar.get("nga_watcher_session")
+            return morsel.value if morsel else ""
+
+        def _is_authed(self) -> bool:
+            return manager.is_session_valid(self._session_token())
+
+        def _send_json(self, status_code: int, payload: dict[str, Any], set_cookie: str | None = None) -> None:
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            if set_cookie is not None:
+                self.send_header("Set-Cookie", set_cookie)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _read_json_body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0 or length > 262144:
+                return {}
+            raw = self.rfile.read(length)
+            try:
+                val = json.loads(raw.decode("utf-8"))
+                return val if isinstance(val, dict) else {}
+            except Exception:
+                return {}
+
+        def do_GET(self) -> None:
+            parsed = urllib_parse.urlparse(self.path)
+            path = parsed.path
+
+            if path == "/":
+                data = HTML_PAGE.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+
+            if path == "/api/health":
+                self._send_json(200, {"ok": True})
+                return
+
+            if path == "/api/session":
+                self._send_json(200, {"ok": True, "authenticated": self._is_authed()})
+                return
+
+            if not self._is_authed():
+                self._send_json(401, {"ok": False, "message": "请先登录后台"})
+                return
+
+            if path == "/api/dashboard":
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "status": manager.get_public_status(),
+                        "posts": list(manager.recent_posts),
+                        "logs": manager.log_buffer.snapshot()[-120:],
+                    },
+                )
+                return
+
+            if path == "/api/config":
+                self._send_json(200, {"ok": True, "config": manager.get_editable_config()})
+                return
+
+            if path == "/api/archive/download":
+                archive = manager.archive_path
+                content = (
+                    archive.read_bytes()
+                    if archive.exists()
+                    else "# 尚无本地发言存档，监控捕获新发言后将自动写入。\n".encode("utf-8")
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                self.send_header("Content-Disposition", f'attachment; filename="{archive.name}"')
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+                return
+
+            self._send_json(404, {"ok": False, "message": "接口不存在"})
+
+        def do_POST(self) -> None:
+            parsed = urllib_parse.urlparse(self.path)
+            path = parsed.path
+
+            if path == "/api/login":
+                body = self._read_json_body()
+                ok, token, msg = manager.verify_login(str(body.get("password", "")), self._client_ip())
+                if ok:
+                    cookie = f"nga_watcher_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800"
+                    self._send_json(200, {"ok": True, "message": msg}, set_cookie=cookie)
+                else:
+                    self._send_json(403, {"ok": False, "message": msg})
+                return
+
+            if path == "/api/logout":
+                manager.revoke_session(self._session_token())
+                cookie = "nga_watcher_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+                self._send_json(200, {"ok": True, "message": "已退出"}, set_cookie=cookie)
+                return
+
+            if not self._is_authed():
+                self._send_json(401, {"ok": False, "message": "请先登录后台"})
+                return
+
+            if path == "/api/config":
+                ok, msg = manager.update_config(self._read_json_body())
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
+                return
+
+            if path == "/api/start":
+                ok, msg = manager.start()
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
+                return
+
+            if path == "/api/stop":
+                ok, msg = manager.stop()
+                self._send_json(200, {"ok": ok, "message": msg})
+                return
+
+            if path == "/api/check-now":
+                ok, msg, posts = manager.trigger_check_now()
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "posts": posts})
+                return
+
+            if path == "/api/preview":
+                ok, msg, posts = manager.fetch_latest_preview()
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "posts": posts})
+                return
+
+            if path == "/api/test-notify":
+                ok, msg = manager.test_notify()
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
+                return
+
+            self._send_json(404, {"ok": False, "message": "接口不存在"})
+
+    return Handler
+
+
+def create_server(manager: MonitorManager, host: str, port: int) -> ThreadingHTTPServer:
+    return ThreadingHTTPServer((host, port), make_handler(manager))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="NGA -阿狼- 高频监控 VPS 网页后台")
+    parser.add_argument("--config", default="config.json", help="配置文件路径（默认 config.json）")
+    parser.add_argument("--host", default="", help="监听地址（默认读取 config.json，通常 0.0.0.0）")
+    parser.add_argument("--port", type=int, default=0, help="监听端口（默认读取 config.json，通常 8765）")
+    parser.add_argument("--no-autostart", action="store_true", help="启动后台时不自动开始轮询")
+    args = parser.parse_args()
+
+    base_dir = watcher.get_app_dir()
+    config_path = Path(args.config)
+    if not config_path.is_absolute():
+        config_path = base_dir / config_path
+
+    manager = MonitorManager(base_dir=base_dir, config_path=config_path)
+    web_cfg = manager.cfg.get("web", {})
+    host = args.host or str(web_cfg.get("host", "0.0.0.0"))
+    port = args.port or int(web_cfg.get("port", 8765))
+
+    if (
+        not args.no_autostart
+        and bool(web_cfg.get("auto_start", True))
+        and watcher.is_cookie_configured(str(manager.cfg.get("nga_cookie", "")))
+    ):
+        ok, msg = manager.start()
+        manager.logger.info("自动启动监控结果：%s (%s)", ok, msg)
+
+    server = create_server(manager, host, port)
+    manager.logger.info("Web 管理后台已启动：http://%s:%d", host, port)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        manager.logger.info("收到退出信号，正在安全关闭后台服务...")
+    finally:
+        manager.stop()
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

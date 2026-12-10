@@ -1,0 +1,97 @@
+# NGA 特定作者高频监控与多渠道推送（默认追踪 `-阿狼-`）
+
+纯 Python 3 标准库（**零第三方依赖**），支持 **Linux VPS 24 小时守护运行 + 手机网页管理后台**，也支持 Windows 桌面图形界面与命令行。默认监控 NGA 帖子 `tid=47288722` 中 `-阿狼-`（UID `150058`）的新发言（所有 `tid`、`author_id` 均可自由修改）。
+
+## 核心特性
+
+- **交易时段高频 + 连发爆发跟盯**：A 股交易时段（周一至周五 `09:15–11:35`、`12:55–15:30`）默认 `18–28s` 轮询；捕获新发言后 3 分钟内自动切入 `10–15s` 爆发跟盯；非交易时段与周末自动降频至 `5–10 分钟`（不漏周末复盘）。
+- **卡审乱序不漏帖 & 原楼编辑检测**：通过 `baseline_pid + seen_pids` 杜绝 NGA 审核延迟放行导致的漏帖；记录最近发言内容指纹，原楼二次补充编辑自动补推 `[补充编辑]`。
+- **Bark + Server酱 双强推送**：
+  - **Bark**：命中重点操作词（如 `加仓/减仓/清仓/止损/二买/170/半导体/放量/跳水`）自动走 `timeSensitive` 穿透专注模式，支持自定义重点铃声；自动提取 `img.nga.cn` 图片直链在锁屏通知直接看图。
+  - **Server酱**：同时自动兼容 **Server酱 Turbo（`SCT...`）** 与 **Server酱³（`sctp...`）** 以及完整推送 URL，Markdown 排版并内嵌原帖图片。
+  - 同时兼容飞书、钉钉、企业微信、PushPlus 与 Windows 桌面弹窗。
+- **盘面发言附带实时行情**：推送 `[盘面]` 发言时自动附带一行 `科创50 / 588170 / 两市成交额`（代码可自定义，超快不阻塞主流程）。
+- **防轰炸与高可用**：单次积压 ≥3 条自动合并摘要推送；网络/SSL 抖动前两次 `6s/12s` 快重试（交易时段退避上限 `90s`），连续异常 ≥3 次发送告警、恢复后自动发恢复通知；低频巡检作者是否新开主题帖并提醒；日志自动 `5MB × 3` 轮转，Web 后台重启自动回填最近 100 条历史发言。
+
+---
+
+## 一、Linux VPS 一键部署（推荐）
+
+任意 Ubuntu / Debian / CentOS / Rocky / AlmaLinux VPS（需 Python 3.9+，内存仅约 15–25 MB），SSH 登录后执行一条命令即可安装并注册 `systemd` 开机自启服务：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/YePiXpert/nga-alang-watcher/main/deploy/install.sh | sudo bash
+```
+
+安装过程中可直接填写端口、后台密码、NGA UID/CID、**Bark URL** 与 **Server酱 SendKey**（也可一路回车跳过，装完在网页后台填）。
+
+也支持环境变量免交互一键部署：
+
+```bash
+WEB_PORT=8765 WEB_PASSWORD='你的强密码' \
+NGA_UID='你的UID' NGA_CID='你的CID' \
+BARK_URL='https://api.day.app/你的Key' \
+SERVERCHAN_SENDKEY='你的SCT或sctpKey' \
+curl -fsSL https://raw.githubusercontent.com/YePiXpert/nga-alang-watcher/main/deploy/install.sh | sudo -E bash
+```
+
+安装完成后自带全局命令 `nga-watcher`：
+
+```bash
+nga-watcher status       # 查看服务状态
+nga-watcher logs         # 实时查看日志
+nga-watcher update       # 一键从 GitHub 拉取最新版并重启（无损保留配置与状态）
+nga-watcher test         # 验证 VPS 线路是否能直连 NGA 抓取最新 3 条
+nga-watcher test-notify  # 立即向 Bark / Server酱 发送测试通知
+nga-watcher restart      # 重启服务
+```
+
+更多安全组、Nginx HTTPS 反代说明见 [VPS_DEPLOY.md](VPS_DEPLOY.md)。
+
+---
+
+## 二、获取 NGA Cookie 与配置推送
+
+### 1. 获取 NGA `ngaPassportUid` & `ngaPassportCid`
+1. 电脑浏览器登录 `https://bbs.nga.cn`；
+2. 按 `F12` → **Application（应用）** → **Cookies** → `https://bbs.nga.cn`；
+3. 复制 `ngaPassportUid` 和 `ngaPassportCid` 填入网页后台或本地 `config.json`。
+
+### 2. 推荐手机推送渠道
+| 渠道 | 配置项 | 说明 |
+| :--- | :--- | :--- |
+| **Bark（iPhone 强烈推荐）** | `bark_url`、`bark_urgent_sound` | 填入 `https://api.day.app/你的Key`，支持锁屏直接看图、重点消息 `timeSensitive` 强提醒 |
+| **Server酱（微信 / App）** | `serverchan_sendkey` | 同时支持 Server酱 Turbo (`SCT...`)、Server酱³ (`sctp...`) 或完整 URL，自动 Markdown 排版与嵌图 |
+| **其他渠道（选填）** | `pushplus_token` / `feishu_webhook` / `dingtalk_webhook` / `wecom_webhook` | 留空即关闭，填多个则同时推送 |
+
+---
+
+## 三、本地 Windows / 命令行运行
+
+```bash
+# 复制示例配置并填入你的 Cookie 与推送参数
+cp config.example.json config.json
+
+# 1. 测试 Bark / Server酱 通知连通性
+python3 watcher.py --test-notify
+
+# 2. 试抓最新 3 条发言（不修改 state.json）
+python3 watcher.py --show-latest
+
+# 3. 启动 Web 管理后台（默认 http://127.0.0.1:8765）
+python3 web_ui.py
+
+# 4. 或直接启动纯命令行守护监控 / Windows 桌面 GUI
+python3 watcher.py
+python3 gui.py
+```
+
+---
+
+## 四、运行测试
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+> **隐私安全提示**：`config.json`、`state.json` 与 `logs/` 已通过 `.gitignore` 屏蔽，切勿手动将包含你个人 Cookie 或推送密钥的文件提交到公开仓库。

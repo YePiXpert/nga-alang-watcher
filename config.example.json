@@ -1,0 +1,45 @@
+{
+  "tid": 47288722,
+  "author_id": 150058,
+  "nga_cookie": "ngaPassportUid=你的UID; ngaPassportCid=你的CID",
+  "mute_chat_push": true,
+  "gui_auto_start": true,
+  "polling": {
+    "trading_interval_min_sec": 18,
+    "trading_interval_max_sec": 28,
+    "burst_duration_sec": 180,
+    "burst_interval_min_sec": 10,
+    "burst_interval_max_sec": 15,
+    "off_hours_interval_min_sec": 300,
+    "off_hours_interval_max_sec": 600
+  },
+  "notify": {
+    "windows_toast": false,
+    "sound_alert": false,
+    "bark_url": "",
+    "bark_urgent_sound": "",
+    "serverchan_sendkey": "",
+    "pushplus_token": "",
+    "feishu_webhook": "",
+    "dingtalk_webhook": "",
+    "wecom_webhook": ""
+  },
+  "features": {
+    "attach_market_quote": true,
+    "market_quote_codes": [
+      "sh000688",
+      "sh588170"
+    ],
+    "detect_edits": true,
+    "check_new_thread": true,
+    "new_thread_interval_min": 30,
+    "batch_merge_threshold": 3,
+    "error_alert_threshold": 3
+  },
+  "web": {
+    "host": "0.0.0.0",
+    "port": 8765,
+    "password": "",
+    "auto_start": true
+  }
+}

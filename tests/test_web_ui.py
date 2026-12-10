@@ -1,0 +1,192 @@
+import http.cookiejar
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+from urllib import error as urllib_error
+from urllib import request as urllib_request
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import watcher  # noqa: E402
+import web_ui  # noqa: E402
+
+
+class TestWebUiServer(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.base_dir = Path(self.tmpdir.name)
+        self.cfg_path = self.base_dir / "config.json"
+        cfg = watcher.default_config()
+        cfg["web"]["password"] = "secret123"
+        cfg["web"]["auto_start"] = False
+        watcher.save_config(self.cfg_path, cfg)
+
+        self.manager = web_ui.MonitorManager(self.base_dir, self.cfg_path)
+        self.server = web_ui.create_server(self.manager, "127.0.0.1", 0)
+        self.port = self.server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib_request.build_opener(
+            urllib_request.ProxyHandler({}),
+            urllib_request.HTTPCookieProcessor(self.jar),
+        )
+
+    def tearDown(self) -> None:
+        self.manager.close()
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmpdir.cleanup()
+
+    def _req(self, path: str, method: str = "GET", payload: dict | None = None) -> tuple[int, dict]:
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        req = urllib_request.Request(self.base_url + path, data=data, headers=headers, method=method)
+        try:
+            with self.opener.open(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib_error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    def test_auth_protection_and_login_flow(self) -> None:
+        # 1. 未登录访问敏感接口必须 401
+        code, body = self._req("/api/dashboard")
+        self.assertEqual(code, 401)
+        self.assertFalse(body["ok"])
+
+        code, _ = self._req("/api/config")
+        self.assertEqual(code, 401)
+
+        # 2. 错误密码返回 403
+        code, body = self._req("/api/login", method="POST", payload={"password": "wrong"})
+        self.assertEqual(code, 403)
+        self.assertFalse(body["ok"])
+
+        # 3. 正确密码登录成功并获得 Session Cookie
+        code, body = self._req("/api/login", method="POST", payload={"password": "secret123"})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+
+        code, body = self._req("/api/session")
+        self.assertEqual(code, 200)
+        self.assertTrue(body["authenticated"])
+
+        # 4. 登录后可读取并更新 UID / CID / 轮询爆发期 / 智能特性 / 手机推送配置
+        new_cfg = {
+            "nga_uid": "12345678",
+            "nga_cid": "testcid999999",
+            "tid": 47288722,
+            "author_id": 150058,
+            "mute_chat_push": True,
+            "polling": {
+                "trading_interval_min_sec": 20,
+                "trading_interval_max_sec": 35,
+                "burst_duration_sec": 240,
+                "burst_interval_min_sec": 9,
+                "burst_interval_max_sec": 14,
+                "off_hours_interval_min_sec": 300,
+                "off_hours_interval_max_sec": 600,
+            },
+            "notify": {
+                "windows_toast": False,
+                "bark_url": "https://api.day.app/demo",
+                "bark_urgent_sound": "bell",
+                "feishu_webhook": "",
+                "dingtalk_webhook": "",
+                "wecom_webhook": "",
+                "pushplus_token": "",
+                "serverchan_sendkey": "",
+            },
+            "features": {
+                "attach_market_quote": True,
+                "market_quote_codes": "sh000688, sh588170",
+                "detect_edits": True,
+                "check_new_thread": True,
+                "new_thread_interval_min": 45,
+                "batch_merge_threshold": 4,
+                "error_alert_threshold": 2,
+            },
+            "web": {"auto_start": True, "new_password": ""},
+        }
+        code, body = self._req("/api/config", method="POST", payload=new_cfg)
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+
+        code, body = self._req("/api/config")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["config"]["nga_uid"], "12345678")
+        self.assertEqual(body["config"]["nga_cid"], "testcid999999")
+        self.assertEqual(body["config"]["notify"]["bark_url"], "https://api.day.app/demo")
+        self.assertEqual(body["config"]["notify"]["bark_urgent_sound"], "bell")
+        self.assertEqual(body["config"]["polling"]["burst_duration_sec"], 240)
+        self.assertEqual(body["config"]["polling"]["burst_interval_min_sec"], 9)
+        self.assertEqual(body["config"]["features"]["market_quote_codes"], ["sh000688", "sh588170"])
+        self.assertEqual(body["config"]["features"]["batch_merge_threshold"], 4)
+
+        # 5. 模拟预览接口返回帖子并在 dashboard 中可见
+        sample_post = watcher.NgaPost(
+            tid=47288722,
+            pid=889648330,
+            lou=2368,
+            author_id=150058,
+            author_name="-阿狼-",
+            post_date="2026-12-02 14:38",
+            timestamp=1796193480,
+            raw_content="不行",
+            quote_author="Amam2haruna",
+            quote_text="安集为什么弱",
+            body_text="不行",
+            category="盘面",
+            url="https://bbs.nga.cn/read.php?tid=47288722&pid=889648330&to=1",
+        )
+        with patch.object(
+            watcher,
+            "fetch_nga_page",
+            return_value=watcher.PageResult(47288722, "救赎版", 119, 2369, 20, [sample_post]),
+        ):
+            code, body = self._req("/api/preview", method="POST", payload={})
+        self.assertEqual(code, 200)
+        self.assertEqual(len(body["posts"]), 1)
+
+        code, body = self._req("/api/dashboard")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["posts"][0]["pid"], 889648330)
+
+        # 6. 退出登录后会话立即失效
+        code, _ = self._req("/api/logout", method="POST", payload={})
+        self.assertEqual(code, 200)
+        code, _ = self._req("/api/dashboard")
+        self.assertEqual(code, 401)
+
+    def test_recent_posts_restored_after_restart(self) -> None:
+        p = watcher.NgaPost(
+            tid=47288722,
+            pid=999001,
+            lou=2700,
+            author_id=150058,
+            author_name="-阿狼-",
+            post_date="2026-12-10 10:10",
+            timestamp=1796868600,
+            raw_content="重启后也应该能看到",
+            body_text="重启后也应该能看到",
+            category="盘面",
+            url="https://bbs.nga.cn/read.php?tid=47288722&pid=999001&to=1",
+        )
+        watcher.append_recent_posts_jsonl(self.base_dir / "logs" / "recent_posts.jsonl", [p])
+        restarted = web_ui.MonitorManager(self.base_dir, self.cfg_path)
+        try:
+            self.assertEqual(len(restarted.recent_posts), 1)
+            self.assertEqual(restarted.recent_posts[0]["pid"], 999001)
+        finally:
+            restarted.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

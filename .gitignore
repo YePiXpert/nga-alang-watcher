@@ -1,0 +1,19 @@
+# 敏感运行配置与本地状态（绝不提交到公开仓库）
+config.json
+state.json
+.env
+*.local.json
+
+# 运行日志与本地归档
+logs/
+
+# 打包与临时产物
+build/
+dist/
+*.spec
+*.zip
+*.exe
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
