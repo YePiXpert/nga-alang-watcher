@@ -7,9 +7,9 @@ set -euo pipefail
 #   curl -fsSL https://raw.githubusercontent.com/YePiXpert/nga-alang-watcher/main/deploy/install.sh | sudo bash
 #
 # 也支持环境变量免交互部署：
-#   WEB_PORT=8765 WEB_PASSWORD='your_password' NGA_UID='123456' NGA_CID='xxx' \
-#   BARK_URL='https://api.day.app/xxx' SERVERCHAN_SENDKEY='scx-1024-xxx' \
-#   curl -fsSL https://raw.githubusercontent.com/YePiXpert/nga-alang-watcher/main/deploy/install.sh | sudo -E bash
+#   curl -fsSL https://raw.githubusercontent.com/YePiXpert/nga-alang-watcher/main/deploy/install.sh | \
+#     sudo WEB_PORT=8765 WEB_PASSWORD='your_password' NGA_UID='123456' NGA_CID='xxx' \
+#     BARK_URL='https://api.day.app/xxx' SERVERCHAN_SENDKEY='scx-1024-xxx' bash
 
 REPO_SLUG="${REPO_SLUG:-YePiXpert/nga-alang-watcher}"
 REPO_BRANCH="${REPO_BRANCH:-main}"
@@ -43,7 +43,7 @@ prompt_input() {
   local var_name="$2"
   local is_secret="${3:-0}"
   local val=""
-  if [[ -r /dev/tty ]]; then
+  if (exec </dev/tty) 2>/dev/null; then
     if [[ "${is_secret}" == "1" ]]; then
       read -r -s -p "${prompt}" val </dev/tty || true
       echo "" >/dev/tty || true

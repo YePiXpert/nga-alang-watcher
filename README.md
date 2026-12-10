@@ -28,11 +28,11 @@ curl -fsSL https://raw.githubusercontent.com/YePiXpert/nga-alang-watcher/main/de
 也支持环境变量免交互一键部署：
 
 ```bash
-WEB_PORT=8765 WEB_PASSWORD='你的强密码' \
-NGA_UID='你的UID' NGA_CID='你的CID' \
-BARK_URL='https://api.day.app/你的Key' \
-SERVERCHAN_SENDKEY='scx-你的UID-你的Token' \
-curl -fsSL https://raw.githubusercontent.com/YePiXpert/nga-alang-watcher/main/deploy/install.sh | sudo -E bash
+curl -fsSL https://raw.githubusercontent.com/YePiXpert/nga-alang-watcher/main/deploy/install.sh | \
+  sudo WEB_PORT=8765 WEB_PASSWORD='你的强密码' \
+  NGA_UID='你的UID' NGA_CID='你的CID' \
+  BARK_URL='https://api.day.app/你的Key' \
+  SERVERCHAN_SENDKEY='scx-你的UID-你的Token' bash
 ```
 
 安装完成后自带全局命令 `nga-watcher`：

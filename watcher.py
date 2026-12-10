@@ -288,6 +288,14 @@ def build_cookie_string(uid: str, cid: str, extra_cookie: str = "") -> str:
     return "; ".join(parts)
 
 
+class BeijingFormatter(logging.Formatter):
+    """无论 VPS 系统时区为何（如 UTC），日志时间戳统一按北京时间 UTC+8 输出。"""
+
+    def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:
+        dt = datetime.fromtimestamp(record.created, tz=BEIJING_TZ)
+        return dt.strftime(datefmt or "%Y-%m-%d %H:%M:%S")
+
+
 def setup_logging(log_path: Path | None = None) -> logging.Logger:
     logger = logging.getLogger("nga_watcher")
     logger.setLevel(logging.INFO)
@@ -298,7 +306,7 @@ def setup_logging(log_path: Path | None = None) -> logging.Logger:
             pass
         logger.removeHandler(old_h)
 
-    fmt = logging.Formatter(
+    fmt = BeijingFormatter(
         fmt="%(asctime)s [%(levelname)s] %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )

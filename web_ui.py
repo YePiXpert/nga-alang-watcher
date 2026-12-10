@@ -64,7 +64,7 @@ class MonitorManager:
 
         self.log_buffer = RingLogHandler(maxlen=250)
         self.log_buffer.setFormatter(
-            logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+            watcher.BeijingFormatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
         )
         self.logger = watcher.setup_logging(self.logs_dir / "watcher.log")
         self.logger.addHandler(self.log_buffer)
