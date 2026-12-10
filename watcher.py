@@ -253,6 +253,18 @@ def default_config() -> dict[str, Any]:
             "batch_merge_threshold": 3,
             "error_alert_threshold": 3,
         },
+        "crowd": {
+            "enabled": True,
+            "poll_interval_sec": 90,
+            "fetch_pages": 2,
+            "watch_authors": [],
+            "watch_author_names": {},
+            "push_watch_authors": True,
+            "high_score_threshold": 8,
+            "push_high_score": True,
+            "digest_enabled": True,
+            "digest_times": ["10:30", "11:32", "14:40"],
+        },
         "web": {
             "host": "0.0.0.0",
             "port": 8765,
@@ -717,6 +729,18 @@ def parse_nga_html(
         uid_val = int(u_match.group(2))
         user_names[uid_val] = html.unescape(u_match.group(3))
 
+    # 3.5 提取每楼赞数（来自 commonui.postArg.proc(..., timestamp, '0,赞,踩', ...)）
+    score_by_lou: dict[int, int] = {}
+    for sc_m in re.finditer(
+        r"commonui\.postArg\.proc\(\s*(\d+)\s*,[^<]{0,480}?,\s*\d{9,11}\s*,\s*'(-?\d+),(-?\d+),(-?\d+)'",
+        text,
+        flags=re.DOTALL,
+    ):
+        try:
+            score_by_lou[int(sc_m.group(1))] = int(sc_m.group(3))
+        except ValueError:
+            pass
+
     # 4. 逐楼提取：以 post1strow{lou} 切分每条发言
     row_pattern = re.compile(
         r"<tr\s+id='post1strow(\d+)'[^>]*>(.*?)</tr>\s*</table>",
@@ -789,7 +813,7 @@ def parse_nga_html(
                 body_text=body_text,
                 image_count=img_count,
                 image_urls=image_urls,
-                score=0,
+                score=score_by_lou.get(lou, 0),
                 category=category,
                 url=post_url,
                 is_urgent=urgent,
@@ -1057,11 +1081,16 @@ def fetch_nga_page(
     market_keywords: list[str] | None = None,
 ) -> PageResult:
     cache_bust = int(time.time() * 1000)
-    path = f"/read.php?tid={tid}&authorid={author_id}&page={page}&_t={cache_bust}"
+    if author_id and author_id > 0:
+        path = f"/read.php?tid={tid}&authorid={author_id}&page={page}&_t={cache_bust}"
+        referer = f"https://bbs.nga.cn/read.php?tid={tid}&authorid={author_id}"
+    else:
+        path = f"/read.php?tid={tid}&page={page}&_t={cache_bust}"
+        referer = f"https://bbs.nga.cn/read.php?tid={tid}"
     url = f"https://bbs.nga.cn{path}"
     headers = {
         "User-Agent": DEFAULT_USER_AGENT,
-        "Referer": f"https://bbs.nga.cn/read.php?tid={tid}&authorid={author_id}",
+        "Referer": referer,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Encoding": "gzip, deflate",
         "Accept-Language": "zh-CN,zh;q=0.9",
@@ -1633,6 +1662,12 @@ def load_state(state_path: Path) -> dict[str, Any]:
         "post_hashes": {},
         "last_thread_check_ts": 0.0,
         "notified_new_tids": [],
+        "crowd_last_poll_ts": 0.0,
+        "crowd_initialized": False,
+        "crowd_baseline_pid": 0,
+        "crowd_pushed_watch_pids": [],
+        "crowd_pushed_hot_pids": [],
+        "crowd_sent_digests": [],
     }
     if not state_path.exists():
         return dict(default_state)
@@ -1661,9 +1696,390 @@ def save_state(state_path: Path, state: dict[str, Any]) -> None:
     if isinstance(raw_hashes, dict) and len(raw_hashes) > 60:
         keep_keys = sorted(raw_hashes.keys(), key=lambda x: int(x) if str(x).isdigit() else 0)[-60:]
         state["post_hashes"] = {k: raw_hashes[k] for k in keep_keys}
+    # 裁剪全楼已推集合，控制 state.json 体积
+    for list_key in ("crowd_pushed_watch_pids", "crowd_pushed_hot_pids"):
+        vals = sorted({int(x) for x in state.get(list_key, []) if str(x).lstrip("-").isdigit()})
+        if len(vals) > 500:
+            vals = vals[-500:]
+        state[list_key] = vals
+    if isinstance(state.get("crowd_sent_digests"), list) and len(state["crowd_sent_digests"]) > 60:
+        state["crowd_sent_digests"] = state["crowd_sent_digests"][-60:]
     tmp_path = state_path.with_suffix(".json.tmp")
     tmp_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp_path.replace(state_path)
+
+
+CROWD_TOPIC_RULES: list[tuple[str, tuple[str, ...]]] = [
+    ("半导体/170", ("半导体", "170", "588170", "光刻", "安集", "中微", "设备", "材料", "芯片", "国产替代")),
+    ("海外链/CPO", ("海外链", "大光", "二光", "中际", "旭创", "新易盛", "胜宏", "光模块", "英伟达", "cpo")),
+    ("科创50", ("科创", "588000", "双创")),
+    ("量能/缩量", ("缩量", "放量", "量能", "成交额", "没量", "补量")),
+    ("国家队/权重", ("gjd", "国家队", "队长", "银行", "300", "沪深300", "白线", "托底", "兜底")),
+    ("国算/华为", ("国算", "华为", "昇腾", "液冷", "寒武纪", "海光")),
+    ("机器人", ("机器人", "jjr", "宇树")),
+    ("化工/周期", ("化工", "周期", "涨价", "顺周期")),
+    ("军工/航天", ("航天", "军工", "低空", "卫星")),
+    ("消费/农牧", ("消费", "白酒", "白水", "农牧", "猪", "养殖", "食品")),
+    ("美股/外盘", ("美股", "纳指", "qqq", "缅纳", "老美", "道指")),
+]
+
+CROWD_BULL_WORDS = (
+    "企稳", "反攻", "放量拉", "二买", "吃肉", "大涨", "起飞", "抄底", "牛", "硬", "抗跌", "红了", "封板", "强", "看好", "回暖", "反转",
+)
+CROWD_BEAR_WORDS = (
+    "缩量", "阴跌", "跳水", "垃圾时间", "割肉", "止损", "崩", "新低", "出货", "套牢", "黑周", "不敢买", "骗炮", "冲高回落", "跑了", "清仓", "完蛋", "没招", "炸板",
+)
+
+
+def fetch_full_thread_recent(
+    tid: int,
+    cookie: str,
+    pages: int = 2,
+    timeout: int = 15,
+    chat_keywords: list[str] | None = None,
+    market_keywords: list[str] | None = None,
+) -> tuple[int, list[NgaPost]]:
+    """拉取全楼最近 N 页发言（不限作者），按 pid/lou 升序去重返回 (末页页码, 发言列表)。"""
+    page_count = max(1, min(3, int(pages)))
+    last_page = fetch_nga_page(
+        tid=tid,
+        author_id=0,
+        page="e",
+        cookie=cookie,
+        timeout=timeout,
+        chat_keywords=chat_keywords,
+        market_keywords=market_keywords,
+    )
+    by_pid: dict[int, NgaPost] = {p.pid: p for p in last_page.posts}
+    cur_p = last_page.current_page
+    for step in range(1, page_count):
+        target_p = cur_p - step
+        if target_p < 1:
+            break
+        time.sleep(0.4)
+        prev = fetch_nga_page(
+            tid=tid,
+            author_id=0,
+            page=target_p,
+            cookie=cookie,
+            timeout=timeout,
+            chat_keywords=chat_keywords,
+            market_keywords=market_keywords,
+        )
+        for p in prev.posts:
+            by_pid.setdefault(p.pid, p)
+    ordered = sorted(by_pid.values(), key=lambda p: (p.pid, p.lou))
+    return cur_p, ordered
+
+
+def upsert_crowd_posts_jsonl(
+    jsonl_path: Path,
+    posts: list[NgaPost],
+    primary_author_id: int = 150058,
+    watch_authors: set[int] | None = None,
+    max_keep: int = 180,
+) -> list[dict[str, Any]]:
+    """按 pid 合并更新全楼缓存（同步刷新最新赞数），返回按时间倒序（最新在前）的字典列表。"""
+    watch_set = watch_authors or set()
+    existing_list = load_recent_posts_jsonl(jsonl_path, limit=max_keep)
+    by_pid: dict[int, dict[str, Any]] = {}
+    for item in reversed(existing_list):
+        pid_v = int(item.get("pid") or 0)
+        if pid_v > 0:
+            by_pid[pid_v] = item
+
+    for p in posts:
+        if p.pid <= 0:
+            continue
+        prev = by_pid.get(p.pid)
+        role = "primary" if p.author_id == primary_author_id else ("watch" if p.author_id in watch_set else "crowd")
+        by_pid[p.pid] = {
+            "tid": p.tid,
+            "pid": p.pid,
+            "lou": p.lou,
+            "author_id": p.author_id,
+            "author_name": p.author_name,
+            "post_date": p.post_date,
+            "timestamp": p.timestamp,
+            "quote_author": p.quote_author,
+            "quote_text": p.quote_text,
+            "body_text": p.body_text,
+            "image_count": p.image_count,
+            "image_urls": list(p.image_urls),
+            "score": max(p.score, int(prev.get("score") or 0)) if prev else p.score,
+            "category": p.category,
+            "url": p.url,
+            "role": role,
+        }
+
+    ordered = sorted(by_pid.values(), key=lambda x: (int(x.get("pid") or 0), int(x.get("lou") or 0)))[-max_keep:]
+    if ordered:
+        jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = jsonl_path.with_suffix(".jsonl.tmp")
+        tmp.write_text(
+            "\n".join(json.dumps(item, ensure_ascii=False) for item in ordered) + "\n",
+            encoding="utf-8",
+        )
+        tmp.replace(jsonl_path)
+    return list(reversed(ordered))
+
+
+def analyze_crowd_snapshot(
+    posts: list[dict[str, Any]],
+    primary_author_id: int = 150058,
+    window_limit: int = 80,
+) -> dict[str, Any]:
+    """对最近一批全楼发言做热议板块、情绪温度与高赞排行统计（供网页观察台与定时简报）。"""
+    sample = posts[:window_limit]
+    non_primary = [p for p in sample if int(p.get("author_id") or 0) != primary_author_id]
+
+    topic_counts: dict[str, int] = {}
+    bull_hits = 0
+    bear_hits = 0
+    authors: set[int] = set()
+
+    for p in non_primary:
+        aid = int(p.get("author_id") or 0)
+        if aid > 0:
+            authors.add(aid)
+        txt = f"{p.get('quote_text', '')}\n{p.get('body_text', '')}".lower()
+        for label, kws in CROWD_TOPIC_RULES:
+            if any(k in txt for k in kws):
+                topic_counts[label] = topic_counts.get(label, 0) + 1
+        body_l = str(p.get("body_text", "")).lower()
+        if any(w in body_l for w in CROWD_BULL_WORDS):
+            bull_hits += 1
+        if any(w in body_l for w in CROWD_BEAR_WORDS):
+            bear_hits += 1
+
+    hot_topics = [
+        {"topic": k, "count": v}
+        for k, v in sorted(topic_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+    ]
+    total_sent = bull_hits + bear_hits
+    if total_sent == 0:
+        sent_label = "观望平静"
+        bull_pct, bear_pct = 50, 50
+    else:
+        bull_pct = round(bull_hits * 100 / total_sent)
+        bear_pct = 100 - bull_pct
+        if bull_pct >= 62:
+            sent_label = "偏乐观/亢奋"
+        elif bear_pct >= 62:
+            sent_label = "偏谨慎/悲观"
+        else:
+            sent_label = "多空分歧"
+
+    top_liked = sorted(
+        [p for p in non_primary if int(p.get("score") or 0) > 0 or len(str(p.get("body_text", ""))) >= 35],
+        key=lambda p: (int(p.get("score") or 0), len(str(p.get("body_text", "")))),
+        reverse=True,
+    )[:5]
+
+    return {
+        "total_count": len(non_primary),
+        "unique_authors": len(authors),
+        "hot_topics": hot_topics,
+        "sentiment": {
+            "label": sent_label,
+            "bull_pct": bull_pct,
+            "bear_pct": bear_pct,
+            "bull_hits": bull_hits,
+            "bear_hits": bear_hits,
+        },
+        "top_liked": [
+            {
+                "lou": p.get("lou"),
+                "author_name": p.get("author_name"),
+                "score": int(p.get("score") or 0),
+                "body_text": str(p.get("body_text", ""))[:120],
+                "url": p.get("url", ""),
+            }
+            for p in top_liked
+        ],
+        "updated_at": datetime.now(BEIJING_TZ).strftime("%H:%M:%S"),
+    }
+
+
+def format_crowd_digest(
+    summary: dict[str, Any],
+    tid: int,
+    slot_label: str,
+    market_snapshot: str = "",
+) -> tuple[str, str, str]:
+    """将全楼热词、情绪温度与高赞干货汇总为一条定时观察简报。"""
+    sent = summary.get("sentiment") or {}
+    topics = summary.get("hot_topics") or []
+    top_liked = summary.get("top_liked") or []
+
+    title = f"[全楼观察简报 {slot_label}] {sent.get('label', '观望')} | {summary.get('total_count', 0)}条楼友热议"
+    lines: list[str] = []
+    if market_snapshot:
+        lines.append(f"盘面：{market_snapshot}")
+    lines.append(
+        f"楼友情绪：{sent.get('label', '观望')}（乐观 {sent.get('bull_pct', 50)}% / 谨慎 {sent.get('bear_pct', 50)}%，"
+        f"近 {summary.get('total_count', 0)} 条发言 / {summary.get('unique_authors', 0)} 位楼友）"
+    )
+    if topics:
+        topic_str = " · ".join(f"{t['topic']}({t['count']})" for t in topics[:5])
+        lines.append(f"热议焦点：{topic_str}")
+    if top_liked:
+        lines.append("")
+        lines.append("高赞 / 精选楼友观点：")
+        for item in top_liked[:3]:
+            sc = int(item.get("score") or 0)
+            sc_tag = f"👍{sc} " if sc > 0 else ""
+            snip = re.sub(r"\s+", " ", str(item.get("body_text", ""))).strip()
+            if len(snip) > 85:
+                snip = snip[:82] + "..."
+            lines.append(f"• {sc_tag}[{item.get('author_name')}] #{item.get('lou')}：{snip}")
+    url = f"https://bbs.nga.cn/read.php?tid={tid}&page=e"
+    lines.append("")
+    lines.append(f"直达末页：{url}")
+    return title, "\n".join(lines), url
+
+
+def check_crowd_once(
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    crowd_jsonl_path: Path,
+    logger: logging.Logger,
+    now_ts: float | None = None,
+    force: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """执行一次全楼观察抓取：更新缓存与赞数、推送副观察名单发言、全楼高赞神评及定时情绪简报。"""
+    crowd_cfg = cfg.get("crowd") or {}
+    if not force and not crowd_cfg.get("enabled", False):
+        cached = load_recent_posts_jsonl(crowd_jsonl_path, limit=120)
+        return cached, analyze_crowd_snapshot(cached, primary_author_id=int(cfg.get("author_id", 150058)))
+
+    cur_ts = time.time() if now_ts is None else now_ts
+    now_bj = datetime.fromtimestamp(cur_ts, tz=BEIJING_TZ)
+    base_interval = max(30, int(crowd_cfg.get("poll_interval_sec", 90)))
+    effective_interval = base_interval if is_a_share_trading_time(now_bj) else max(600, base_interval * 4)
+
+    last_poll = float(state.get("crowd_last_poll_ts", 0.0) or 0.0)
+    if not force and last_poll > 0 and (cur_ts - last_poll) < effective_interval:
+        cached = load_recent_posts_jsonl(crowd_jsonl_path, limit=120)
+        return cached, analyze_crowd_snapshot(cached, primary_author_id=int(cfg.get("author_id", 150058)))
+
+    tid = int(cfg["tid"])
+    primary_author_id = int(cfg.get("author_id", 150058))
+    cookie = str(cfg.get("nga_cookie", ""))
+    notify_cfg = cfg.get("notify", {})
+    features = cfg.get("features") or {}
+    pages = int(crowd_cfg.get("fetch_pages", 2) or 2)
+    watch_authors = {int(x) for x in (crowd_cfg.get("watch_authors") or []) if str(x).isdigit()}
+    watch_names = crowd_cfg.get("watch_author_names") or {}
+    push_watch = bool(crowd_cfg.get("push_watch_authors", True))
+    hot_threshold = max(2, int(crowd_cfg.get("high_score_threshold", 8) or 8))
+    push_hot = bool(crowd_cfg.get("push_high_score", True))
+
+    _, fetched = fetch_full_thread_recent(
+        tid=tid,
+        cookie=cookie,
+        pages=pages,
+        chat_keywords=cfg.get("chat_keywords", DEFAULT_CHAT_KEYWORDS),
+        market_keywords=cfg.get("market_keywords", DEFAULT_MARKET_KEYWORDS),
+    )
+    state["crowd_last_poll_ts"] = cur_ts
+
+    all_cached = upsert_crowd_posts_jsonl(
+        crowd_jsonl_path,
+        fetched,
+        primary_author_id=primary_author_id,
+        watch_authors=watch_authors,
+    )
+    summary = analyze_crowd_snapshot(all_cached, primary_author_id=primary_author_id)
+
+    pushed_watch = {int(x) for x in state.get("crowd_pushed_watch_pids", [])}
+    pushed_hot = {int(x) for x in state.get("crowd_pushed_hot_pids", [])}
+
+    # 首次初始化全楼观察基线：只缓存不刷屏旧发言
+    if not state.get("crowd_initialized"):
+        state["crowd_initialized"] = True
+        state["crowd_baseline_pid"] = fetched[-1].pid if fetched else 0
+        for p in fetched:
+            if p.author_id in watch_authors:
+                pushed_watch.add(p.pid)
+            if p.score >= hot_threshold:
+                pushed_hot.add(p.pid)
+        state["crowd_pushed_watch_pids"] = sorted(pushed_watch)
+        state["crowd_pushed_hot_pids"] = sorted(pushed_hot)
+        logger.info("全楼观察已初始化：共缓存 %d 条发言，当前热议：%s。", len(all_cached), " / ".join(t["topic"] for t in summary["hot_topics"][:3]) or "无")
+        return all_cached, summary
+
+    crowd_baseline = int(state.get("crowd_baseline_pid", 0))
+
+    # 1) 副观察名单作者新发言推送
+    if push_watch and watch_authors:
+        for p in fetched:
+            if p.author_id == primary_author_id or p.author_id not in watch_authors:
+                continue
+            if p.pid <= crowd_baseline or p.pid in pushed_watch:
+                continue
+            pushed_watch.add(p.pid)
+            alias = str(watch_names.get(str(p.author_id), "")).strip() or p.author_name
+            short_t = p.post_date.split(" ")[-1] if " " in p.post_date else p.post_date
+            title = f"[观察·{alias}] #{p.lou} ({short_t})"
+            lines: list[str] = []
+            if p.quote_text:
+                lines.append(f"> 回复 [{p.quote_author or '楼友'}]：{p.quote_text}\n")
+            lines.append(p.body_text)
+            lines.append(f"\n时间：{p.post_date}\n直达：{p.url}")
+            extra_kw: dict[str, Any] = {"group": "NGA-Crowd"}
+            if p.image_urls:
+                extra_kw["image_url"] = p.image_urls[0]
+            logger.info("捕获副观察发言：%s | %s", title, p.body_text.replace("\n", " ")[:80])
+            send_notifications(title, "\n".join(lines), p.url, notify_cfg, logger, **extra_kw)
+
+    # 2) 全楼高赞神评推送（单条达到赞数阈值且未推过）
+    if push_hot:
+        for p in fetched:
+            if p.author_id == primary_author_id or p.score < hot_threshold:
+                continue
+            if p.pid in pushed_hot:
+                continue
+            pushed_hot.add(p.pid)
+            short_t = p.post_date.split(" ")[-1] if " " in p.post_date else p.post_date
+            title = f"[全楼高赞 👍{p.score}] {p.author_name} #{p.lou} ({short_t})"
+            lines = []
+            if p.quote_text:
+                lines.append(f"> 回复 [{p.quote_author or '楼友'}]：{p.quote_text}\n")
+            lines.append(p.body_text)
+            lines.append(f"\n点赞：{p.score} | 时间：{p.post_date}\n直达：{p.url}")
+            extra_kw = {"group": "NGA-Crowd"}
+            if p.image_urls:
+                extra_kw["image_url"] = p.image_urls[0]
+            logger.info("捕获全楼高赞发言：%s | %s", title, p.body_text.replace("\n", " ")[:80])
+            send_notifications(title, "\n".join(lines), p.url, notify_cfg, logger, **extra_kw)
+
+    state["crowd_pushed_watch_pids"] = sorted(pushed_watch)
+    state["crowd_pushed_hot_pids"] = sorted(pushed_hot)
+
+    # 3) 交易日定时全楼观察简报（默认 10:30 / 11:32 / 14:40）
+    if bool(crowd_cfg.get("digest_enabled", True)) and now_bj.weekday() < 5:
+        sent_digests = list(state.get("crowd_sent_digests") or [])
+        today_str = now_bj.strftime("%Y-%m-%d")
+        now_min = now_bj.hour * 60 + now_bj.minute
+        for slot in crowd_cfg.get("digest_times") or ["10:30", "11:32", "14:40"]:
+            slot_s = str(slot).strip()
+            m_t = re.match(r"^(\d{1,2}):(\d{2})$", slot_s)
+            if not m_t:
+                continue
+            slot_min = int(m_t.group(1)) * 60 + int(m_t.group(2))
+            digest_key = f"{today_str} {slot_s}"
+            if 0 <= (now_min - slot_min) < 15 and digest_key not in sent_digests and summary["total_count"] > 0:
+                mkt = ""
+                if features.get("attach_market_quote", False):
+                    mkt = fetch_market_snapshot(list(features.get("market_quote_codes") or ["sh000688", "sh588170"]), timeout=2.0)
+                d_title, d_body, d_url = format_crowd_digest(summary, tid=tid, slot_label=slot_s, market_snapshot=mkt)
+                logger.info("发送定时全楼观察简报：%s", d_title)
+                send_notifications(d_title, d_body, d_url, notify_cfg, logger, group="NGA-Crowd")
+                sent_digests.append(digest_key)
+        state["crowd_sent_digests"] = sent_digests[-60:]
+
+    return all_cached, summary
 
 
 def check_once(
@@ -1954,6 +2370,10 @@ def main() -> int:
             is_trading = is_a_share_trading_time(now_bj)
             try:
                 check_once(cfg, state, archive_path, logger)
+                try:
+                    check_crowd_once(cfg, state, base_dir / "logs" / "crowd_posts.jsonl", logger)
+                except Exception as c_exc:
+                    logger.warning("全楼观察检查异常（不影响主作者监控）：%s", c_exc)
                 save_state(state_path, state)
                 tracker.record_success(cfg, logger)
                 sleep_sec = compute_next_sleep_seconds(cfg, datetime.now(BEIJING_TZ), state=state)

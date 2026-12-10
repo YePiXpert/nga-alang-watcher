@@ -187,6 +187,42 @@ class TestWebUiServer(unittest.TestCase):
         finally:
             restarted.close()
 
+    def test_crowd_api_refresh_and_one_click_watch_toggle(self) -> None:
+        code, _ = self._req("/api/login", method="POST", payload={"password": "secret123"})
+        self.assertEqual(code, 200)
+
+        # 先填入合法 Cookie
+        cfg_payload = self.manager.get_editable_config()
+        cfg_payload["nga_uid"] = "12345678"
+        cfg_payload["nga_cid"] = "validcid123456"
+        code, body = self._req("/api/config", method="POST", payload=cfg_payload)
+        self.assertEqual(code, 200)
+
+        p1 = watcher.NgaPost(
+            tid=47288722, pid=2001, lou=156825, author_id=67373702, author_name="牢宫",
+            post_date="2026-12-10 09:44", timestamp=2001, raw_content="纳指震荡，看半导体承接",
+            body_text="纳指震荡，看半导体承接", score=9, category="盘面",
+            url="https://bbs.nga.cn/read.php?tid=47288722&pid=2001&to=1",
+        )
+        with patch.object(watcher, "fetch_full_thread_recent", return_value=(7842, [p1])):
+            code, body = self._req("/api/crowd/refresh", method="POST", payload={})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(len(body["crowd"]["posts"]), 1)
+        self.assertEqual(body["crowd"]["posts"][0]["score"], 9)
+
+        # 一键加入副观察名单
+        code, body = self._req("/api/crowd/watch-author", method="POST", payload={"author_id": 67373702, "author_name": "牢宫"})
+        self.assertEqual(code, 200)
+        self.assertIn(67373702, body["crowd"]["watch_authors"])
+        self.assertEqual(body["crowd"]["posts"][0]["role"], "watch")
+
+        # 再次点击取消关注
+        code, body = self._req("/api/crowd/watch-author", method="POST", payload={"author_id": 67373702, "author_name": "牢宫"})
+        self.assertEqual(code, 200)
+        self.assertNotIn(67373702, body["crowd"]["watch_authors"])
+        self.assertEqual(body["crowd"]["posts"][0]["role"], "crowd")
+
 
 if __name__ == "__main__":
     unittest.main()

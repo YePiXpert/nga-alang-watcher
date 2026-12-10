@@ -571,6 +571,94 @@ class TestNgaWatcher(unittest.TestCase):
         self.assertEqual(sent_v3, ["serverchan"])
         self.assertEqual(captured_reqs[0].full_url, "https://9876.push.ft07.com/send/sctp9876tXYZ123.send")
 
+    def test_parse_nga_html_extracts_score_from_postarg(self) -> None:
+        sample_html = (
+            "<!DOCTYPE html><html><head><title>救赎版 NGA玩家社区</title></head><body>"
+            "<script>__PAGE = {0:'/read.php?tid=47288722',1:7840,2:7840,3:20}\n"
+            'commonui.userInfo.setAll({"21209382":{"uid":21209382,"username":"老哥A"}})</script>'
+            "<table class='forumbox postbox'><tr id='post1strow156783' class='postrow row1'>"
+            "<td class='c1'><a href='nuke.php?func=ucp&uid=21209382'></a></td>"
+            "<td class='c2'><a id='pid890433990Anchor'></a>"
+            "<div id='postInfo156783'><span id='postdate156783'>2026-12-10 09:36</span></div>"
+            "<span id='postcontent156783'>问题是拔网线的130E不能作数吧</span>"
+            "</td></tr></table><script>"
+            "commonui.postArg.proc( 156783, $('postcontainer156783'),$('postsubject156783'),"
+            "$('postcontent156783'),$('postsign156783'),$('posterinfo156783'),$('postInfo156783'),"
+            "$('postBtnPos156783'), null,null,890433990,0, null,'21209382',1796866616,'0,12,0','33','','','8 Android','',null,0 )"
+            "</script></body></html>"
+        ).encode("gb18030")
+        res = watcher.parse_nga_html(sample_html, tid=47288722, target_author_id=0)
+        self.assertEqual(len(res.posts), 1)
+        self.assertEqual(res.posts[0].score, 12)
+        self.assertEqual(res.posts[0].author_name, "老哥A")
+
+    def test_crowd_observation_watch_authors_high_score_and_digest(self) -> None:
+        logger = watcher.setup_logging()
+        cfg = watcher.default_config()
+        cfg["notify"] = {"windows_toast": False}
+        cfg["features"]["attach_market_quote"] = False
+        cfg["crowd"]["watch_authors"] = [67373702]
+        cfg["crowd"]["watch_author_names"] = {"67373702": "牢宫"}
+        cfg["crowd"]["high_score_threshold"] = 8
+        cfg["crowd"]["digest_times"] = ["10:30"]
+
+        def mk(pid: int, lou: int, uid: int, name: str, body: str, score: int = 0) -> watcher.NgaPost:
+            return watcher.NgaPost(
+                tid=47288722, pid=pid, lou=lou, author_id=uid, author_name=name,
+                post_date="2026-12-10 10:28", timestamp=pid, raw_content=body,
+                body_text=body, score=score, category="盘面",
+                url=f"https://bbs.nga.cn/read.php?tid=47288722&pid={pid}&to=1",
+            )
+
+        p_init = mk(1000, 156800, 11111, "路人甲", "缩量阴跌不敢买半导体", score=2)
+        p_watch = mk(1010, 156810, 67373702, "牢宫", "170 今天抗跌，看 10:30 能不能补量", score=3)
+        p_hot = mk(1011, 156811, 22222, "神评哥", "海外链融资盘没出清，先看国产半导体设备", score=10)
+
+        pushed: list[tuple[str, str, dict]] = []
+
+        def fake_notify(title, body, url, notify_cfg, log, **kwargs):
+            pushed.append((title, body, kwargs))
+            return ["bark", "serverchan"]
+
+        t_init = datetime(2026, 12, 10, 10, 0, tzinfo=watcher.BEIJING_TZ).timestamp()
+        t_digest = datetime(2026, 12, 10, 10, 32, tzinfo=watcher.BEIJING_TZ).timestamp()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            crowd_jsonl = Path(tmpdir) / "crowd_posts.jsonl"
+            state = watcher.load_state(Path(tmpdir) / "state.json")
+
+            # 1) 首次初始化全楼只建基线，不推送
+            with (
+                patch.object(watcher, "fetch_full_thread_recent", return_value=(7842, [p_init])),
+                patch.object(watcher, "send_notifications", side_effect=fake_notify),
+            ):
+                posts0, summary0 = watcher.check_crowd_once(cfg, state, crowd_jsonl, logger, now_ts=t_init)
+            self.assertEqual(len(posts0), 1)
+            self.assertEqual(pushed, [])
+            self.assertTrue(state["crowd_initialized"])
+
+            # 2) 10:32 再次巡检：应分别推 1 条副观察、1 条全楼高赞、1 条 10:30 定时简报
+            with (
+                patch.object(watcher, "fetch_full_thread_recent", return_value=(7842, [p_init, p_watch, p_hot])),
+                patch.object(watcher, "send_notifications", side_effect=fake_notify),
+            ):
+                posts1, summary1 = watcher.check_crowd_once(cfg, state, crowd_jsonl, logger, now_ts=t_digest)
+            self.assertEqual(len(posts1), 3)
+            self.assertTrue(any(t["topic"] == "半导体/170" for t in summary1["hot_topics"]))
+            titles = [t for t, _, _ in pushed]
+            self.assertTrue(any("观察·牢宫" in t for t in titles))
+            self.assertTrue(any("全楼高赞 👍10" in t for t in titles))
+            self.assertTrue(any("全楼观察简报 10:30" in t for t in titles))
+            self.assertEqual(len(pushed), 3)
+
+            # 3) 2 分钟后再检查相同内容：绝不重复推送
+            with (
+                patch.object(watcher, "fetch_full_thread_recent", return_value=(7842, [p_init, p_watch, p_hot])),
+                patch.object(watcher, "send_notifications", side_effect=fake_notify),
+            ):
+                watcher.check_crowd_once(cfg, state, crowd_jsonl, logger, now_ts=t_digest + 120)
+            self.assertEqual(len(pushed), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

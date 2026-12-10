@@ -91,6 +91,12 @@ class MonitorManager:
         self.recent_posts: deque[dict[str, Any]] = deque(maxlen=100)
         for item in reversed(watcher.load_recent_posts_jsonl(self.logs_dir / "recent_posts.jsonl", limit=100)):
             self.recent_posts.appendleft(item)
+        self.crowd_jsonl_path = self.logs_dir / "crowd_posts.jsonl"
+        self.crowd_posts: list[dict[str, Any]] = watcher.load_recent_posts_jsonl(self.crowd_jsonl_path, limit=120)
+        self.crowd_summary: dict[str, Any] = watcher.analyze_crowd_snapshot(
+            self.crowd_posts,
+            primary_author_id=int(self.cfg.get("author_id", 150058)),
+        )
         self.is_running = False
         self.status_text = "已停止"
         self.status_mode = "stopped"  # stopped | trading | burst | off_hours | paused
@@ -175,6 +181,7 @@ class MonitorManager:
             poll = self.cfg.get("polling", {})
             notify = self.cfg.get("notify", {})
             features = self.cfg.get("features", {})
+            crowd = self.cfg.get("crowd", {})
             web_cfg = self.cfg.get("web", {})
             return {
                 "nga_uid": uid,
@@ -209,6 +216,18 @@ class MonitorManager:
                     "new_thread_interval_min": int(features.get("new_thread_interval_min", 30)),
                     "batch_merge_threshold": int(features.get("batch_merge_threshold", 3)),
                     "error_alert_threshold": int(features.get("error_alert_threshold", 3)),
+                },
+                "crowd": {
+                    "enabled": bool(crowd.get("enabled", True)),
+                    "poll_interval_sec": int(crowd.get("poll_interval_sec", 90)),
+                    "fetch_pages": int(crowd.get("fetch_pages", 2)),
+                    "watch_authors": [int(x) for x in (crowd.get("watch_authors") or []) if str(x).isdigit()],
+                    "watch_author_names": dict(crowd.get("watch_author_names") or {}),
+                    "push_watch_authors": bool(crowd.get("push_watch_authors", True)),
+                    "high_score_threshold": int(crowd.get("high_score_threshold", 8)),
+                    "push_high_score": bool(crowd.get("push_high_score", True)),
+                    "digest_enabled": bool(crowd.get("digest_enabled", True)),
+                    "digest_times": list(crowd.get("digest_times") or ["10:30", "11:32", "14:40"]),
                 },
                 "web": {
                     "auto_start": bool(web_cfg.get("auto_start", True)),
@@ -297,6 +316,40 @@ class MonitorManager:
                         cur_feat["error_alert_threshold"] = max(1, int(feat_in["error_alert_threshold"]))
                 except (TypeError, ValueError):
                     return False, "智能告警与合并阈值参数必须是整数。"
+
+            crowd_in = payload.get("crowd")
+            if isinstance(crowd_in, dict):
+                cur_crowd = self.cfg.setdefault("crowd", {})
+                for bkey in ("enabled", "push_watch_authors", "push_high_score", "digest_enabled"):
+                    if bkey in crowd_in:
+                        cur_crowd[bkey] = bool(crowd_in[bkey])
+                try:
+                    if "poll_interval_sec" in crowd_in:
+                        cur_crowd["poll_interval_sec"] = max(30, int(crowd_in["poll_interval_sec"]))
+                    if "fetch_pages" in crowd_in:
+                        cur_crowd["fetch_pages"] = max(1, min(3, int(crowd_in["fetch_pages"])))
+                    if "high_score_threshold" in crowd_in:
+                        cur_crowd["high_score_threshold"] = max(2, int(crowd_in["high_score_threshold"]))
+                except (TypeError, ValueError):
+                    return False, "全楼观察轮询间隔、拉取页数和高赞阈值必须是整数。"
+                if "watch_authors" in crowd_in:
+                    raw_wa = crowd_in["watch_authors"]
+                    if isinstance(raw_wa, str):
+                        wa_list = [int(x.strip()) for x in raw_wa.replace("，", ",").split(",") if x.strip().isdigit()]
+                    elif isinstance(raw_wa, list):
+                        wa_list = [int(x) for x in raw_wa if str(x).strip().isdigit()]
+                    else:
+                        wa_list = []
+                    cur_crowd["watch_authors"] = sorted(set(wa_list))
+                if "digest_times" in crowd_in:
+                    raw_dt = crowd_in["digest_times"]
+                    if isinstance(raw_dt, str):
+                        dt_list = [x.strip() for x in raw_dt.replace("，", ",").split(",") if x.strip()]
+                    elif isinstance(raw_dt, list):
+                        dt_list = [str(x).strip() for x in raw_dt if str(x).strip()]
+                    else:
+                        dt_list = ["10:30", "11:32", "14:40"]
+                    cur_crowd["digest_times"] = dt_list
 
             web_in = payload.get("web", {})
             if isinstance(web_in, dict):
@@ -423,6 +476,79 @@ class MonitorManager:
             return False, "未启用任何手机推送渠道，请先在“手机推送”页填写 Bark/飞书/钉钉/企微/PushPlus/Server酱 并保存。"
         return True, f"已向以下渠道发送测试消息：{', '.join(channels)}"
 
+    def get_crowd_payload(self) -> dict[str, Any]:
+        with self._lock:
+            crowd_cfg = self.cfg.get("crowd") or {}
+            watch_list = [int(x) for x in (crowd_cfg.get("watch_authors") or []) if str(x).isdigit()]
+            watch_set = set(watch_list)
+            primary_id = int(self.cfg.get("author_id", 150058))
+            posts_out: list[dict[str, Any]] = []
+            for item in self.crowd_posts:
+                copied = dict(item)
+                aid = int(copied.get("author_id") or 0)
+                copied["role"] = "primary" if aid == primary_id else ("watch" if aid in watch_set else "crowd")
+                posts_out.append(copied)
+            return {
+                "posts": posts_out,
+                "summary": dict(self.crowd_summary),
+                "watch_authors": watch_list,
+                "watch_author_names": dict(crowd_cfg.get("watch_author_names") or {}),
+                "high_score_threshold": int(crowd_cfg.get("high_score_threshold", 8)),
+                "primary_author_id": primary_id,
+                "enabled": bool(crowd_cfg.get("enabled", True)),
+            }
+
+    def refresh_crowd_now(self) -> tuple[bool, str, dict[str, Any]]:
+        with self._lock:
+            if not watcher.is_cookie_configured(str(self.cfg.get("nga_cookie", ""))):
+                return False, "请先配置有效的 NGA UID 和 CID。", {}
+            cfg_snap = json.loads(json.dumps(self.cfg))
+            state_work = json.loads(json.dumps(self.state))
+        try:
+            posts, summary = watcher.check_crowd_once(
+                cfg_snap,
+                state_work,
+                self.crowd_jsonl_path,
+                self.logger,
+                force=True,
+            )
+            with self._lock:
+                self.state = state_work
+                watcher.save_state(self.state_path, self.state)
+                self.crowd_posts = posts
+                self.crowd_summary = summary
+            return True, f"全楼已刷新（当前缓存 {len(posts)} 条）", self.get_crowd_payload()
+        except Exception as exc:
+            self.logger.warning("手动刷新全楼失败：%s", exc)
+            return False, str(exc), {}
+
+    def toggle_watch_author(self, author_id_raw: Any, author_name: str = "") -> tuple[bool, str, dict[str, Any]]:
+        try:
+            aid = int(author_id_raw)
+            if aid <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            return False, "作者 UID 无效。", {}
+        with self._lock:
+            if aid == int(self.cfg.get("author_id", 150058)):
+                return False, "该作者已是主关注作者，无需加入副观察名单。", self.get_crowd_payload()
+            crowd_cfg = self.cfg.setdefault("crowd", {})
+            cur_list = [int(x) for x in (crowd_cfg.get("watch_authors") or []) if str(x).isdigit()]
+            names_map = dict(crowd_cfg.get("watch_author_names") or {})
+            if aid in cur_list:
+                cur_list = [x for x in cur_list if x != aid]
+                msg = f"已将 {author_name or ('UID ' + str(aid))} 移出副观察名单"
+            else:
+                cur_list.append(aid)
+                if author_name.strip():
+                    names_map[str(aid)] = author_name.strip()
+                msg = f"已将 {author_name or ('UID ' + str(aid))} 加入副观察名单"
+            crowd_cfg["watch_authors"] = sorted(set(cur_list))
+            crowd_cfg["watch_author_names"] = names_map
+            watcher.save_config(self.config_path, self.cfg)
+            self.logger.info(msg)
+        return True, msg, self.get_crowd_payload()
+
     def _loop(self) -> None:
         tracker = watcher.FailureTracker()
         self.logger.info("VPS 后台高频监控线程已启动。")
@@ -439,10 +565,22 @@ class MonitorManager:
 
             try:
                 new_posts = watcher.check_once(cfg_snap, state_work, archive_path, self.logger)
+                crowd_updated: tuple[list[dict[str, Any]], dict[str, Any]] | None = None
+                try:
+                    crowd_updated = watcher.check_crowd_once(
+                        cfg_snap,
+                        state_work,
+                        self.crowd_jsonl_path,
+                        self.logger,
+                    )
+                except Exception as c_exc:
+                    self.logger.warning("全楼观察检查异常（不影响主作者监控）：%s", c_exc)
                 with self._lock:
                     self.state = state_work
                     watcher.save_state(self.state_path, self.state)
                     self.last_error = ""
+                    if crowd_updated is not None:
+                        self.crowd_posts, self.crowd_summary = crowd_updated
                     state_snap = dict(self.state)
                 if new_posts:
                     self._record_posts(new_posts, is_preview=False)
@@ -590,6 +728,31 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .badge.chat { background: #475569; color: #e2e8f0; }
   .badge.urgent { background: #d97706; color: #fff; }
   .badge.edited { background: #7c3aed; color: #fff; }
+  .badge.watch { background: #2563eb; color: #fff; }
+  .badge.hot { background: #b45309; color: #fef3c7; }
+  .crowd-summary {
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    margin-bottom: 12px;
+  }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; align-items: center; }
+  .chip {
+    font-size: 12px; padding: 3px 9px; border-radius: 999px;
+    background: #1e293b; border: 1px solid var(--border); color: #cbd5e1;
+    cursor: pointer; user-select: none;
+  }
+  .chip:hover { border-color: var(--blue); color: #fff; }
+  .chip.watch-chip { background: rgba(37, 99, 235, 0.18); border-color: #3b82f6; color: #bfdbfe; }
+  .sent-bar {
+    display: flex; height: 7px; border-radius: 999px; overflow: hidden;
+    background: #334155; margin-top: 6px; max-width: 340px;
+  }
+  .sent-bull { background: #ef4444; }
+  .sent-bear { background: #10b981; }
+  .btn-xs { padding: 3px 9px; font-size: 12px; border-radius: 6px; margin-left: auto; }
+  .sec-title { margin: 16px 0 8px; padding-top: 12px; border-top: 1px solid var(--border); font-size: 14px; color: #cbd5e1; font-weight: 700; }
   .quote-pill {
     margin-top: 8px;
     padding: 5px 9px;
@@ -686,8 +849,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
 
     <div class="tabs">
-      <button class="tab-btn active" onclick="switchTab('feed', this)">实时发言流</button>
-      <button class="tab-btn" onclick="switchTab('account', this)">账号（UID / CID）与频率</button>
+      <button class="tab-btn active" onclick="switchTab('feed', this)">阿狼发言流</button>
+      <button class="tab-btn" onclick="switchTab('crowd', this)">👀 全楼观察</button>
+      <button class="tab-btn" onclick="switchTab('account', this)">账号与监控策略</button>
       <button class="tab-btn" onclick="switchTab('push', this)">手机推送渠道</button>
       <button class="tab-btn" onclick="switchTab('logs', this)">实时运行日志</button>
     </div>
@@ -702,6 +866,34 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <span class="hint">页面每 8 秒自动同步一次最新状态与发言</span>
       </div>
       <div id="feedList"><p class="hint">暂无捕获记录，点击上方“查看最新 5 条”可立即预览验证。</p></div>
+    </div>
+
+    <!-- Tab 1.5: 全楼观察 -->
+    <div id="panel-crowd" class="panel card">
+      <div id="crowdSummaryBox" class="crowd-summary">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+          <div>
+            <strong>全楼情绪与热议温度</strong>
+            <span id="crowdMeta" class="hint" style="margin-left:8px;">加载中...</span>
+          </div>
+          <button class="blue" onclick="refreshCrowdNow()">🔄 立即刷新全楼</button>
+        </div>
+        <div id="crowdSentRow" class="hint" style="margin-top:6px;">暂无统计，点击右侧“立即刷新全楼”即可抓取最新楼友讨论。</div>
+        <div class="sent-bar"><div id="sentBullBar" class="sent-bull" style="width:50%;"></div><div id="sentBearBar" class="sent-bear" style="width:50%;"></div></div>
+        <div id="crowdTopics" class="chip-row"></div>
+        <div id="crowdWatchBar" class="chip-row"></div>
+      </div>
+
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; flex-wrap:wrap; gap:8px;">
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+          <button id="cfltAll" class="blue" onclick="setCrowdFilter('all')">全部楼友</button>
+          <button id="cfltHot" onclick="setCrowdFilter('hot')">🔥 高赞</button>
+          <button id="cfltWatch" onclick="setCrowdFilter('watch')">👀 副观察名单</button>
+          <button id="cfltLong" onclick="setCrowdFilter('long')">📝 长文/带图干货</button>
+        </div>
+        <input id="crowdSearch" type="text" placeholder="按关键词/昵称筛选，如 170、化工、安集..." style="max-width:260px; padding:6px 10px; font-size:13px;" oninput="renderCrowd()" />
+      </div>
+      <div id="crowdList"><p class="hint">暂无全楼缓存，后台每 90 秒自动抓取或点击上方“立即刷新全楼”。</p></div>
     </div>
 
     <!-- Tab 2: 账号与监控设置 -->
@@ -784,6 +976,36 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <label><input id="cfgCheckThread" type="checkbox" /> 低频检测作者新开主题帖</label>
       </div>
 
+      <div class="sec-title">👀 全楼观察与防刷屏推送设置</div>
+      <div class="grid">
+        <div>
+          <label>全楼观察轮询间隔（交易时段秒，最低 30）</label>
+          <input id="cfgCrowdInt" type="number" />
+        </div>
+        <div>
+          <label>每次抓取末页数（1~3 页，默认 2 页约 25~40 楼）</label>
+          <input id="cfgCrowdPages" type="number" />
+        </div>
+        <div>
+          <label>全楼高赞推送阈值（赞数 ≥ N 才推手机，默认 8）</label>
+          <input id="cfgCrowdHot" type="number" />
+        </div>
+        <div>
+          <label>副观察作者 UID 列表（逗号分隔，也可在全楼页一键关注）</label>
+          <input id="cfgCrowdWatch" type="text" placeholder="如：67373702,60764898" />
+        </div>
+        <div>
+          <label>定时观察简报时间点（交易日 HH:MM，逗号分隔）</label>
+          <input id="cfgCrowdDigestTimes" type="text" placeholder="10:30,11:32,14:40" />
+        </div>
+      </div>
+      <div class="check-row">
+        <label><input id="cfgCrowdEnabled" type="checkbox" /> 开启全楼观察采集</label>
+        <label><input id="cfgCrowdPushWatch" type="checkbox" /> 副观察名单楼友发言推手机</label>
+        <label><input id="cfgCrowdPushHot" type="checkbox" /> 全楼高赞神评自动推手机</label>
+        <label><input id="cfgCrowdDigest" type="checkbox" /> 交易日定时发送全楼情绪与热词简报</label>
+      </div>
+
       <div class="actions">
         <button class="primary" onclick="saveConfig()">💾 保存配置</button>
       </div>
@@ -841,6 +1063,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <script>
 let currentFilter = 'all';
+let currentTab = 'feed';
+let crowdFilter = 'all';
+let crowdData = { posts: [], summary: {}, watch_authors: [], watch_author_names: {}, high_score_threshold: 8, primary_author_id: 150058 };
 let isRunning = false;
 let pollTimer = null;
 
@@ -855,7 +1080,7 @@ function toast(msg) {
 function esc(s) {
   return String(s || '')
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 function toggleSecret(id) {
@@ -864,10 +1089,22 @@ function toggleSecret(id) {
 }
 
 function switchTab(name, btn) {
+  currentTab = name;
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
   document.getElementById('panel-' + name).classList.add('active');
   btn.classList.add('active');
+  if (name === 'crowd') loadCrowd();
+}
+
+function setCrowdFilter(f) {
+  crowdFilter = f;
+  ['All', 'Hot', 'Watch', 'Long'].forEach(k => {
+    const id = 'cflt' + k;
+    const el = document.getElementById(id);
+    if (el) el.className = (k.toLowerCase() === f) ? 'blue' : '';
+  });
+  renderCrowd();
 }
 
 function setFilter(f) {
@@ -952,6 +1189,16 @@ async function loadConfig() {
     document.getElementById('cfgBatchMerge').value = f.batch_merge_threshold ?? 3;
     document.getElementById('cfgErrAlert').value = f.error_alert_threshold ?? 3;
     document.getElementById('cfgThreadInt').value = f.new_thread_interval_min ?? 30;
+    const cr = c.crowd || {};
+    document.getElementById('cfgCrowdEnabled').checked = cr.enabled !== false;
+    document.getElementById('cfgCrowdInt').value = cr.poll_interval_sec ?? 90;
+    document.getElementById('cfgCrowdPages').value = cr.fetch_pages ?? 2;
+    document.getElementById('cfgCrowdHot').value = cr.high_score_threshold ?? 8;
+    document.getElementById('cfgCrowdWatch').value = (cr.watch_authors || []).join(',');
+    document.getElementById('cfgCrowdDigestTimes').value = (cr.digest_times || ['10:30', '11:32', '14:40']).join(',');
+    document.getElementById('cfgCrowdPushWatch').checked = cr.push_watch_authors !== false;
+    document.getElementById('cfgCrowdPushHot').checked = cr.push_high_score !== false;
+    document.getElementById('cfgCrowdDigest').checked = cr.digest_enabled !== false;
     document.getElementById('cfgBark').value = c.notify.bark_url || '';
     document.getElementById('cfgBarkSound').value = c.notify.bark_urgent_sound || '';
     document.getElementById('cfgFeishu').value = c.notify.feishu_webhook || '';
@@ -996,6 +1243,17 @@ function collectConfigPayload() {
       new_thread_interval_min: Number(document.getElementById('cfgThreadInt').value),
       batch_merge_threshold: Number(document.getElementById('cfgBatchMerge').value),
       error_alert_threshold: Number(document.getElementById('cfgErrAlert').value),
+    },
+    crowd: {
+      enabled: document.getElementById('cfgCrowdEnabled').checked,
+      poll_interval_sec: Number(document.getElementById('cfgCrowdInt').value),
+      fetch_pages: Number(document.getElementById('cfgCrowdPages').value),
+      high_score_threshold: Number(document.getElementById('cfgCrowdHot').value),
+      watch_authors: document.getElementById('cfgCrowdWatch').value.trim(),
+      digest_times: document.getElementById('cfgCrowdDigestTimes').value.trim(),
+      push_watch_authors: document.getElementById('cfgCrowdPushWatch').checked,
+      push_high_score: document.getElementById('cfgCrowdPushHot').checked,
+      digest_enabled: document.getElementById('cfgCrowdDigest').checked,
     },
     web: {
       auto_start: document.getElementById('cfgAutoStart').checked,
@@ -1043,6 +1301,134 @@ async function testNotify() {
   const res = await api('/api/test-notify', 'POST');
   toast(res.message);
   refreshAll();
+}
+
+async function loadCrowd() {
+  try {
+    const res = await api('/api/crowd');
+    if (res.ok && res.crowd) {
+      crowdData = res.crowd;
+      renderCrowd();
+    }
+  } catch (e) {}
+}
+
+async function refreshCrowdNow() {
+  toast('正在抓取全楼最新回复与赞数...');
+  const res = await api('/api/crowd/refresh', 'POST');
+  toast(res.message || (res.ok ? '全楼已刷新' : '刷新失败'));
+  if (res.ok && res.crowd) {
+    crowdData = res.crowd;
+    renderCrowd();
+  }
+}
+
+async function toggleWatchAuthor(uid, name) {
+  const res = await api('/api/crowd/watch-author', 'POST', { author_id: uid, author_name: name });
+  toast(res.message || (res.ok ? '已更新副观察名单' : '操作失败'));
+  if (res.ok && res.crowd) {
+    crowdData = res.crowd;
+    renderCrowd();
+    loadConfig();
+  }
+}
+
+function applyTopicSearch(topic) {
+  const kw = String(topic || '').split('/')[0];
+  document.getElementById('crowdSearch').value = kw;
+  renderCrowd();
+}
+
+function renderCrowd() {
+  const s = crowdData.summary || {};
+  const sent = s.sentiment || {};
+  const hotTh = Math.max(2, Number(crowdData.high_score_threshold || 8));
+  document.getElementById('crowdMeta').textContent =
+    s.total_count ? `近 ${s.total_count} 条楼友发言 / ${s.unique_authors || 0} 人 | 更新 ${s.updated_at || '--'}` : '尚未抓取';
+  if (s.total_count) {
+    document.getElementById('crowdSentRow').textContent =
+      `情绪温度：${sent.label || '观望'}（红/乐观 ${sent.bull_pct ?? 50}% vs 绿/谨慎 ${sent.bear_pct ?? 50}%）`;
+    document.getElementById('sentBullBar').style.width = `${sent.bull_pct ?? 50}%`;
+    document.getElementById('sentBearBar').style.width = `${sent.bear_pct ?? 50}%`;
+  }
+
+  const topicsEl = document.getElementById('crowdTopics');
+  const topics = s.hot_topics || [];
+  topicsEl.innerHTML = topics.length
+    ? '<span class="hint" style="margin:0;">热议焦点：</span>' + topics.map(t =>
+        `<span class="chip" onclick="applyTopicSearch('${esc(t.topic)}')">${esc(t.topic)} (${t.count})</span>`
+      ).join('')
+    : '';
+
+  const watchBar = document.getElementById('crowdWatchBar');
+  const wList = crowdData.watch_authors || [];
+  const wNames = crowdData.watch_author_names || {};
+  watchBar.innerHTML = wList.length
+    ? '<span class="hint" style="margin:0;">副观察名单：</span>' + wList.map(uid => {
+        const nm = wNames[String(uid)] || ('UID ' + uid);
+        return `<span class="chip watch-chip" onclick="toggleWatchAuthor(${uid}, '${esc(nm)}')" title="点击取消关注">👀 ${esc(nm)} ×</span>`;
+      }).join('')
+    : '<span class="hint" style="margin:0;">副观察名单为空：在下方任意楼友卡片点“＋关注此人”即可盯住高手发言。</span>';
+
+  const kw = (document.getElementById('crowdSearch').value || '').trim().toLowerCase();
+  const watchSet = new Set(wList.map(Number));
+  let list = (crowdData.posts || []).slice();
+  if (crowdFilter === 'hot') {
+    list = list.filter(p => Number(p.score || 0) >= Math.min(3, hotTh)).sort((a, b) => Number(b.score || 0) - Number(a.score || 0));
+  } else if (crowdFilter === 'watch') {
+    list = list.filter(p => watchSet.has(Number(p.author_id)));
+  } else if (crowdFilter === 'long') {
+    list = list.filter(p => String(p.body_text || '').length >= 45 || (Array.isArray(p.image_urls) && p.image_urls.length > 0));
+  }
+  if (kw) {
+    list = list.filter(p =>
+      (`${p.author_name || ''} ${p.quote_text || ''} ${p.body_text || ''}`).toLowerCase().includes(kw)
+    );
+  }
+
+  const box = document.getElementById('crowdList');
+  if (!list.length) {
+    box.innerHTML = '<p class="hint">当前筛选条件下暂无全楼发言，可切换筛选或点击“立即刷新全楼”。</p>';
+    return;
+  }
+
+  box.innerHTML = list.map(p => {
+    const aid = Number(p.author_id || 0);
+    const isPrimary = aid === Number(crowdData.primary_author_id || 150058);
+    const isWatched = watchSet.has(aid);
+    const sc = Number(p.score || 0);
+    const roleBadge = isPrimary
+      ? '<span class="badge market">主关注</span>'
+      : (isWatched ? '<span class="badge watch">副观察</span>' : '<span class="badge chat">楼友</span>');
+    const scoreBadge = sc > 0 ? `<span class="badge hot">👍 ${sc}</span>` : '';
+    const watchBtn = isPrimary
+      ? ''
+      : `<button class="btn-xs ${isWatched ? 'blue' : ''}" onclick="toggleWatchAuthor(${aid}, '${esc(p.author_name || '')}')">${isWatched ? '✓ 已关注' : '＋关注此人'}</button>`;
+    const quoteHtml = p.quote_text
+      ? `<div class="quote">回复 [${esc(p.quote_author || '楼友')}]：${esc(p.quote_text)}</div>`
+      : '';
+    const imgs = Array.isArray(p.image_urls) ? p.image_urls : [];
+    const imgHtml = imgs.length
+      ? `<div class="img-grid">${imgs.map(u => `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer"><img src="${esc(u)}" loading="lazy" referrerpolicy="no-referrer" alt="附件图" /></a>`).join('')}</div>`
+      : '';
+    return `
+      <div class="post">
+        <div class="post-head">
+          ${roleBadge}
+          ${scoreBadge}
+          <strong>${esc(p.author_name)} #${esc(p.lou)}</strong>
+          <span style="color:#94a3b8;">${esc(p.post_date)}</span>
+          ${watchBtn}
+        </div>
+        ${quoteHtml}
+        <div class="body">${esc(p.body_text)}</div>
+        ${imgHtml}
+        <div class="post-foot">
+          <span>UID ${esc(aid)} | pid=${esc(p.pid)}</span>
+          <a href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">直达 NGA 原楼 &gt;&gt;</a>
+        </div>
+      </div>`;
+  }).join('');
 }
 
 function renderPosts(posts) {
@@ -1124,6 +1510,7 @@ async function refreshAll() {
     }
 
     renderPosts(res.posts || []);
+    if (currentTab === 'crowd') loadCrowd();
 
     const logBox = document.getElementById('logBox');
     logBox.innerHTML = (res.logs || []).map(l =>
@@ -1236,6 +1623,10 @@ def make_handler(manager: MonitorManager) -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, {"ok": True, "config": manager.get_editable_config()})
                 return
 
+            if path == "/api/crowd":
+                self._send_json(200, {"ok": True, "crowd": manager.get_crowd_payload()})
+                return
+
             if path == "/api/archive/download":
                 archive = manager.archive_path
                 content = (
@@ -1305,6 +1696,17 @@ def make_handler(manager: MonitorManager) -> type[BaseHTTPRequestHandler]:
             if path == "/api/test-notify":
                 ok, msg = manager.test_notify()
                 self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
+                return
+
+            if path == "/api/crowd/refresh":
+                ok, msg, crowd = manager.refresh_crowd_now()
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "crowd": crowd})
+                return
+
+            if path == "/api/crowd/watch-author":
+                body = self._read_json_body()
+                ok, msg, crowd = manager.toggle_watch_author(body.get("author_id"), str(body.get("author_name", "")))
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "crowd": crowd})
                 return
 
             self._send_json(404, {"ok": False, "message": "接口不存在"})
