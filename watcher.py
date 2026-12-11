@@ -36,6 +36,8 @@ from urllib import error as urllib_error
 from urllib import parse as urllib_parse
 from urllib import request as urllib_request
 
+import sentinel
+
 BEIJING_TZ = timezone(timedelta(hours=8))
 
 DEFAULT_USER_AGENT = (
@@ -265,17 +267,18 @@ def default_config() -> dict[str, Any]:
             "high_score_require_market": True,
             "push_high_score": True,
             "digest_enabled": True,
-            "digest_times": ["10:30", "11:32", "14:40", "15:08"],
+            "digest_times": ["09:50", "11:32", "14:10", "15:08"],
         },
         "ai": {
             "enabled": False,
             "base_url": "https://api.deepseek.com/v1",
             "api_key": "",
             "model": "deepseek-chat",
-            "timeout_sec": 35,
+            "timeout_sec": 45,
             "use_in_digest": True,
             "custom_prompt": "",
         },
+        "sentinel": sentinel.default_sentinel_config(),
         "urgent_keywords": list(DEFAULT_URGENT_KEYWORDS),
         "web": {
             "host": "0.0.0.0",
@@ -1680,6 +1683,7 @@ def load_state(state_path: Path) -> dict[str, Any]:
         "crowd_pushed_watch_pids": [],
         "crowd_pushed_hot_pids": [],
         "crowd_sent_digests": [],
+        "sentinel": {},
     }
     if not state_path.exists():
         return dict(default_state)
@@ -2045,19 +2049,20 @@ def load_latest_ai_summary(path: Path) -> dict[str, Any]:
 def build_ai_crowd_prompt(
     crowd_posts: list[dict[str, Any]],
     primary_posts: list[dict[str, Any]],
-    market_snapshot: str,
-    slot_label: str,
+    market_snapshot: str = "",
+    slot_label: str = "实时解读",
     custom_prompt: str = "",
+    sentinel_context: str = "",
 ) -> list[dict[str, str]]:
-    """构造 OpenAI 兼容消息列表，识别反话/阴阳/FOMO 与隐藏线索。"""
+    """构造 OpenAI 兼容消息列表，识别反话/阴阳/FOMO 并融合盘面均线/BOLL/持仓快照。"""
     sys_prompt = (
         "你是A股实战盘面观察助手，擅长阅读NGA股版黑话（如170/铁盒指588170科创半导体ETF、大光/光大哥指中际旭创、二光指新易盛、"
         "队长/GJD/汪汪队指国家队、拔网线指权重/核心大票强行稳盘缩量、隔山打牛指长上影试盘消化套牢区）并识破反话、阴阳怪气与FOMO情绪。\n"
-        "请基于以下帖子实时发言，输出结构紧凑、可直接推到手机阅读的中文简报，控制总字数在380字以内，使用如下4行结构：\n"
+        "请基于以下帖子实时发言（若提供了盘面哨兵与持仓快照则一并结合），输出结构紧凑、可直接推到手机阅读的中文简报，控制总字数在420字以内，使用如下4行结构：\n"
         "情绪温度：<0-100分> - <一句话定性（明确区分真实恐慌/真实亢奋/嘴硬反话）>\n"
         "核心分歧与线索：<2-3句话总结多空主要争论、小作文或板块轮动线索、关键点位>\n"
         "精选楼友观点：<2-3条最有干货的正反观点，格式如 • [昵称 #楼层] 观点>\n"
-        "纪律提示：<1句客观仓位与风控提醒，不构成投资建议>"
+        "纪律提示：<结合均线/BOLL/箱体、上证3700站稳进度及当前底仓/现金仓位，给1句客观风控参考，不构成投资建议>"
     )
     if custom_prompt.strip():
         sys_prompt += f"\n\n用户补充要求：{custom_prompt.strip()}"
@@ -2065,6 +2070,8 @@ def build_ai_crowd_prompt(
     lines: list[str] = [f"简报节点：{slot_label}"]
     if market_snapshot:
         lines.append(f"实时行情快照：{market_snapshot}")
+    if sentinel_context.strip():
+        lines.append(f"\n=== 盘面哨兵与个人持仓快照 ===\n{sentinel_context.strip()}")
 
     if primary_posts:
         lines.append("\n=== 主关注作者（-阿狼-）近期发言 ===")
@@ -2095,8 +2102,9 @@ def generate_ai_crowd_digest(
     market_snapshot: str = "",
     slot_label: str = "实时解读",
     force: bool = False,
+    sentinel_context: str = "",
 ) -> dict[str, Any] | None:
-    """零依赖调用 OpenAI 兼容 /chat/completions 接口生成全楼情绪与干货总结，失败返回 None。"""
+    """零依赖调用 OpenAI 兼容 /chat/completions 接口生成全楼+盘面融合总结，失败返回 None。"""
     ai_cfg = cfg.get("ai") or {}
     if not force and not ai_cfg.get("enabled", False):
         return None
@@ -2119,6 +2127,7 @@ def generate_ai_crowd_digest(
         market_snapshot=market_snapshot,
         slot_label=slot_label,
         custom_prompt=custom_prompt,
+        sentinel_context=sentinel_context,
     )
     payload = {
         "model": model,
@@ -2307,7 +2316,7 @@ def check_crowd_once(
         today_str = now_bj.strftime("%Y-%m-%d")
         now_min = now_bj.hour * 60 + now_bj.minute
         ai_cfg = cfg.get("ai") or {}
-        for slot in crowd_cfg.get("digest_times") or ["10:30", "11:32", "14:40", "15:08"]:
+        for slot in crowd_cfg.get("digest_times") or ["09:50", "11:32", "14:10", "15:08"]:
             slot_s = str(slot).strip()
             m_t = re.match(r"^(\d{1,2}):(\d{2})$", slot_s)
             if not m_t:
@@ -2319,6 +2328,9 @@ def check_crowd_once(
                 if features.get("attach_market_quote", False):
                     mkt = fetch_market_snapshot(list(features.get("market_quote_codes") or ["sh000688", "sh588170"]), timeout=2.0)
 
+                sentinel_snap = sentinel.load_sentinel_snapshot(crowd_jsonl_path.parent / "sentinel_snapshot.json")
+                sentinel_ctx = sentinel.format_sentinel_context_for_ai(sentinel_snap)
+
                 ai_res: dict[str, Any] | None = None
                 if ai_cfg.get("enabled") and ai_cfg.get("use_in_digest", True) and str(ai_cfg.get("api_key", "")).strip():
                     primary_recent = load_recent_posts_jsonl(crowd_jsonl_path.parent / "recent_posts.jsonl", limit=15)
@@ -2329,6 +2341,7 @@ def check_crowd_once(
                         logger=logger,
                         market_snapshot=mkt,
                         slot_label=slot_s,
+                        sentinel_context=sentinel_ctx,
                     )
 
                 if ai_res is not None:

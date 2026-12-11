@@ -30,6 +30,7 @@ from typing import Any
 from urllib import parse as urllib_parse
 
 import watcher
+import sentinel
 
 
 class RingLogHandler(logging.Handler):
@@ -93,12 +94,14 @@ class MonitorManager:
             self.recent_posts.appendleft(item)
         self.crowd_jsonl_path = self.logs_dir / "crowd_posts.jsonl"
         self.ai_summary_path = self.logs_dir / "latest_ai_summary.json"
+        self.sentinel_snapshot_path = self.logs_dir / "sentinel_snapshot.json"
         self.crowd_posts: list[dict[str, Any]] = watcher.load_recent_posts_jsonl(self.crowd_jsonl_path, limit=120)
         self.crowd_summary: dict[str, Any] = watcher.analyze_crowd_snapshot(
             self.crowd_posts,
             primary_author_id=int(self.cfg.get("author_id", 150058)),
         )
         self.latest_ai_summary: dict[str, Any] = watcher.load_latest_ai_summary(self.ai_summary_path)
+        self.sentinel_snapshot: dict[str, Any] = sentinel.load_sentinel_snapshot(self.sentinel_snapshot_path)
         self.is_running = False
         self.status_text = "已停止"
         self.status_mode = "stopped"  # stopped | trading | burst | off_hours | paused
@@ -236,17 +239,18 @@ class MonitorManager:
                     "high_score_require_market": bool(crowd.get("high_score_require_market", True)),
                     "push_high_score": bool(crowd.get("push_high_score", True)),
                     "digest_enabled": bool(crowd.get("digest_enabled", True)),
-                    "digest_times": list(crowd.get("digest_times") or ["10:30", "11:32", "14:40", "15:08"]),
+                    "digest_times": list(crowd.get("digest_times") or ["09:50", "11:32", "14:10", "15:08"]),
                 },
                 "ai": {
                     "enabled": bool(ai_cfg.get("enabled", False)),
                     "base_url": str(ai_cfg.get("base_url", "https://api.deepseek.com/v1")),
                     "api_key": str(ai_cfg.get("api_key", "")),
                     "model": str(ai_cfg.get("model", "deepseek-chat")),
-                    "timeout_sec": int(ai_cfg.get("timeout_sec", 35)),
+                    "timeout_sec": int(ai_cfg.get("timeout_sec", 45)),
                     "use_in_digest": bool(ai_cfg.get("use_in_digest", True)),
                     "custom_prompt": str(ai_cfg.get("custom_prompt", "")),
                 },
+                "sentinel": self.get_sentinel_config(),
                 "web": {
                     "auto_start": bool(web_cfg.get("auto_start", True)),
                 },
@@ -384,8 +388,14 @@ class MonitorManager:
                     elif isinstance(raw_dt, list):
                         dt_list = [str(x).strip() for x in raw_dt if str(x).strip()]
                     else:
-                        dt_list = ["10:30", "11:32", "14:40", "15:08"]
+                        dt_list = ["09:50", "11:32", "14:10", "15:08"]
                     cur_crowd["digest_times"] = dt_list
+
+            sent_in = payload.get("sentinel")
+            if isinstance(sent_in, dict):
+                ok_s, err_s = self._apply_sentinel_fields(sent_in)
+                if not ok_s:
+                    return False, err_s
 
             ai_in = payload.get("ai")
             if isinstance(ai_in, dict):
@@ -570,6 +580,16 @@ class MonitorManager:
         if not crowd_snap:
             return False, "暂无全楼发言缓存，请先点“立即刷新全楼”。", {}
 
+        sentinel_snap = dict(self.sentinel_snapshot)
+        if not sentinel_snap:
+            try:
+                ok_sn, _, sn_payload = self.refresh_sentinel_now()
+                if ok_sn:
+                    sentinel_snap = dict(sn_payload.get("snapshot") or {})
+            except Exception:
+                sentinel_snap = {}
+        sentinel_ctx = sentinel.format_sentinel_context_for_ai(sentinel_snap)
+
         features = cfg_snap.get("features") or {}
         mkt = ""
         if features.get("attach_market_quote", True):
@@ -583,6 +603,7 @@ class MonitorManager:
             market_snapshot=mkt,
             slot_label="手动解读",
             force=True,
+            sentinel_context=sentinel_ctx,
         )
         if ai_res is None:
             return False, "AI 接口调用失败，请检查 Base URL / API Key / 模型名（详见运行日志）。", {}
@@ -605,6 +626,127 @@ class MonitorManager:
             msg += f"，已推至：{', '.join(channels) if channels else '无通知渠道'}"
 
         return True, msg, self.get_crowd_payload()
+
+    def get_sentinel_config(self) -> dict[str, Any]:
+        with self._lock:
+            merged = sentinel.default_sentinel_config()
+            raw = self.cfg.get("sentinel")
+            if isinstance(raw, dict):
+                merged.update(raw)
+            return merged
+
+    def get_sentinel_payload(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "config": self.get_sentinel_config(),
+                "snapshot": dict(self.sentinel_snapshot),
+                "ai_summary": dict(self.latest_ai_summary),
+            }
+
+    def _apply_sentinel_fields(self, sent_in: dict[str, Any]) -> tuple[bool, str]:
+        cur = self.cfg.setdefault("sentinel", sentinel.default_sentinel_config())
+        for bkey in ("enabled", "enable_volume_fade", "push_alerts"):
+            if bkey in sent_in:
+                cur[bkey] = bool(sent_in[bkey])
+        for skey in ("symbol", "symbol_name", "index_code", "gauge_code", "gauge_name"):
+            if skey in sent_in:
+                val = str(sent_in[skey]).strip()
+                if val:
+                    cur[skey] = val.lower() if skey.endswith("_code") or skey == "symbol" else val
+        if "weight_codes" in sent_in:
+            raw_wc = sent_in["weight_codes"]
+            if isinstance(raw_wc, str):
+                cur["weight_codes"] = [x.strip().lower() for x in raw_wc.replace("，", ",").split(",") if x.strip()]
+            elif isinstance(raw_wc, list):
+                cur["weight_codes"] = [str(x).strip().lower() for x in raw_wc if str(x).strip()]
+        try:
+            if "poll_interval_sec" in sent_in:
+                cur["poll_interval_sec"] = max(20, int(sent_in["poll_interval_sec"]))
+            if "position_shares" in sent_in:
+                cur["position_shares"] = max(0, int(float(sent_in["position_shares"])))
+            for fkey, lo in (
+                ("cost_price", 0.0),
+                ("cash_available", 0.0),
+                ("box_low", 0.0),
+                ("box_high", 0.0),
+                ("stop_loss", 0.0),
+                ("b_confirm_level", 0.0),
+                ("index_support", 0.0),
+                ("gauge_shrink_yi", 0.0),
+                ("gauge_pullback_pct", 0.0),
+                ("surge_pct_5m", 0.0),
+            ):
+                if fkey in sent_in:
+                    cur[fkey] = round(max(lo, float(sent_in[fkey])), 4)
+        except (TypeError, ValueError):
+            return False, "哨兵参数（持仓份数、价格、阈值、轮询秒数）必须是有效数字。"
+        return True, ""
+
+    def update_sentinel_config(self, payload: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+        if not isinstance(payload, dict):
+            return False, "无效的哨兵配置请求体。", {}
+        with self._lock:
+            ok, err = self._apply_sentinel_fields(payload)
+            if not ok:
+                return False, err, {}
+            watcher.save_config(self.config_path, self.cfg)
+            s_cfg = self.get_sentinel_config()
+            if self.sentinel_snapshot:
+                snap = dict(self.sentinel_snapshot)
+                sym_p = float((snap.get("symbol") or {}).get("price") or 0)
+                shares = int(s_cfg.get("position_shares", 0) or 0)
+                cost_p = float(s_cfg.get("cost_price", 0) or 0)
+                cash = float(s_cfg.get("cash_available", 0) or 0)
+                mkt_val = round(shares * sym_p, 2)
+                total_a = round(mkt_val + cash, 2)
+                snap["position"] = {
+                    "shares": shares,
+                    "cost_price": round(cost_p, 4),
+                    "cash": round(cash, 2),
+                    "market_value": mkt_val,
+                    "total_assets": total_a,
+                    "pnl": round((sym_p - cost_p) * shares, 2) if (shares > 0 and cost_p > 0 and sym_p > 0) else 0.0,
+                    "pnl_pct": round(((sym_p - cost_p) / cost_p * 100.0) if (cost_p > 0 and sym_p > 0) else 0.0, 2),
+                    "pos_pct": round((mkt_val / total_a * 100.0) if total_a > 0 else 0.0, 1),
+                }
+                snap["targets"] = {
+                    "box_low": float(s_cfg.get("box_low", 0.766)),
+                    "box_high": float(s_cfg.get("box_high", 0.831)),
+                    "stop_loss": float(s_cfg.get("stop_loss", 0.753)),
+                    "b_confirm_level": float(s_cfg.get("b_confirm_level", 3700.0)),
+                    "index_support": float(s_cfg.get("index_support", 3600.0)),
+                    "gauge_shrink_yi": float(s_cfg.get("gauge_shrink_yi", 135.0)),
+                    "gauge_pullback_pct": float(s_cfg.get("gauge_pullback_pct", 3.0)),
+                }
+                self.sentinel_snapshot = snap
+                sentinel.save_sentinel_snapshot(self.sentinel_snapshot_path, snap)
+            self.logger.info("已更新盘面哨兵参数（持仓 %s 份，成本 %s）。", s_cfg["position_shares"], s_cfg["cost_price"])
+        return True, "哨兵参数已保存", self.get_sentinel_payload()
+
+    def refresh_sentinel_now(self) -> tuple[bool, str, dict[str, Any]]:
+        with self._lock:
+            cfg_snap = json.loads(json.dumps(self.cfg))
+            state_work = json.loads(json.dumps(self.state))
+        try:
+            snap = sentinel.check_sentinel_once(
+                cfg_snap,
+                state_work,
+                self.sentinel_snapshot_path,
+                self.logger,
+                force=True,
+            )
+            with self._lock:
+                self.state = state_work
+                watcher.save_state(self.state_path, self.state)
+                if snap:
+                    self.sentinel_snapshot = snap
+            if not snap or not (snap.get("symbol") or {}).get("price"):
+                return False, "拉取盘面行情失败，请稍后重试。", self.get_sentinel_payload()
+            sym = snap.get("symbol") or {}
+            return True, f"盘面已更新：{sym.get('name', '')} {sym.get('price')} ({sym.get('chg_pct', 0):+.2f}%)", self.get_sentinel_payload()
+        except Exception as exc:
+            self.logger.warning("手动刷新盘面哨兵失败：%s", exc)
+            return False, str(exc), {}
 
     def refresh_crowd_now(self) -> tuple[bool, str, dict[str, Any]]:
         with self._lock:
@@ -657,6 +799,127 @@ class MonitorManager:
             self.logger.info(msg)
         return True, msg, self.get_crowd_payload()
 
+    def get_sentinel_config(self) -> dict[str, Any]:
+        with self._lock:
+            merged = sentinel.default_sentinel_config()
+            raw = self.cfg.get("sentinel")
+            if isinstance(raw, dict):
+                merged.update(raw)
+            return merged
+
+    def get_sentinel_payload(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "config": self.get_sentinel_config(),
+                "snapshot": dict(self.sentinel_snapshot),
+                "ai_summary": dict(self.latest_ai_summary),
+            }
+
+    def _apply_sentinel_fields(self, sent_in: dict[str, Any]) -> tuple[bool, str]:
+        cur = self.cfg.setdefault("sentinel", sentinel.default_sentinel_config())
+        for bkey in ("enabled", "enable_volume_fade", "push_alerts"):
+            if bkey in sent_in:
+                cur[bkey] = bool(sent_in[bkey])
+        for skey in ("symbol", "symbol_name", "index_code", "gauge_code", "gauge_name"):
+            if skey in sent_in:
+                val = str(sent_in[skey]).strip()
+                if val:
+                    cur[skey] = val.lower() if skey.endswith("_code") or skey == "symbol" else val
+        if "weight_codes" in sent_in:
+            raw_wc = sent_in["weight_codes"]
+            if isinstance(raw_wc, str):
+                cur["weight_codes"] = [x.strip().lower() for x in raw_wc.replace("，", ",").split(",") if x.strip()]
+            elif isinstance(raw_wc, list):
+                cur["weight_codes"] = [str(x).strip().lower() for x in raw_wc if str(x).strip()]
+        try:
+            if "poll_interval_sec" in sent_in:
+                cur["poll_interval_sec"] = max(20, int(sent_in["poll_interval_sec"]))
+            if "position_shares" in sent_in:
+                cur["position_shares"] = max(0, int(float(sent_in["position_shares"])))
+            for fkey, lo in (
+                ("cost_price", 0.0),
+                ("cash_available", 0.0),
+                ("box_low", 0.0),
+                ("box_high", 0.0),
+                ("stop_loss", 0.0),
+                ("b_confirm_level", 0.0),
+                ("index_support", 0.0),
+                ("gauge_shrink_yi", 0.0),
+                ("gauge_pullback_pct", 0.0),
+                ("surge_pct_5m", 0.0),
+            ):
+                if fkey in sent_in:
+                    cur[fkey] = round(max(lo, float(sent_in[fkey])), 4)
+        except (TypeError, ValueError):
+            return False, "哨兵参数（持仓份数、价格、阈值、轮询秒数）必须是有效数字。"
+        return True, ""
+
+    def update_sentinel_config(self, payload: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+        if not isinstance(payload, dict):
+            return False, "无效的哨兵配置请求体。", {}
+        with self._lock:
+            ok, err = self._apply_sentinel_fields(payload)
+            if not ok:
+                return False, err, {}
+            watcher.save_config(self.config_path, self.cfg)
+            s_cfg = self.get_sentinel_config()
+            if self.sentinel_snapshot:
+                snap = dict(self.sentinel_snapshot)
+                sym_p = float((snap.get("symbol") or {}).get("price") or 0)
+                shares = int(s_cfg.get("position_shares", 0) or 0)
+                cost_p = float(s_cfg.get("cost_price", 0) or 0)
+                cash = float(s_cfg.get("cash_available", 0) or 0)
+                mkt_val = round(shares * sym_p, 2)
+                total_a = round(mkt_val + cash, 2)
+                snap["position"] = {
+                    "shares": shares,
+                    "cost_price": round(cost_p, 4),
+                    "cash": round(cash, 2),
+                    "market_value": mkt_val,
+                    "total_assets": total_a,
+                    "pnl": round((sym_p - cost_p) * shares, 2) if (shares > 0 and cost_p > 0 and sym_p > 0) else 0.0,
+                    "pnl_pct": round(((sym_p - cost_p) / cost_p * 100.0) if (cost_p > 0 and sym_p > 0) else 0.0, 2),
+                    "pos_pct": round((mkt_val / total_a * 100.0) if total_a > 0 else 0.0, 1),
+                }
+                snap["targets"] = {
+                    "box_low": float(s_cfg.get("box_low", 0.766)),
+                    "box_high": float(s_cfg.get("box_high", 0.831)),
+                    "stop_loss": float(s_cfg.get("stop_loss", 0.753)),
+                    "b_confirm_level": float(s_cfg.get("b_confirm_level", 3700.0)),
+                    "index_support": float(s_cfg.get("index_support", 3600.0)),
+                    "gauge_shrink_yi": float(s_cfg.get("gauge_shrink_yi", 135.0)),
+                    "gauge_pullback_pct": float(s_cfg.get("gauge_pullback_pct", 3.0)),
+                }
+                self.sentinel_snapshot = snap
+                sentinel.save_sentinel_snapshot(self.sentinel_snapshot_path, snap)
+            self.logger.info("已更新盘面哨兵参数（持仓 %s 份，成本 %s）。", s_cfg["position_shares"], s_cfg["cost_price"])
+        return True, "哨兵参数已保存", self.get_sentinel_payload()
+
+    def refresh_sentinel_now(self) -> tuple[bool, str, dict[str, Any]]:
+        with self._lock:
+            cfg_snap = json.loads(json.dumps(self.cfg))
+            state_work = json.loads(json.dumps(self.state))
+        try:
+            snap = sentinel.check_sentinel_once(
+                cfg_snap,
+                state_work,
+                self.sentinel_snapshot_path,
+                self.logger,
+                force=True,
+            )
+            with self._lock:
+                self.state = state_work
+                watcher.save_state(self.state_path, self.state)
+                if snap:
+                    self.sentinel_snapshot = snap
+            if not snap or not (snap.get("symbol") or {}).get("price"):
+                return False, "拉取盘面行情失败，请稍后重试。", self.get_sentinel_payload()
+            sym = snap.get("symbol") or {}
+            return True, f"盘面已更新：{sym.get('name', '')} {sym.get('price')} ({sym.get('chg_pct', 0):+.2f}%)", self.get_sentinel_payload()
+        except Exception as exc:
+            self.logger.warning("手动刷新盘面哨兵失败：%s", exc)
+            return False, str(exc), {}
+
     def _loop(self) -> None:
         tracker = watcher.FailureTracker()
         self.logger.info("VPS 后台高频监控线程已启动。")
@@ -683,6 +946,16 @@ class MonitorManager:
                     )
                 except Exception as c_exc:
                     self.logger.warning("全楼观察检查异常（不影响主作者监控）：%s", c_exc)
+                sentinel_updated: dict[str, Any] | None = None
+                try:
+                    sentinel_updated = sentinel.check_sentinel_once(
+                        cfg_snap,
+                        state_work,
+                        self.sentinel_snapshot_path,
+                        self.logger,
+                    )
+                except Exception as s_exc:
+                    self.logger.warning("盘面哨兵检查异常（不影响主作者监控）：%s", s_exc)
                 with self._lock:
                     self.state = state_work
                     watcher.save_state(self.state_path, self.state)
@@ -690,6 +963,8 @@ class MonitorManager:
                     if crowd_updated is not None:
                         self.crowd_posts, self.crowd_summary = crowd_updated
                         self.latest_ai_summary = watcher.load_latest_ai_summary(self.ai_summary_path)
+                    if sentinel_updated:
+                        self.sentinel_snapshot = sentinel_updated
                     state_snap = dict(self.state)
                 if new_posts:
                     self._record_posts(new_posts, is_preview=False)
@@ -869,6 +1144,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
     display: none;
   }
   .ai-body { white-space: pre-wrap; font-size: 13px; color: #e2e8f0; margin-top: 6px; line-height: 1.6; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-top: 10px; }
+  .kpi-box { background: var(--card-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+  .kpi-label { font-size: 11px; color: var(--muted); }
+  .kpi-val { font-size: 17px; font-weight: 700; margin-top: 2px; }
+  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .up-color { color: #f87171; }
+  .dn-color { color: #34d399; }
+  .range-wrap { background: var(--card-2); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; margin-top: 12px; }
+  .range-track { position: relative; height: 10px; border-radius: 999px; background: #334155; margin: 14px 0 10px; }
+  .range-zone { position: absolute; top: 0; bottom: 0; border-radius: 999px; background: rgba(59, 130, 246, 0.35); border: 1px solid rgba(59, 130, 246, 0.7); }
+  .range-dot { position: absolute; top: -5px; width: 14px; height: 20px; border-radius: 4px; background: #f59e0b; border: 2px solid #fff; transform: translateX(-50%); }
+  .range-labels { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; color: #cbd5e1; justify-content: space-between; }
+  .alert-item { background: var(--card-2); border-left: 3px solid var(--amber); border-radius: 6px; padding: 8px 10px; margin-bottom: 8px; font-size: 13px; }
   .btn-xs { padding: 3px 9px; font-size: 12px; border-radius: 6px; margin-left: auto; }
   .sec-title { margin: 16px 0 8px; padding-top: 12px; border-top: 1px solid var(--border); font-size: 14px; color: #cbd5e1; font-weight: 700; }
   .quote-pill {
@@ -969,6 +1257,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="tabs">
       <button class="tab-btn active" onclick="switchTab('feed', this)">阿狼发言流</button>
       <button class="tab-btn" onclick="switchTab('crowd', this)">👀 全楼观察</button>
+      <button class="tab-btn" onclick="switchTab('sentinel', this)">📈 盘面哨兵</button>
       <button class="tab-btn" onclick="switchTab('account', this)">账号与监控策略</button>
       <button class="tab-btn" onclick="switchTab('push', this)">手机推送渠道</button>
       <button class="tab-btn" onclick="switchTab('logs', this)">实时运行日志</button>
@@ -1024,6 +1313,114 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <input id="crowdSearch" type="text" placeholder="按关键词/昵称筛选，如 170、化工、安集..." style="max-width:260px; padding:6px 10px; font-size:13px;" oninput="renderCrowd()" />
       </div>
       <div id="crowdList"><p class="hint">暂无全楼缓存，后台每 90 秒自动抓取或点击上方“立即刷新全楼”。</p></div>
+    </div>
+
+    <!-- Tab 1.8: 盘面哨兵 -->
+    <div id="panel-sentinel" class="panel card">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+        <div>
+          <strong>📈 盘面策略哨兵（均线 / BOLL / 3700 / 大光风向标）</strong>
+          <span id="sentUpdated" class="hint" style="margin-left:8px;">等待首次扫描</span>
+        </div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+          <button class="blue" onclick="refreshSentinelNow()">🔄 立即扫描盘面</button>
+          <button onclick="runAiSummary(false)">🤖 AI 融合参谋</button>
+          <button onclick="runAiSummary(true)">📤 融合参谋推手机</button>
+        </div>
+      </div>
+
+      <div id="sentKpis" class="kpi-grid">
+        <div class="kpi-box"><div class="kpi-label">主标的</div><div class="kpi-val">--</div></div>
+      </div>
+
+      <div class="range-wrap">
+        <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; font-size:13px;">
+          <strong>箱体 & BOLL 位置标尺</strong>
+          <span id="sentRangeHint" class="hint" style="margin:0;">--</span>
+        </div>
+        <div class="range-track">
+          <div id="sentRangeBox" class="range-zone" style="left:15%; width:70%;"></div>
+          <div id="sentRangeDot" class="range-dot" style="left:50%;"></div>
+        </div>
+        <div id="sentTechLabels" class="range-labels"></div>
+      </div>
+
+      <div id="sentGauges" class="kpi-grid"></div>
+
+      <div id="sentAiCard" class="ai-card" style="margin-top:12px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+          <strong>🤖 最新 AI 盘面+帖子融合参谋</strong>
+          <span id="sentAiMeta" class="hint" style="margin:0;"></span>
+        </div>
+        <div id="sentAiBody" class="ai-body"></div>
+      </div>
+
+      <div class="sec-title">🔔 今日已触发盘面信号</div>
+      <div id="sentAlerts"><p class="hint">今日暂无触发记录（仅交易时段 09:32–14:58 自动检测并推送，同规则不重复刷屏）。</p></div>
+
+      <div class="sec-title">⚙️ 个人持仓与哨兵阈值（修改后立即生效）</div>
+      <div class="grid">
+        <div>
+          <label>主标的代码（如 sh588170）</label>
+          <input id="sCfgSymbol" type="text" placeholder="sh588170" />
+        </div>
+        <div>
+          <label>当前底仓份数</label>
+          <input id="sCfgShares" type="number" />
+        </div>
+        <div>
+          <label>摊薄成本价</label>
+          <input id="sCfgCost" type="number" step="0.0001" />
+        </div>
+        <div>
+          <label>可用现金（元）</label>
+          <input id="sCfgCash" type="number" step="0.01" />
+        </div>
+        <div>
+          <label>箱体下沿（低吸观察）</label>
+          <input id="sCfgBoxLow" type="number" step="0.001" />
+        </div>
+        <div>
+          <label>箱体上沿（高抛做T）</label>
+          <input id="sCfgBoxHigh" type="number" step="0.001" />
+        </div>
+        <div>
+          <label>破位止损红线</label>
+          <input id="sCfgStop" type="number" step="0.001" />
+        </div>
+        <div>
+          <label>上证 B 反确认线（默认 3700）</label>
+          <input id="sCfgBLevel" type="number" step="1" />
+        </div>
+        <div>
+          <label>上证下方防线（默认 3600）</label>
+          <input id="sCfgIdxSup" type="number" step="1" />
+        </div>
+        <div>
+          <label>风向标缩量线（亿，默认 135）</label>
+          <input id="sCfgGaugeShrink" type="number" step="1" />
+        </div>
+        <div>
+          <label>风向标回落警报（%，默认 3.0）</label>
+          <input id="sCfgGaugePb" type="number" step="0.1" />
+        </div>
+        <div>
+          <label>5 分钟急拉/急杀阈值（%，默认 1.5）</label>
+          <input id="sCfgSurge" type="number" step="0.1" />
+        </div>
+        <div>
+          <label>交易时段扫描间隔（秒，最低 20）</label>
+          <input id="sCfgInt" type="number" />
+        </div>
+      </div>
+      <div class="check-row">
+        <label><input id="sCfgEnabled" type="checkbox" /> 开启盘面策略哨兵</label>
+        <label><input id="sCfgFade" type="checkbox" /> 检测急跌后“放转缩”</label>
+        <label><input id="sCfgPush" type="checkbox" /> 触发信号推手机</label>
+      </div>
+      <div class="actions">
+        <button class="primary" onclick="saveSentinelConfig()">💾 保存哨兵参数</button>
+      </div>
     </div>
 
     <!-- Tab 2: 账号与监控设置 -->
@@ -1232,6 +1629,7 @@ let currentFilter = 'all';
 let currentTab = 'feed';
 let crowdFilter = 'all';
 let crowdData = { posts: [], summary: {}, watch_authors: [], watch_author_names: {}, high_score_threshold: 8, primary_author_id: 150058 };
+let sentinelData = { config: {}, snapshot: {}, ai_summary: {} };
 let isRunning = false;
 let pollTimer = null;
 
@@ -1261,6 +1659,7 @@ function switchTab(name, btn) {
   document.getElementById('panel-' + name).classList.add('active');
   btn.classList.add('active');
   if (name === 'crowd') loadCrowd();
+  if (name === 'sentinel') loadSentinel();
 }
 
 function setCrowdFilter(f) {
@@ -1363,7 +1762,7 @@ async function loadConfig() {
     document.getElementById('cfgCrowdHot').value = cr.high_score_threshold ?? 12;
     document.getElementById('cfgCrowdMinChars').value = cr.high_score_min_chars ?? 35;
     document.getElementById('cfgCrowdWatch').value = (cr.watch_authors || []).join(',');
-    document.getElementById('cfgCrowdDigestTimes').value = (cr.digest_times || ['10:30', '11:32', '14:40', '15:08']).join(',');
+    document.getElementById('cfgCrowdDigestTimes').value = (cr.digest_times || ['09:50', '11:32', '14:10', '15:08']).join(',');
     document.getElementById('cfgCrowdPushWatch').checked = cr.push_watch_authors !== false;
     document.getElementById('cfgCrowdPushHot').checked = cr.push_high_score !== false;
     document.getElementById('cfgCrowdReqMarket').checked = cr.high_score_require_market !== false;
@@ -1511,13 +1910,187 @@ async function refreshCrowdNow() {
 }
 
 async function runAiSummary(push) {
-  toast(push ? '正在生成 AI 全楼解读并推手机...' : '正在调用 AI 分析最近全楼讨论...');
+  toast(push ? '正在生成 AI 融合参谋并推手机...' : '正在调用 AI 分析全楼与当前盘面...');
   const res = await api('/api/crowd/ai-summary', 'POST', { push: !!push });
   toast(res.message || (res.ok ? 'AI 解读完成' : 'AI 调用失败'));
   if (res.ok && res.crowd) {
     crowdData = res.crowd;
     renderCrowd();
+    if (currentTab === 'sentinel') loadSentinel();
   }
+}
+
+async function loadSentinel(fillForm = true) {
+  try {
+    const res = await api('/api/sentinel');
+    if (res.ok && res.sentinel) {
+      sentinelData = res.sentinel;
+      renderSentinel(fillForm);
+    }
+  } catch (e) {}
+}
+
+async function refreshSentinelNow() {
+  toast('正在扫描实时盘面与计算均线/BOLL...');
+  const res = await api('/api/sentinel/refresh', 'POST');
+  toast(res.message || (res.ok ? '盘面已刷新' : '扫描失败'));
+  if (res.ok && res.sentinel) {
+    sentinelData = res.sentinel;
+    renderSentinel(true);
+  }
+}
+
+async function saveSentinelConfig() {
+  const payload = {
+    enabled: document.getElementById('sCfgEnabled').checked,
+    enable_volume_fade: document.getElementById('sCfgFade').checked,
+    push_alerts: document.getElementById('sCfgPush').checked,
+    symbol: document.getElementById('sCfgSymbol').value.trim(),
+    position_shares: Number(document.getElementById('sCfgShares').value),
+    cost_price: Number(document.getElementById('sCfgCost').value),
+    cash_available: Number(document.getElementById('sCfgCash').value),
+    box_low: Number(document.getElementById('sCfgBoxLow').value),
+    box_high: Number(document.getElementById('sCfgBoxHigh').value),
+    stop_loss: Number(document.getElementById('sCfgStop').value),
+    b_confirm_level: Number(document.getElementById('sCfgBLevel').value),
+    index_support: Number(document.getElementById('sCfgIdxSup').value),
+    gauge_shrink_yi: Number(document.getElementById('sCfgGaugeShrink').value),
+    gauge_pullback_pct: Number(document.getElementById('sCfgGaugePb').value),
+    surge_pct_5m: Number(document.getElementById('sCfgSurge').value),
+    poll_interval_sec: Number(document.getElementById('sCfgInt').value),
+  };
+  const res = await api('/api/sentinel/config', 'POST', payload);
+  toast(res.message || (res.ok ? '已保存' : '保存失败'));
+  if (res.ok && res.sentinel) {
+    sentinelData = res.sentinel;
+    renderSentinel(true);
+  }
+}
+
+function renderSentinel(fillForm = false) {
+  const sc = sentinelData.config || {};
+  const snap = sentinelData.snapshot || {};
+  const aiSum = sentinelData.ai_summary || {};
+  if (fillForm) {
+    document.getElementById('sCfgEnabled').checked = sc.enabled !== false;
+    document.getElementById('sCfgFade').checked = sc.enable_volume_fade !== false;
+    document.getElementById('sCfgPush').checked = sc.push_alerts !== false;
+    document.getElementById('sCfgSymbol').value = sc.symbol || 'sh588170';
+    document.getElementById('sCfgShares').value = sc.position_shares ?? 105100;
+    document.getElementById('sCfgCost').value = sc.cost_price ?? 0.8015;
+    document.getElementById('sCfgCash').value = sc.cash_available ?? 22256.70;
+    document.getElementById('sCfgBoxLow').value = sc.box_low ?? 0.766;
+    document.getElementById('sCfgBoxHigh').value = sc.box_high ?? 0.831;
+    document.getElementById('sCfgStop').value = sc.stop_loss ?? 0.753;
+    document.getElementById('sCfgBLevel').value = sc.b_confirm_level ?? 3700;
+    document.getElementById('sCfgIdxSup').value = sc.index_support ?? 3600;
+    document.getElementById('sCfgGaugeShrink').value = sc.gauge_shrink_yi ?? 135;
+    document.getElementById('sCfgGaugePb').value = sc.gauge_pullback_pct ?? 3.0;
+    document.getElementById('sCfgSurge').value = sc.surge_pct_5m ?? 1.5;
+    document.getElementById('sCfgInt').value = sc.poll_interval_sec ?? 60;
+  }
+
+  document.getElementById('sentUpdated').textContent = snap.updated_at ? `更新 ${snap.updated_at}` : '等待首次扫描';
+  const sym = snap.symbol || {};
+  const tech = snap.technicals || {};
+  const pos = snap.position || {};
+  const tgt = snap.targets || {};
+  const idx = snap.index || {};
+  const kc = snap.kc50 || {};
+  const gauge = snap.gauge || {};
+  const weights = snap.weights || [];
+
+  const price = Number(sym.price || 0);
+  const chg = Number(sym.chg_pct || 0);
+  const chgCls = chg > 0 ? 'up-color' : (chg < 0 ? 'dn-color' : '');
+  const pnl = Number(pos.pnl || 0);
+  const pnlCls = pnl > 0 ? 'up-color' : (pnl < 0 ? 'dn-color' : '');
+
+  document.getElementById('sentKpis').innerHTML = price > 0 ? `
+    <div class="kpi-box">
+      <div class="kpi-label">${esc(sym.name || sc.symbol_name || '主标的')} (${esc(sym.short_code || '')})</div>
+      <div class="kpi-val ${chgCls}">${price.toFixed(3)} <span style="font-size:13px;">(${chg >= 0 ? '+' : ''}${chg.toFixed(2)}%)</span></div>
+      <div class="kpi-sub">日内 ${Number(sym.low || 0).toFixed(3)} ~ ${Number(sym.high || 0).toFixed(3)}</div>
+    </div>
+    <div class="kpi-box">
+      <div class="kpi-label">成交额 / 预估全天</div>
+      <div class="kpi-val">${Number(sym.amount_yi || 0).toFixed(1)} 亿</div>
+      <div class="kpi-sub">预估 ${Number(sym.est_amount_yi || 0).toFixed(1)} 亿 | 换手 ${Number(sym.turnover || 0).toFixed(2)}%</div>
+    </div>
+    <div class="kpi-box">
+      <div class="kpi-label">底仓与摊薄成本</div>
+      <div class="kpi-val">${Number(pos.shares || 0)} 份</div>
+      <div class="kpi-sub">成本 ${Number(pos.cost_price || 0).toFixed(4)} | 现金 ${Number(pos.cash || 0).toFixed(0)} 元 (${Number(pos.pos_pct || 0).toFixed(1)}%)</div>
+    </div>
+    <div class="kpi-box">
+      <div class="kpi-label">实时持仓盈亏</div>
+      <div class="kpi-val ${pnlCls}">${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} 元</div>
+      <div class="kpi-sub">收益率 ${Number(pos.pnl_pct || 0) >= 0 ? '+' : ''}${Number(pos.pnl_pct || 0).toFixed(2)}%</div>
+    </div>
+  ` : '<div class="kpi-box"><div class="kpi-label">暂无行情</div><div class="kpi-sub">点击右上角“立即扫描盘面”</div></div>';
+
+  const stop = Number(tgt.stop_loss || sc.stop_loss || 0.753);
+  const bLow = Number(tgt.box_low || sc.box_low || 0.766);
+  const bHigh = Number(tgt.box_high || sc.box_high || 0.831);
+  const bollUp = Number(tech.boll_upper || 0);
+  const bollLo = Number(tech.boll_lower || 0);
+  const loAnchor = Math.min(stop || 999, bLow || 999, bollLo > 0 ? bollLo : 999);
+  const hiAnchor = Math.max(bHigh || 0, bollUp || 0);
+  const minBar = loAnchor < 900 ? loAnchor * 0.99 : 0.72;
+  const maxBar = hiAnchor > 0 ? hiAnchor * 1.01 : 0.88;
+  const span = Math.max(0.01, maxBar - minBar);
+  const pctOf = v => Math.max(0, Math.min(100, ((v - minBar) / span) * 100));
+  if (price > 0) {
+    const zLeft = pctOf(bLow);
+    const zRight = pctOf(bHigh);
+    document.getElementById('sentRangeBox').style.left = zLeft.toFixed(1) + '%';
+    document.getElementById('sentRangeBox').style.width = Math.max(4, zRight - zLeft).toFixed(1) + '%';
+    document.getElementById('sentRangeDot').style.left = pctOf(price).toFixed(1) + '%';
+    const bPos = tech.boll_pos_pct !== null && tech.boll_pos_pct !== undefined ? `${tech.boll_pos_pct}%` : '--';
+    document.getElementById('sentRangeHint').textContent = `BOLL 位置 ${bPos} | 箱体 ${bLow.toFixed(3)} ~ ${bHigh.toFixed(3)}`;
+    document.getElementById('sentTechLabels').innerHTML =
+      `<span>止损 ${stop.toFixed(3)}</span>` +
+      `<span>MA13 ${Number(tech.ma13 || 0).toFixed(3)} / MA60 ${Number(tech.ma60 || 0).toFixed(3)}</span>` +
+      `<span>BOLL ${bollLo.toFixed(3)} / ${Number(tech.boll_mid || 0).toFixed(3)} / ${bollUp.toFixed(3)}</span>`;
+  }
+
+  const idxChg = Number(idx.chg_pct || 0);
+  const gChg = Number(gauge.chg_pct || 0);
+  const wHtml = weights.map(w => {
+    const wc = Number(w.chg_pct || 0);
+    return `<span class="${wc > 0 ? 'up-color' : (wc < 0 ? 'dn-color' : '')}">${esc(w.name)} ${wc >= 0 ? '+' : ''}${wc.toFixed(2)}%</span>`;
+  }).join(' · ');
+  document.getElementById('sentGauges').innerHTML = idx.price ? `
+    <div class="kpi-box">
+      <div class="kpi-label">上证指数 (${Number(tgt.b_confirm_level || 3700).toFixed(0)} 确认)</div>
+      <div class="kpi-val ${idxChg > 0 ? 'up-color' : (idxChg < 0 ? 'dn-color' : '')}">${Number(idx.price).toFixed(2)} (${idxChg >= 0 ? '+' : ''}${idxChg.toFixed(2)}%)</div>
+      <div class="kpi-sub">站稳 3700：${idx.consec_above_days || 0} / 3 天 | 科创50 ${Number(kc.chg_pct || 0) >= 0 ? '+' : ''}${Number(kc.chg_pct || 0).toFixed(2)}%</div>
+    </div>
+    <div class="kpi-box">
+      <div class="kpi-label">风向标：${esc(gauge.name || sc.gauge_name || '中际旭创')}</div>
+      <div class="kpi-val ${gChg > 0 ? 'up-color' : (gChg < 0 ? 'dn-color' : '')}">${Number(gauge.price || 0).toFixed(2)} (${gChg >= 0 ? '+' : ''}${gChg.toFixed(2)}%)</div>
+      <div class="kpi-sub">预估 ${Number(gauge.est_amount_yi || 0).toFixed(1)} 亿 | 日高回撤 ${Number(gauge.pullback_from_high_pct || 0).toFixed(2)}%</div>
+    </div>
+    <div class="kpi-box">
+      <div class="kpi-label">半导体核心权重</div>
+      <div class="kpi-sub" style="margin-top:6px; font-size:13px; color:#e2e8f0;">${wHtml || '--'}</div>
+    </div>
+  ` : '';
+
+  const sAiCard = document.getElementById('sentAiCard');
+  if (aiSum && aiSum.content) {
+    sAiCard.style.display = 'block';
+    document.getElementById('sentAiMeta').textContent = `${aiSum.slot || ''} | ${aiSum.model || ''} | ${aiSum.generated_at || ''}`;
+    document.getElementById('sentAiBody').textContent = aiSum.content;
+  } else {
+    sAiCard.style.display = 'none';
+  }
+
+  const alEl = document.getElementById('sentAlerts');
+  const alerts = snap.alerts_today || [];
+  alEl.innerHTML = alerts.length
+    ? alerts.slice().reverse().map(a => `<div class="alert-item"><strong>${esc(a.time || '')} ${esc(a.title || '')}</strong><div class="hint" style="white-space:pre-wrap;">${esc(a.body || '')}</div></div>`).join('')
+    : '<p class="hint">今日暂无触发记录（仅交易时段 09:32–14:58 自动检测并推送，同规则不重复刷屏）。</p>';
 }
 
 async function toggleWatchAuthor(uid, name) {
@@ -1719,6 +2292,7 @@ async function refreshAll() {
 
     renderPosts(res.posts || []);
     if (currentTab === 'crowd') loadCrowd();
+    if (currentTab === 'sentinel') loadSentinel(false);
 
     const logBox = document.getElementById('logBox');
     logBox.innerHTML = (res.logs || []).map(l =>
@@ -1835,6 +2409,10 @@ def make_handler(manager: MonitorManager) -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, {"ok": True, "crowd": manager.get_crowd_payload()})
                 return
 
+            if path == "/api/sentinel":
+                self._send_json(200, {"ok": True, "sentinel": manager.get_sentinel_payload()})
+                return
+
             if path == "/api/archive/download":
                 archive = manager.archive_path
                 content = (
@@ -1925,6 +2503,17 @@ def make_handler(manager: MonitorManager) -> type[BaseHTTPRequestHandler]:
                 body = self._read_json_body()
                 ok, msg, crowd = manager.run_ai_crowd_summary(push=bool(body.get("push", False)))
                 self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "crowd": crowd})
+                return
+
+            if path == "/api/sentinel/refresh":
+                ok, msg, sent_payload = manager.refresh_sentinel_now()
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "sentinel": sent_payload})
+                return
+
+            if path == "/api/sentinel/config":
+                body = self._read_json_body()
+                ok, msg, sent_payload = manager.update_sentinel_config(body)
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "sentinel": sent_payload})
                 return
 
             self._send_json(404, {"ok": False, "message": "接口不存在"})

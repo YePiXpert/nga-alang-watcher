@@ -12,6 +12,7 @@ from urllib import request as urllib_request
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import watcher  # noqa: E402
+import sentinel  # noqa: E402
 import web_ui  # noqa: E402
 
 
@@ -300,6 +301,55 @@ class TestWebUiServer(unittest.TestCase):
             set_cookie = resp.headers.get("Set-Cookie", "")
         self.assertIn("HttpOnly", set_cookie)
         self.assertIn("Secure", set_cookie)
+
+    def test_sentinel_endpoints_and_config_preservation(self) -> None:
+        code, _ = self._req("/api/login", method="POST", payload={"password": "secret123"})
+        self.assertEqual(code, 200)
+
+        # 先保存 Cookie 与 AI Key，验证后续单独改哨兵配置绝不会清空它们
+        cfg_payload = self.manager.get_editable_config()
+        cfg_payload["nga_uid"] = "12345678"
+        cfg_payload["nga_cid"] = "keep_my_cid_safe"
+        cfg_payload["notify"]["windows_toast"] = False
+        cfg_payload["ai"]["api_key"] = "sk-keep-my-key"
+        code, _ = self._req("/api/config", method="POST", payload=cfg_payload)
+        self.assertEqual(code, 200)
+
+        code, body = self._req("/api/sentinel")
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["sentinel"]["config"]["symbol"], "sh588170")
+
+        fake_quotes = {
+            "sh588170": {"code": "sh588170", "short_code": "588170", "name": "科创半导体ETF", "price": 0.805, "prev_close": 0.831, "open": 0.798, "chg_pct": -3.13, "high": 0.813, "low": 0.795, "amount_yi": 120.0, "turnover": 17.5, "time": "20261211140500"},
+            "sh000001": {"code": "sh000001", "short_code": "000001", "name": "上证指数", "price": 3625.0, "prev_close": 3652.0, "open": 3616.0, "chg_pct": -0.74, "high": 3631.0, "low": 3604.0, "amount_yi": 6400.0, "turnover": 0.86, "time": "20261211140500"},
+            "sh000688": {"code": "sh000688", "short_code": "000688", "name": "科创50", "price": 1348.0, "prev_close": 1387.0, "open": 1346.0, "chg_pct": -2.81, "high": 1353.0, "low": 1327.0, "amount_yi": 950.0, "turnover": 1.7, "time": "20261211140500"},
+            "sz300308": {"code": "sz300308", "short_code": "300308", "name": "中际旭创", "price": 414.0, "prev_close": 413.5, "open": 390.0, "chg_pct": 0.12, "high": 418.0, "low": 387.5, "amount_yi": 148.0, "turnover": 3.3, "time": "20261211140500"},
+        }
+        fake_rows = [[f"2026-11-{i:02d}", "0.80", "0.80", "0.81", "0.79", "100"] for i in range(1, 26)]
+        with (
+            patch.object(sentinel, "fetch_quotes", return_value=fake_quotes),
+            patch.object(sentinel, "fetch_daily_kline", return_value=fake_rows),
+        ):
+            code, body = self._req("/api/sentinel/refresh", method="POST", payload={})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["sentinel"]["snapshot"]["symbol"]["price"], 0.805)
+
+        # 通过 /api/sentinel/config 更新持仓与箱体，验证立即重算且不破坏 Cookie/API Key
+        code, body = self._req(
+            "/api/sentinel/config",
+            method="POST",
+            payload={"position_shares": 120000, "cost_price": 0.795, "cash_available": 10000, "box_low": 0.770},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(body["sentinel"]["config"]["position_shares"], 120000)
+        self.assertEqual(body["sentinel"]["snapshot"]["position"]["shares"], 120000)
+        self.assertAlmostEqual(body["sentinel"]["snapshot"]["position"]["pnl"], 1200.0, places=2)
+
+        code, cfg_after = self._req("/api/config")
+        self.assertEqual(code, 200)
+        self.assertEqual(cfg_after["config"]["nga_cid"], "keep_my_cid_safe")
+        self.assertEqual(cfg_after["config"]["ai"]["api_key"], "sk-keep-my-key")
 
 
 if __name__ == "__main__":
