@@ -166,6 +166,19 @@ DEFAULT_MARKET_KEYWORDS = [
     "恒科",
 ]
 
+CROWD_NOISE_KEYWORDS = (
+    "开串",
+    "反串",
+    "串子",
+    "喂量化",
+    "喂鱼料",
+    "开灵车",
+    "灵车",
+    "巨人观",
+    "打油诗",
+    "下班打游戏",
+)
+
 
 class NgaFetchError(Exception):
     """普通网络/解析异常，可指数退避重试。"""
@@ -262,8 +275,8 @@ def default_config() -> dict[str, Any]:
             "watch_authors": [],
             "watch_author_names": {},
             "push_watch_authors": True,
-            "high_score_threshold": 12,
-            "high_score_min_chars": 35,
+            "high_score_threshold": 18,
+            "high_score_min_chars": 45,
             "high_score_require_market": True,
             "push_high_score": True,
             "digest_enabled": True,
@@ -1976,14 +1989,24 @@ def is_high_value_crowd_post(
     crowd_cfg: dict[str, Any],
     market_keywords: list[str] | None = None,
 ) -> bool:
-    """高赞干货过滤器：过滤短句玩梗/纯闲聊，只保留有盘面讨论价值的干货推手机。"""
-    threshold = max(2, int(crowd_cfg.get("high_score_threshold", 12) or 12))
+    """高赞干货过滤器：拦截匿名反串/玩梗短句与无实质文字的梗图，只保留真盘面干货推手机。"""
+    threshold = max(2, int(crowd_cfg.get("high_score_threshold", 18) or 18))
     if post.score < threshold:
         return False
 
-    min_chars = max(0, int(crowd_cfg.get("high_score_min_chars", 35) or 0))
-    compact_len = len(re.sub(r"\s+", "", post.body_text or ""))
-    if post.image_count == 0 and compact_len < min_chars:
+    name_upper = (post.author_name or "").strip().upper()
+    if int(post.author_id or 0) <= 0 or name_upper.startswith(("UID0", "#ANONY", "匿名")):
+        return False
+
+    combined_raw = f"{post.quote_text}\n{post.body_text}"
+    if any(nk in combined_raw for nk in CROWD_NOISE_KEYWORDS):
+        return False
+
+    min_chars = max(0, int(crowd_cfg.get("high_score_min_chars", 45) or 0))
+    plain_len = len(re.sub(r"\[[^\]]{1,12}\]|\s+", "", post.body_text or ""))
+    if post.image_count == 0 and plain_len < min_chars:
+        return False
+    if post.image_count > 0 and plain_len < min(20, min_chars):
         return False
 
     require_market = bool(crowd_cfg.get("high_score_require_market", True))
@@ -1992,10 +2015,10 @@ def is_high_value_crowd_post(
 
     if post.category == "闲聊":
         return False
-    if post.image_count > 0 or post.score >= threshold * 2:
+    if post.score >= threshold * 2 and plain_len >= 15:
         return True
 
-    combined = f"{post.quote_text}\n{post.body_text}".lower()
+    combined = combined_raw.lower()
     m_kws = market_keywords if market_keywords is not None else DEFAULT_MARKET_KEYWORDS
     if any(str(kw).lower() in combined for kw in m_kws if kw):
         return True
@@ -2209,7 +2232,7 @@ def check_crowd_once(
     watch_authors = {int(x) for x in (crowd_cfg.get("watch_authors") or []) if str(x).isdigit()}
     watch_names = crowd_cfg.get("watch_author_names") or {}
     push_watch = bool(crowd_cfg.get("push_watch_authors", True))
-    hot_threshold = max(2, int(crowd_cfg.get("high_score_threshold", 12) or 12))
+    hot_threshold = max(2, int(crowd_cfg.get("high_score_threshold", 18) or 18))
     push_hot = bool(crowd_cfg.get("push_high_score", True))
 
     _, fetched = fetch_full_thread_recent(
@@ -2275,6 +2298,8 @@ def check_crowd_once(
         hot_candidates: list[NgaPost] = []
         for p in fetched:
             if p.author_id == primary_author_id or p.score < hot_threshold:
+                continue
+            if push_watch and p.author_id in watch_authors:
                 continue
             if p.pid in pushed_hot:
                 continue

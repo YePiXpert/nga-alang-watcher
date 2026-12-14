@@ -600,6 +600,7 @@ class TestNgaWatcher(unittest.TestCase):
         cfg["crowd"]["watch_authors"] = [67373702]
         cfg["crowd"]["watch_author_names"] = {"67373702": "牢宫"}
         cfg["crowd"]["high_score_threshold"] = 8
+        cfg["crowd"]["high_score_min_chars"] = 35
         cfg["crowd"]["digest_times"] = ["10:30"]
 
         def mk(pid: int, lou: int, uid: int, name: str, body: str, score: int = 0) -> watcher.NgaPost:
@@ -685,8 +686,15 @@ class TestNgaWatcher(unittest.TestCase):
 
         p_short_joke = mk(2001, 158300, 30001, "段子手", "笑死，追高今天又挨十个点", score=15)
         p_chat_long = mk(2002, 158301, 30002, "剧粉", "现发4这期节目笑到抽搐，编剧节奏太稳了完全不需要动脑子看了一整晚", score=18, cat="闲聊")
+        p_anon_troll = mk(2005, 158304, 0, "UID0", "没事儿干，开串！你们这170什么东西啊追进来就亏十五个点割了割了", score=22)
+        p_meme_img = mk(2006, 158305, 30005, "图哥粉", "我知道有一个人在铁盒 [图片]", score=19, img_cnt=1)
+        p_emoji_pad = mk(2007, 158306, 30006, "诗人", "开灵车我也认[怕][喘][上][心][哭笑][狗头][doge]170冲啊冲啊冲啊[喘][喘]", score=18)
         p_good1 = mk(2003, 158302, 30003, "理性派A", "今天588170摸到7.21大级别右肩套牢区才出现放量长上影，重点观察明天回踩缩量承接情况", score=14)
         p_good2 = mk(2004, 158303, 30004, "理性派B", "大光昨天缩量是拔网线导致，今天半日放量拉不上去就是明证，没自然软着陆前半导体难单边", score=16)
+        p_good_chart = mk(2008, 158307, 30007, "技术党", "588170六十分钟均线收敛结构非常标准，附支撑位对比图给兄弟们参考", score=15, img_cnt=1)
+        p_watch_dup = mk(2009, 158308, 67374580, "zippo579", "当月中证1000贴水被打成升水，资金确实在切小票，观察588170缩量承接情况再做判断", score=20)
+        cfg["crowd"]["watch_authors"] = [67374580]
+        cfg["crowd"]["watch_author_names"] = {"67374580": "zippo579"}
 
         pushed: list[tuple[str, str, dict]] = []
 
@@ -705,19 +713,25 @@ class TestNgaWatcher(unittest.TestCase):
                 "crowd_sent_digests": [],
             }
             with (
-                patch.object(watcher, "fetch_full_thread_recent", return_value=(7915, [p_short_joke, p_chat_long, p_good1, p_good2])),
+                patch.object(
+                    watcher,
+                    "fetch_full_thread_recent",
+                    return_value=(7915, [p_short_joke, p_chat_long, p_anon_troll, p_meme_img, p_emoji_pad, p_good1, p_good2, p_good_chart, p_watch_dup]),
+                ),
                 patch.object(watcher, "send_notifications", side_effect=fake_notify),
             ):
                 cached, _ = watcher.check_crowd_once(cfg, state, crowd_jsonl, logger, now_ts=t0, force=True)
 
-            # 4条都进入网页全楼缓存，但手机端仅合并推送 1 条 [全楼高赞汇总 (2条)]
-            self.assertEqual(len(cached), 4)
-            self.assertEqual(len(pushed), 1)
-            self.assertIn("全楼高赞汇总 (2条)", pushed[0][0])
-            self.assertIn("理性派A", pushed[0][1])
-            self.assertIn("理性派B", pushed[0][1])
-            self.assertNotIn("段子手", pushed[0][1])
-            self.assertNotIn("剧粉", pushed[0][1])
+            # 9条都进入网页全楼缓存；副观察 zippo579 单推1条且不再进高赞汇总；高赞汇总仅推3条真干货
+            self.assertEqual(len(cached), 9)
+            self.assertEqual(len(pushed), 2)
+            self.assertIn("观察·zippo579", pushed[0][0])
+            self.assertIn("全楼高赞汇总 (3条)", pushed[1][0])
+            self.assertIn("理性派A", pushed[1][1])
+            self.assertIn("理性派B", pushed[1][1])
+            self.assertIn("技术党", pushed[1][1])
+            for noise_name in ("段子手", "剧粉", "UID0", "图哥粉", "诗人", "zippo579"):
+                self.assertNotIn(noise_name, pushed[1][1])
 
     def test_fetch_full_thread_recent_partial_fallback(self) -> None:
         p_last = watcher.NgaPost(

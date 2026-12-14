@@ -478,7 +478,14 @@ def save_sentinel_snapshot(path: Path, snapshot: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    for attempt in range(5):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:
+            if attempt >= 4:
+                raise
+            time.sleep(0.05 * (attempt + 1))
 
 
 def format_sentinel_context_for_ai(snapshot: dict[str, Any]) -> str:

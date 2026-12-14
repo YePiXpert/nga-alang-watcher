@@ -234,8 +234,8 @@ class MonitorManager:
                     "watch_authors": [int(x) for x in (crowd.get("watch_authors") or []) if str(x).isdigit()],
                     "watch_author_names": dict(crowd.get("watch_author_names") or {}),
                     "push_watch_authors": bool(crowd.get("push_watch_authors", True)),
-                    "high_score_threshold": int(crowd.get("high_score_threshold", 12)),
-                    "high_score_min_chars": int(crowd.get("high_score_min_chars", 35)),
+                    "high_score_threshold": int(crowd.get("high_score_threshold", 18)),
+                    "high_score_min_chars": int(crowd.get("high_score_min_chars", 45)),
                     "high_score_require_market": bool(crowd.get("high_score_require_market", True)),
                     "push_high_score": bool(crowd.get("push_high_score", True)),
                     "digest_enabled": bool(crowd.get("digest_enabled", True)),
@@ -555,7 +555,7 @@ class MonitorManager:
                 "summary": dict(self.crowd_summary),
                 "watch_authors": watch_list,
                 "watch_author_names": dict(crowd_cfg.get("watch_author_names") or {}),
-                "high_score_threshold": int(crowd_cfg.get("high_score_threshold", 12)),
+                "high_score_threshold": int(crowd_cfg.get("high_score_threshold", 18)),
                 "primary_author_id": primary_id,
                 "enabled": bool(crowd_cfg.get("enabled", True)),
                 "ai_enabled": bool(ai_cfg.get("enabled") and str(ai_cfg.get("api_key", "")).strip()),
@@ -1759,8 +1759,8 @@ async function loadConfig() {
     document.getElementById('cfgCrowdEnabled').checked = cr.enabled !== false;
     document.getElementById('cfgCrowdInt').value = cr.poll_interval_sec ?? 90;
     document.getElementById('cfgCrowdPages').value = cr.fetch_pages ?? 2;
-    document.getElementById('cfgCrowdHot').value = cr.high_score_threshold ?? 12;
-    document.getElementById('cfgCrowdMinChars').value = cr.high_score_min_chars ?? 35;
+    document.getElementById('cfgCrowdHot').value = cr.high_score_threshold ?? 18;
+    document.getElementById('cfgCrowdMinChars').value = cr.high_score_min_chars ?? 45;
     document.getElementById('cfgCrowdWatch').value = (cr.watch_authors || []).join(',');
     document.getElementById('cfgCrowdDigestTimes').value = (cr.digest_times || ['09:50', '11:32', '14:10', '15:08']).join(',');
     document.getElementById('cfgCrowdPushWatch').checked = cr.push_watch_authors !== false;
