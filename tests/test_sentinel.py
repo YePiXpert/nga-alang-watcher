@@ -155,6 +155,7 @@ class TestSentinel(unittest.TestCase):
             with (
                 patch.object(sentinel, "fetch_quotes", return_value=fake_quotes),
                 patch.object(sentinel, "fetch_daily_kline", side_effect=[fake_sym_rows, fake_idx_rows]),
+                patch.object(sentinel, "fetch_minute_kline", return_value=[]),
             ):
                 snap = sentinel.check_sentinel_once(cfg, state, snap_path, logger, now_ts=now_ts, force=True, notify_fn=fake_notify)
 
@@ -169,6 +170,58 @@ class TestSentinel(unittest.TestCase):
             self.assertIn("BOLL", ctx)
             msgs = watcher.build_ai_crowd_prompt([], [], market_snapshot="", slot_label="14:10", sentinel_context=ctx)
             self.assertIn("盘面哨兵与个人持仓快照", msgs[1]["content"])
+
+    def test_ma55_state_and_alerts(self) -> None:
+        def mk_rows(prev_c: float, cur_c: float, cur_lo: float, cur_v: float, ts: str = "202612151100"):
+            rows = [[f"20261214{10 + (i % 4):02d}00", "0.800", "0.800", "0.801", "0.799", "1000"] for i in range(54)]
+            rows.append(["202612151045", str(prev_c), str(prev_c), str(prev_c + 0.001), str(prev_c - 0.001), "1000"])
+            rows.append([ts, str(cur_c), str(cur_c), str(cur_c + 0.001), str(cur_lo), str(cur_v)])
+            return rows
+
+        st_up = sentinel.compute_ma55_state(mk_rows(0.799, 0.806, 0.799, 1500), "m15", now_bj=_bj(2026, 12, 15, 11, 0))
+        self.assertEqual((st_up["signal"], st_up["signal_label"]), ("breakout_up", "放量突破15m55"))
+
+        st_proj = sentinel.compute_ma55_state(mk_rows(0.799, 0.806, 0.799, 500), "m15", now_bj=_bj(2026, 12, 15, 10, 50))
+        self.assertAlmostEqual(st_proj["vol_ratio"], 1.50, places=2)
+        self.assertEqual(st_proj["signal"], "breakout_up")
+
+        st_early = sentinel.compute_ma55_state(mk_rows(0.799, 0.806, 0.799, 50), "m15", now_bj=_bj(2026, 12, 15, 10, 46))
+        self.assertAlmostEqual(st_early["vol_ratio"], 1.00, places=2)
+        self.assertEqual(st_early["signal"], "")
+
+        st_pb = sentinel.compute_ma55_state(mk_rows(0.810, 0.800, 0.799, 600), "m15", now_bj=_bj(2026, 12, 15, 11, 0))
+        self.assertEqual((st_pb["signal"], st_pb["signal_label"]), ("pullback_hold", "缩量回踩15m55"))
+
+        st_stall = sentinel.compute_ma55_state(mk_rows(0.795, 0.799, 0.795, 700), "m15", now_bj=_bj(2026, 12, 15, 11, 0))
+        self.assertEqual((st_stall["signal"], st_stall["signal_label"]), ("resist_stall", "冲15m55滞涨"))
+
+        st_dn = sentinel.compute_ma55_state(mk_rows(0.805, 0.794, 0.794, 1600), "m60", now_bj=_bj(2026, 12, 15, 11, 30))
+        self.assertEqual((st_dn["signal"], st_dn["signal_label"]), ("break_down", "放量跌破60m55"))
+
+        s_cfg = sentinel.default_sentinel_config()
+        s_state: dict = {}
+        snap = {
+            "symbol": {"name": "科创半导体ETF", "price": 0.806, "chg_pct": 1.0, "low": 0.795, "high": 0.807, "est_amount_yi": 150.0},
+            "technicals": {"ma13": 0.796, "ma60": 0.783, "boll_lower": 0.62, "boll_mid": 0.75, "boll_upper": 0.88, "boll_pos_pct": 65.0},
+            "index": {"name": "上证指数", "price": 3635.0, "chg_pct": 0.1, "consec_above_days": 0},
+            "gauge": {"name": "中际旭创", "price": 410.0, "prev_close": 412.0, "high": 413.0, "chg_pct": -0.5, "est_amount_yi": 160.0},
+            "ma55": {"symbol": {"m15": st_up, "m60": st_dn}, "index": {"m15": st_stall, "m60": {}}},
+        }
+        # 首次仅记录基准状态，不刷屏
+        self.assertEqual(sentinel.evaluate_sentinel_signals(s_cfg, snap, s_state, _bj(2026, 12, 15, 10, 50)), [])
+        # 切换状态 -> 触发
+        snap["ma55"]["symbol"]["m15"] = st_pb
+        sigs = sentinel.evaluate_sentinel_signals(s_cfg, snap, s_state, _bj(2026, 12, 15, 10, 51))
+        self.assertTrue(any(s["key"] == "ma55_symbol_m15_pullback_hold" for s in sigs))
+        # 30 分钟冷却期内不重复触发
+        snap["ma55"]["symbol"]["m15"] = st_early
+        sentinel.evaluate_sentinel_signals(s_cfg, snap, s_state, _bj(2026, 12, 15, 10, 52))
+        snap["ma55"]["symbol"]["m15"] = st_pb
+        self.assertEqual(sentinel.evaluate_sentinel_signals(s_cfg, snap, s_state, _bj(2026, 12, 15, 10, 55)), [])
+
+        ctx = sentinel.format_sentinel_context_for_ai(snap)
+        self.assertIn("15m55=", ctx)
+        self.assertIn("60m55=", ctx)
 
 
 if __name__ == "__main__":

@@ -39,6 +39,7 @@ def default_sentinel_config() -> dict[str, Any]:
         "weight_codes": ["sh688012", "sz002371", "sh688019"],
         "surge_pct_5m": 1.5,
         "enable_volume_fade": True,
+        "enable_ma55_alerts": True,
         "push_alerts": True,
     }
 
@@ -155,6 +156,150 @@ def fetch_daily_kline(code: str, count: int = 80, timeout: float = 6.0) -> list[
     node = (data.get("data") or {}).get(norm) or {}
     rows = node.get("qfqday") or node.get("day") or []
     return rows if isinstance(rows, list) else []
+
+
+def fetch_minute_kline(code: str, period: str = "m15", count: int = 80, timeout: float = 6.0) -> list[list[Any]]:
+    """拉取腾讯分钟 K 线（m15 / m60）。注意必须走 ifzq.gtimg.cn（不带 web. 前缀）。"""
+    norm = str(code).strip().lower()
+    if not norm:
+        return []
+    p = str(period).strip().lower() or "m15"
+    n = max(56, min(240, int(count)))
+    url = f"https://ifzq.gtimg.cn/appstock/app/kline/mkline?param={norm},{p},,{n}"
+    req = urllib_request.Request(
+        url,
+        headers={
+            "User-Agent": DEFAULT_USER_AGENT,
+            "Referer": "https://gu.qq.com/",
+        },
+        method="GET",
+    )
+    with urllib_request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    node = (data.get("data") or {}).get(norm) or {}
+    rows = node.get(p) or []
+    return rows if isinstance(rows, list) else []
+
+
+def _parse_mkline_dt(ts: str) -> datetime | None:
+    s = str(ts or "").strip()
+    if len(s) != 12 or not s.isdigit():
+        return None
+    try:
+        return datetime(int(s[:4]), int(s[4:6]), int(s[6:8]), int(s[8:10]), int(s[10:12]), tzinfo=BEIJING_TZ)
+    except ValueError:
+        return None
+
+
+def compute_ma55_state(
+    rows: list[list[Any]],
+    period: str = "m15",
+    live_price: float | None = None,
+    now_bj: datetime | None = None,
+) -> dict[str, Any]:
+    """计算 15m/60m 标准 MA55 与时间归一化量能共振状态。"""
+    empty: dict[str, Any] = {
+        "period": period,
+        "ma55": 0.0,
+        "prev_ma55": 0.0,
+        "prev_close": 0.0,
+        "cur_price": 0.0,
+        "vol_ratio": None,
+        "dist_pct": None,
+        "signal": "",
+        "signal_label": "",
+    }
+    parsed: list[tuple[str, float, float, float]] = []  # (ts, close, low, vol)
+    for r in rows or []:
+        if not isinstance(r, (list, tuple)) or len(r) < 5:
+            continue
+        try:
+            c = float(r[2])
+            lo = float(r[4])
+            vol = max(0.0, float(r[5])) if len(r) > 5 else 0.0
+        except (TypeError, ValueError):
+            continue
+        if c <= 0 or lo <= 0:
+            continue
+        parsed.append((str(r[0]).strip(), c, lo, vol))
+
+    if len(parsed) < 56:
+        return empty
+
+    closes = [x[1] for x in parsed]
+    vols = [x[3] for x in parsed]
+    cur_low = parsed[-1][2]
+    if live_price is not None and live_price > 0:
+        lp = float(live_price)
+        closes[-1] = lp
+        cur_low = min(cur_low, lp)
+
+    cur_price = closes[-1]
+    prev_close = closes[-2]
+    ma55 = sum(closes[-55:]) / 55.0
+    prev_ma55 = sum(closes[-56:-1]) / 55.0
+    if ma55 <= 0 or prev_ma55 <= 0:
+        return empty
+
+    period_min = 60 if period == "m60" else (30 if period == "m30" else (5 if period == "m5" else 15))
+    vol_ratio: float | None = None
+    avg5 = (sum(vols[-6:-1]) / 5.0) if len(vols) >= 6 else 0.0
+    if avg5 > 0:
+        end_dt = _parse_mkline_dt(parsed[-1][0])
+        cur_dt = now_bj
+        if cur_dt is not None:
+            cur_dt = cur_dt.astimezone(BEIJING_TZ) if cur_dt.tzinfo else cur_dt.replace(tzinfo=BEIJING_TZ)
+        if end_dt is not None and cur_dt is not None and end_dt.date() == cur_dt.date():
+            bar_start = end_dt - timedelta(minutes=period_min)
+            if bar_start <= cur_dt < end_dt:
+                elapsed_in_bar = (cur_dt - bar_start).total_seconds() / 60.0
+                if elapsed_in_bar < 3.0:
+                    if vols[-1] >= avg5 * 0.80:
+                        vol_ratio = (vols[-1] * (period_min / max(1.0, elapsed_in_bar))) / avg5
+                    elif len(vols) >= 7:
+                        prev_avg5 = sum(vols[-7:-2]) / 5.0
+                        if prev_avg5 > 0:
+                            vol_ratio = vols[-2] / prev_avg5
+                    else:
+                        vol_ratio = vols[-1] / avg5
+                else:
+                    vol_ratio = (vols[-1] * (period_min / elapsed_in_bar)) / avg5
+            else:
+                vol_ratio = vols[-1] / avg5
+        else:
+            vol_ratio = vols[-1] / avg5
+
+    ptag = f"{period_min}m"
+    is_vol_up = vol_ratio is not None and vol_ratio >= 1.30
+    is_vol_shrink = vol_ratio is not None and vol_ratio <= 0.78
+    is_vol_weak = vol_ratio is not None and vol_ratio <= 0.95
+
+    signal = ""
+    signal_label = ""
+    if prev_close >= prev_ma55 * 0.999 and cur_price < ma55 * 0.997 and is_vol_up:
+        signal = "break_down"
+        signal_label = f"放量跌破{ptag}55"
+    elif prev_close <= prev_ma55 * 1.001 and cur_price > ma55 * 1.001 and is_vol_up:
+        signal = "breakout_up"
+        signal_label = f"放量突破{ptag}55"
+    elif prev_close > prev_ma55 * 1.002 and (ma55 * 0.997 <= cur_price <= ma55 * 1.003) and cur_low <= ma55 * 1.004 and is_vol_shrink:
+        signal = "pullback_hold"
+        signal_label = f"缩量回踩{ptag}55"
+    elif prev_close < prev_ma55 * 0.999 and (ma55 * 0.995 <= cur_price <= ma55 * 1.001) and is_vol_weak:
+        signal = "resist_stall"
+        signal_label = f"冲{ptag}55滞涨"
+
+    return {
+        "period": period,
+        "ma55": round(ma55, 4),
+        "prev_ma55": round(prev_ma55, 4),
+        "prev_close": round(prev_close, 4),
+        "cur_price": round(cur_price, 4),
+        "vol_ratio": round(vol_ratio, 2) if vol_ratio is not None else None,
+        "dist_pct": round((cur_price / ma55 - 1.0) * 100.0, 2),
+        "signal": signal,
+        "signal_label": signal_label,
+    }
 
 
 def _merged_closes(
@@ -461,6 +606,55 @@ def evaluate_sentinel_signals(
                 f"{g_name} 现价 {g_price:.2f} ({g_chg:+.2f}%)，预估全天量能缩至 {g_est:.1f} 亿，进入自然缩量观察窗口。",
             )
 
+    # 8) 15m / 60m MA55 × 量能共振提醒（上证 + 主标的，首次静默、状态切换且冷却满 30 分钟触发）
+    ma55_block = snapshot.get("ma55") or {}
+    if bool(s_cfg.get("enable_ma55_alerts", True)) and isinstance(ma55_block, dict):
+        ma55_prev = sentinel_state.setdefault("ma55_prev", {})
+        if not isinstance(ma55_prev, dict):
+            ma55_prev = {}
+            sentinel_state["ma55_prev"] = ma55_prev
+        idx_name = str(idx.get("name") or "上证指数")
+        hints = {
+            "breakout_up": "放量站上55线，留意是否持续补量确认右侧转强。",
+            "pullback_hold": "缩量回踩55线未破，关注企稳承接与正T低吸机会。",
+            "resist_stall": "逼近55线但量能偏弱，警惕“被55线爆头”，冲高滞涨可考虑减仓/反T。",
+            "break_down": "放量有效跌破55线，注意按纪律防守、严禁硬扛。",
+        }
+        for target, t_name, prec in (("symbol", sym_name, 3), ("index", idx_name, 2)):
+            t_node = ma55_block.get(target) or {}
+            if not isinstance(t_node, dict):
+                continue
+            for period in ("m15", "m60"):
+                st = t_node.get(period) or {}
+                if not isinstance(st, dict) or float(st.get("ma55") or 0) <= 0:
+                    continue
+                sig = str(st.get("signal") or "")
+                pk = f"{target}_{period}"
+                if pk not in ma55_prev:
+                    ma55_prev[pk] = sig
+                    continue
+                prev_sig = str(ma55_prev.get(pk) or "")
+                ma55_prev[pk] = sig
+                if not sig or sig == prev_sig:
+                    continue
+                if _can_fire(f"ma55_{target}_{period}_{sig}", cooldown_sec=1800):
+                    lbl = str(st.get("signal_label") or sig)
+                    m_val = float(st["ma55"])
+                    c_val = float(st.get("cur_price") or 0)
+                    dist = st.get("dist_pct")
+                    vr = st.get("vol_ratio")
+                    vr_s = f"{float(vr):.2f}x" if vr is not None else "--"
+                    dist_s = f"{float(dist):+.2f}%" if dist is not None else "--"
+                    _emit(
+                        f"ma55_{target}_{period}_{sig}",
+                        f"[{lbl}] {t_name} 现{c_val:.{prec}f} / 55线{m_val:.{prec}f} (量{vr_s})",
+                        (
+                            f"{t_name} 触发 {lbl}：现价 {c_val:.{prec}f}，MA55 {m_val:.{prec}f}（偏离 {dist_s}），"
+                            f"时间归一化量比 {vr_s}。\n{hints.get(sig, '')}"
+                        ),
+                        level="timeSensitive" if sig in ("break_down", "breakout_up") else "",
+                    )
+
     return signals
 
 
@@ -509,10 +703,24 @@ def format_sentinel_context_for_ai(snapshot: dict[str, Any]) -> str:
         f"主标的 {sym.get('name', '588170')}：{sym.get('price')} ({sym.get('chg_pct', 0):+.2f}%)，"
         f"日内 {sym.get('low')}~{sym.get('high')}，已成交/预估全天 {sym.get('amount_yi')}/{sym.get('est_amount_yi')}亿"
     )
+    ma55 = snapshot.get("ma55") or {}
+    sym_m15 = ((ma55.get("symbol") or {}).get("m15") or {}) if isinstance(ma55, dict) else {}
+    sym_m60 = ((ma55.get("symbol") or {}).get("m60") or {}) if isinstance(ma55, dict) else {}
+    idx_m15 = ((ma55.get("index") or {}).get("m15") or {}) if isinstance(ma55, dict) else {}
+    idx_m60 = ((ma55.get("index") or {}).get("m60") or {}) if isinstance(ma55, dict) else {}
+    sym_55_parts: list[str] = []
+    if sym_m15.get("ma55"):
+        tag = f"/{sym_m15['signal_label']}" if sym_m15.get("signal_label") else ""
+        vr = f"(量{sym_m15['vol_ratio']}x)" if sym_m15.get("vol_ratio") is not None else ""
+        sym_55_parts.append(f"15m55={sym_m15['ma55']}{vr}{tag}")
+    if sym_m60.get("ma55"):
+        tag = f"/{sym_m60['signal_label']}" if sym_m60.get("signal_label") else ""
+        sym_55_parts.append(f"60m55={sym_m60['ma55']}{tag}")
+    sym_55_suffix = f" | {' '.join(sym_55_parts)}" if sym_55_parts else ""
     lines.append(
         f"技术与箱体：箱体 {s_cfg.get('box_low', 0.766)}~{s_cfg.get('box_high', 0.831)}（止损 {s_cfg.get('stop_loss', 0.753)}）| "
         f"BOLL {tech.get('boll_lower', 0)}/{tech.get('boll_mid', 0)}/{tech.get('boll_upper', 0)}（位 {boll_pos}）| "
-        f"MA13={tech.get('ma13', 0)} MA60={tech.get('ma60', 0)}"
+        f"MA13={tech.get('ma13', 0)} MA60={tech.get('ma60', 0)}{sym_55_suffix}"
     )
     if pos.get("shares", 0) > 0:
         lines.append(
@@ -520,9 +728,16 @@ def format_sentinel_context_for_ai(snapshot: dict[str, Any]) -> str:
             f"当前浮盈 {pos.get('pnl', 0):+.2f}元，可用现金 {pos.get('cash', 0):.2f}元（仓位 {pos.get('pos_pct', 0):.1f}%）"
         )
     w_str = " ".join(f"{w.get('name', w.get('code'))}{w.get('chg_pct', 0):+.2f}%" for w in weights[:3])
+    idx_55_parts: list[str] = []
+    if idx_m15.get("ma55"):
+        tag = f"/{idx_m15['signal_label']}" if idx_m15.get("signal_label") else ""
+        idx_55_parts.append(f"15m55={idx_m15['ma55']}{tag}")
+    if idx_m60.get("ma55"):
+        idx_55_parts.append(f"60m55={idx_m60['ma55']}")
+    idx_55_suffix = f" {' '.join(idx_55_parts)}" if idx_55_parts else ""
     lines.append(
         f"风向标：上证 {idx.get('price', '--')} ({idx.get('chg_pct', 0):+.2f}%，"
-        f"≥{s_cfg.get('b_confirm_level', 3700):.0f}连续{idx.get('consec_above_days', 0)}/3天) | "
+        f"≥{s_cfg.get('b_confirm_level', 3700):.0f}连续{idx.get('consec_above_days', 0)}/3天{idx_55_suffix}) | "
         f"{gauge.get('name', '中际旭创')} {gauge.get('price', '--')}({gauge.get('chg_pct', 0):+.2f}% 预估{gauge.get('est_amount_yi', 0)}亿) | "
         f"权重 {w_str}"
     )
@@ -665,6 +880,42 @@ def check_sentinel_once(
 
     idx_q = dict(quotes.get(idx_code) or {})
     idx_live = float(idx_q.get("price") or 0)
+
+    # 15m / 60m 分钟 K 线缓存（交易时段每 180 秒刷新一次，用于 55 线 × 量能共振提醒）
+    mkline_cache = s_state.setdefault("mkline_cache", {})
+    if not isinstance(mkline_cache, dict):
+        mkline_cache = {}
+        s_state["mkline_cache"] = mkline_cache
+    last_mk_ts = float(mkline_cache.get("fetched_ts", 0.0) or 0.0)
+    sym_m15_rows = mkline_cache.get("sym_m15") or []
+    sym_m60_rows = mkline_cache.get("sym_m60") or []
+    idx_m15_rows = mkline_cache.get("idx_m15") or []
+    idx_m60_rows = mkline_cache.get("idx_m60") or []
+    if force or not sym_m15_rows or not idx_m15_rows or (cur_ts - last_mk_ts) >= 180:
+        try:
+            sym_m15_rows = fetch_minute_kline(sym_code, "m15", count=80, timeout=6.0)
+            sym_m60_rows = fetch_minute_kline(sym_code, "m60", count=80, timeout=6.0)
+            idx_m15_rows = fetch_minute_kline(idx_code, "m15", count=80, timeout=6.0)
+            idx_m60_rows = fetch_minute_kline(idx_code, "m60", count=80, timeout=6.0)
+            mkline_cache["sym_m15"] = sym_m15_rows
+            mkline_cache["sym_m60"] = sym_m60_rows
+            mkline_cache["idx_m15"] = idx_m15_rows
+            mkline_cache["idx_m60"] = idx_m60_rows
+            mkline_cache["fetched_ts"] = cur_ts
+        except Exception as mk_exc:
+            logger.warning("盘面哨兵拉取分钟K失败（继续使用缓存）：%s", mk_exc)
+
+    ma55_data = {
+        "symbol": {
+            "m15": compute_ma55_state(sym_m15_rows, "m15", live_price=live_p, now_bj=now_bj),
+            "m60": compute_ma55_state(sym_m60_rows, "m60", live_price=live_p, now_bj=now_bj),
+        },
+        "index": {
+            "m15": compute_ma55_state(idx_m15_rows, "m15", live_price=idx_live, now_bj=now_bj),
+            "m60": compute_ma55_state(idx_m60_rows, "m60", live_price=idx_live, now_bj=now_bj),
+        },
+    }
+
     b_level = float(s_cfg.get("b_confirm_level", 3700.0) or 3700.0)
     include_today = now_bj.time() >= dt_time(14, 55)
     idx_q["consec_above_days"] = count_consecutive_above(
@@ -708,6 +959,7 @@ def check_sentinel_once(
         "elapsed_minutes": elapsed,
         "symbol": sym_q,
         "technicals": technicals,
+        "ma55": ma55_data,
         "position": {
             "shares": int(shares),
             "cost_price": round(cost_p, 4),

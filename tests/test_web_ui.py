@@ -229,6 +229,7 @@ class TestWebUiServer(unittest.TestCase):
         self.assertEqual(code, 200)
 
         cfg_payload = self.manager.get_editable_config()
+        cfg_payload["notify"]["windows_toast"] = False
         cfg_payload["urgent_keywords"] = "170, 588170, 二买"
         cfg_payload["crowd"]["high_score_threshold"] = 14
         cfg_payload["crowd"]["high_score_min_chars"] = 40
@@ -276,6 +277,7 @@ class TestWebUiServer(unittest.TestCase):
             "content": "情绪温度：55分 - 多空分歧偏稳\n核心分歧与线索：关注明天回踩缩量",
         }
         with (
+            patch.object(sentinel, "check_sentinel_once", return_value={}),
             patch.object(watcher, "fetch_market_snapshot", return_value="科创50 +0.51%"),
             patch.object(watcher, "generate_ai_crowd_digest", return_value=mock_ai),
             patch.object(watcher, "send_notifications", return_value=["bark", "serverchan"]) as mock_send,
@@ -330,17 +332,23 @@ class TestWebUiServer(unittest.TestCase):
         with (
             patch.object(sentinel, "fetch_quotes", return_value=fake_quotes),
             patch.object(sentinel, "fetch_daily_kline", return_value=fake_rows),
+            patch.object(sentinel, "fetch_minute_kline", return_value=[]),
         ):
             code, body = self._req("/api/sentinel/refresh", method="POST", payload={})
         self.assertEqual(code, 200)
         self.assertEqual(body["sentinel"]["snapshot"]["symbol"]["price"], 0.805)
 
         # 通过 /api/sentinel/config 更新持仓与箱体，验证立即重算且不破坏 Cookie/API Key
-        code, body = self._req(
-            "/api/sentinel/config",
-            method="POST",
-            payload={"position_shares": 120000, "cost_price": 0.795, "cash_available": 10000, "box_low": 0.770},
-        )
+        with (
+            patch.object(sentinel, "fetch_quotes", return_value=fake_quotes),
+            patch.object(sentinel, "fetch_daily_kline", return_value=fake_rows),
+            patch.object(sentinel, "fetch_minute_kline", return_value=[]),
+        ):
+            code, body = self._req(
+                "/api/sentinel/config",
+                method="POST",
+                payload={"position_shares": 120000, "cost_price": 0.795, "cash_available": 10000, "box_low": 0.770},
+            )
         self.assertEqual(code, 200)
         self.assertEqual(body["sentinel"]["config"]["position_shares"], 120000)
         self.assertEqual(body["sentinel"]["snapshot"]["position"]["shares"], 120000)

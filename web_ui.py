@@ -645,7 +645,7 @@ class MonitorManager:
 
     def _apply_sentinel_fields(self, sent_in: dict[str, Any]) -> tuple[bool, str]:
         cur = self.cfg.setdefault("sentinel", sentinel.default_sentinel_config())
-        for bkey in ("enabled", "enable_volume_fade", "push_alerts"):
+        for bkey in ("enabled", "enable_volume_fade", "enable_ma55_alerts", "push_alerts"):
             if bkey in sent_in:
                 cur[bkey] = bool(sent_in[bkey])
         for skey in ("symbol", "symbol_name", "index_code", "gauge_code", "gauge_name"):
@@ -817,7 +817,7 @@ class MonitorManager:
 
     def _apply_sentinel_fields(self, sent_in: dict[str, Any]) -> tuple[bool, str]:
         cur = self.cfg.setdefault("sentinel", sentinel.default_sentinel_config())
-        for bkey in ("enabled", "enable_volume_fade", "push_alerts"):
+        for bkey in ("enabled", "enable_volume_fade", "enable_ma55_alerts", "push_alerts"):
             if bkey in sent_in:
                 cur[bkey] = bool(sent_in[bkey])
         for skey in ("symbol", "symbol_name", "index_code", "gauge_code", "gauge_name"):
@@ -2048,12 +2048,27 @@ function renderSentinel(fillForm = false) {
     document.getElementById('sentRangeDot').style.left = pctOf(price).toFixed(1) + '%';
     const bPos = tech.boll_pos_pct !== null && tech.boll_pos_pct !== undefined ? `${tech.boll_pos_pct}%` : '--';
     document.getElementById('sentRangeHint').textContent = `BOLL 位置 ${bPos} | 箱体 ${bLow.toFixed(3)} ~ ${bHigh.toFixed(3)}`;
+    const m15Sym = (snap.ma55 && snap.ma55.symbol && snap.ma55.symbol.m15) ? snap.ma55.symbol.m15 : {};
+    const m60Sym = (snap.ma55 && snap.ma55.symbol && snap.ma55.symbol.m60) ? snap.ma55.symbol.m60 : {};
+    let m55Txt = '';
+    if (Number(m15Sym.ma55 || 0) > 0) {
+      const vr = (m15Sym.vol_ratio !== null && m15Sym.vol_ratio !== undefined) ? ` 量${m15Sym.vol_ratio}x` : '';
+      const sig = m15Sym.signal_label ? ` [${esc(m15Sym.signal_label)}]` : '';
+      m55Txt = `<span>15m55 ${Number(m15Sym.ma55).toFixed(3)}${vr}${sig}` +
+        (Number(m60Sym.ma55 || 0) > 0 ? ` / 60m55 ${Number(m60Sym.ma55).toFixed(3)}` : '') + `</span>`;
+    }
     document.getElementById('sentTechLabels').innerHTML =
       `<span>止损 ${stop.toFixed(3)}</span>` +
       `<span>MA13 ${Number(tech.ma13 || 0).toFixed(3)} / MA60 ${Number(tech.ma60 || 0).toFixed(3)}</span>` +
+      m55Txt +
       `<span>BOLL ${bollLo.toFixed(3)} / ${Number(tech.boll_mid || 0).toFixed(3)} / ${bollUp.toFixed(3)}</span>`;
   }
 
+  const m15Idx = (snap.ma55 && snap.ma55.index && snap.ma55.index.m15) ? snap.ma55.index.m15 : {};
+  const m60Idx = (snap.ma55 && snap.ma55.index && snap.ma55.index.m60) ? snap.ma55.index.m60 : {};
+  const idx55Sub = Number(m15Idx.ma55 || 0) > 0
+    ? ` | 15m55 ${Number(m15Idx.ma55).toFixed(2)}` + (Number(m60Idx.ma55 || 0) > 0 ? ` / 60m55 ${Number(m60Idx.ma55).toFixed(2)}` : '')
+    : '';
   const idxChg = Number(idx.chg_pct || 0);
   const gChg = Number(gauge.chg_pct || 0);
   const wHtml = weights.map(w => {
@@ -2064,7 +2079,7 @@ function renderSentinel(fillForm = false) {
     <div class="kpi-box">
       <div class="kpi-label">上证指数 (${Number(tgt.b_confirm_level || 3700).toFixed(0)} 确认)</div>
       <div class="kpi-val ${idxChg > 0 ? 'up-color' : (idxChg < 0 ? 'dn-color' : '')}">${Number(idx.price).toFixed(2)} (${idxChg >= 0 ? '+' : ''}${idxChg.toFixed(2)}%)</div>
-      <div class="kpi-sub">站稳 3700：${idx.consec_above_days || 0} / 3 天 | 科创50 ${Number(kc.chg_pct || 0) >= 0 ? '+' : ''}${Number(kc.chg_pct || 0).toFixed(2)}%</div>
+      <div class="kpi-sub">站稳 3700：${idx.consec_above_days || 0} / 3 天 | 科创50 ${Number(kc.chg_pct || 0) >= 0 ? '+' : ''}${Number(kc.chg_pct || 0).toFixed(2)}%${idx55Sub}</div>
     </div>
     <div class="kpi-box">
       <div class="kpi-label">风向标：${esc(gauge.name || sc.gauge_name || '中际旭创')}</div>
