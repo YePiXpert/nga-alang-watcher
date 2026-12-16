@@ -71,44 +71,116 @@ def fetch_limit_down_pool(date_yyyymmdd: str, timeout: float = 8.0) -> tuple[str
     return qdate, (pool if isinstance(pool, list) else [])
 
 
-def fetch_industry_changes(timeout: float = 8.0) -> dict[str, float]:
-    """拉取东方财富行业板块当日涨跌幅（{板块名: 涨跌幅%}），含重试与失败降级空字典。"""
-    url = (
-        "https://push2.eastmoney.com/api/qt/clist/get"
-        "?pn=1&pz=200&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281"
-        "&fltt=2&invt=2&fid=f3&fs=m:90+t:2+f:!50&fields=f12,f14,f3"
+def _fetch_qq_boards(board_type: str, offsets: tuple[int, ...], timeout: float) -> dict[str, float]:
+    out: dict[str, float] = {}
+    headers = {
+        "User-Agent": DEFAULT_USER_AGENT,
+        "Referer": "https://gu.qq.com/",
+        "Connection": "close",
+    }
+    for off in offsets:
+        url = (
+            "https://proxy.finance.qq.com/cgi/cgi-bin/rank/pt/getRank"
+            f"?board_type={board_type}&sort_type=priceRatio&direct=down&offset={off}&count=100"
+        )
+        req = urllib_request.Request(url, headers=headers, method="GET")
+        with urllib_request.urlopen(req, timeout=timeout) as resp:
+            obj = json.loads(resp.read().decode("utf-8", errors="replace"))
+        rank_list = ((obj.get("data") or {}).get("rank_list") or [])
+        for row in rank_list:
+            if not isinstance(row, dict):
+                continue
+            name = str(row.get("name") or "").strip()
+            try:
+                chg = float(row.get("zdf"))
+            except (TypeError, ValueError):
+                continue
+            if name:
+                out[name] = round(chg, 2)
+        if len(rank_list) < 100:
+            break
+    return out
+
+
+def _fetch_sina_boards(timeout: float) -> dict[str, float]:
+    url = "https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php"
+    req = urllib_request.Request(
+        url,
+        headers={
+            "User-Agent": DEFAULT_USER_AGENT,
+            "Referer": "https://finance.sina.com.cn/",
+            "Connection": "close",
+        },
+        method="GET",
     )
-    for attempt in range(3):
+    with urllib_request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("gbk", errors="replace")
+    m = re.search(r"=\s*(\{.*\})", raw, flags=re.DOTALL)
+    if not m:
+        return {}
+    obj = json.loads(m.group(1))
+    out: dict[str, float] = {}
+    for val in obj.values():
+        parts = str(val).split(",")
+        if len(parts) <= 5:
+            continue
+        name = parts[1].strip()
         try:
-            req = urllib_request.Request(
-                url,
-                headers={
-                    "User-Agent": DEFAULT_USER_AGENT,
-                    "Referer": "https://quote.eastmoney.com/",
-                    "Connection": "close",
-                },
-                method="GET",
-            )
-            with urllib_request.urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            diff = ((data.get("data") or {}).get("diff") or [])
-            out: dict[str, float] = {}
-            for row in diff:
-                if not isinstance(row, dict):
-                    continue
-                name = str(row.get("f14") or "").strip()
-                try:
-                    chg = float(row.get("f3"))
-                except (TypeError, ValueError):
-                    continue
-                if name:
-                    out[name] = round(chg, 2)
-            if out:
-                return out
-        except Exception:
-            if attempt < 2:
-                time.sleep(0.35 * (attempt + 1))
-    return {}
+            chg = float(parts[5])
+        except (TypeError, ValueError):
+            continue
+        if name:
+            out[name] = round(chg, 2)
+    return out
+
+
+def fetch_industry_changes(timeout: float = 8.0) -> dict[str, float]:
+    """拉取行业板块当日涨跌幅：腾讯申万二级+一级为主源，新浪行业为备用源（避开东财 push2 限流）。"""
+    out: dict[str, float] = {}
+    try:
+        hy2 = _fetch_qq_boards("hy2", (0, 100), timeout=timeout)
+        out.update(hy2)
+    except Exception:
+        pass
+    try:
+        hy1 = _fetch_qq_boards("hy", (0,), timeout=timeout)
+        for k, v in hy1.items():
+            out.setdefault(k, v)
+    except Exception:
+        pass
+    if out:
+        return out
+    try:
+        return _fetch_sina_boards(timeout=timeout)
+    except Exception:
+        return {}
+
+
+def _strip_sector_suffix(name: str) -> str:
+    return re.sub(r"(?:[ⅠⅡⅢ]+|行业)$", "", str(name or "").strip())
+
+
+def lookup_sector_change(hybk: str, sector_map: dict[str, float]) -> float | None:
+    """按精确、去后缀、4字截断前缀三层匹配行业涨跌幅（兼容东财 hybk 与腾讯申万命名差异）。"""
+    raw = str(hybk or "").strip()
+    if not raw or not sector_map:
+        return None
+    if raw in sector_map:
+        return sector_map[raw]
+
+    norm = _strip_sector_suffix(raw)
+    if not norm:
+        return None
+    stripped_pairs = [(_strip_sector_suffix(k), v) for k, v in sector_map.items()]
+    for k_norm, v in stripped_pairs:
+        if k_norm == norm:
+            return v
+
+    if len(norm) >= 2:
+        for k_norm, v in stripped_pairs:
+            if len(k_norm) >= 2 and (k_norm.startswith(norm) or norm.startswith(k_norm)):
+                return v
+    return None
 
 
 def fetch_stock_lhb_brief(
@@ -386,8 +458,9 @@ def run_double_limit_down_screen(
     qdate, pool = fetch_limit_down_pool(d_req, timeout=8.0)
     eff_yyyymmdd = d_req if date_yyyymmdd else (qdate if len(qdate) == 8 else d_req)
     target_iso = f"{eff_yyyymmdd[:4]}-{eff_yyyymmdd[4:6]}-{eff_yyyymmdd[6:8]}"
+    is_historical = bool(date_yyyymmdd and d_req < qdate and d_req < ref_now.strftime("%Y%m%d"))
 
-    sector_map = fetch_industry_changes(timeout=8.0)
+    sector_map = {} if is_historical else fetch_industry_changes(timeout=8.0)
 
     rejected: dict[str, int] = {}
     candidates: list[dict[str, Any]] = []
@@ -414,7 +487,7 @@ def run_double_limit_down_screen(
             continue
 
         sec_name = str(item.get("hybk") or "").strip()
-        sec_chg = sector_map.get(sec_name)
+        sec_chg = None if is_historical else lookup_sector_change(sec_name, sector_map)
         hit, reason = evaluate_double_limit_down_candidate(
             pool_item=item,
             daily_rows=daily_rows,
@@ -444,7 +517,8 @@ def run_double_limit_down_screen(
     if candidates:
         lines.append(f"\nA类 · 首日跌停（封死型 {sealed_cnt} / 常规型 {normal_cnt}）")
         for idx, c in enumerate(candidates, 1):
-            sec_s = f"{c['sector']} ({c['sector_chg']:+.2f}%)" if c["sector_chg"] is not None else f"{c['sector']} (板块待核)"
+            sec_tag = "历史回测·板块待核" if is_historical else "板块待核"
+            sec_s = f"{c['sector']} ({c['sector_chg']:+.2f}%)" if c["sector_chg"] is not None else f"{c['sector']} ({sec_tag})"
             lines.append(
                 f"{c['badge']} {idx}. {c['name']} {c['short_code']}  收盘 {c['close']:.2f}\n"
                 f"   类型 {c['kind']} | 量比 {c['vol_ratio']:.3f}（{c['vol_basis']}） | 换手 {c['turnover']:.2f}%\n"

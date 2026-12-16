@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 from pathlib import Path
 import sys
@@ -150,6 +151,60 @@ class TestDoubleLimitDownScreener(unittest.TestCase):
 
                 # 同晚第二次静默
                 self.assertIsNone(screener.check_screener_once(cfg, state, scr_path, logger, now_ts=_bj(2026, 12, 16, 20, 20).timestamp(), notify_fn=fake_notify))
+
+    def test_qq_sina_sector_fetch_and_prefix_matching(self) -> None:
+        smap = {
+            "通信设备": 2.89,
+            "照明设备Ⅱ": -0.45,
+            "IT服务Ⅱ": 0.30,
+            "房地产开发": -1.17,
+            "家电零部件Ⅱ": -1.04,
+            "旅游及景区": -1.90,
+            "一般零售": -2.06,
+        }
+        self.assertEqual(screener.lookup_sector_change("通信设备", smap), 2.89)
+        self.assertEqual(screener.lookup_sector_change("照明设备", smap), -0.45)
+        self.assertEqual(screener.lookup_sector_change("IT服务Ⅱ", smap), 0.30)
+        self.assertEqual(screener.lookup_sector_change("房地产开", smap), -1.17)
+        self.assertEqual(screener.lookup_sector_change("家电零部", smap), -1.04)
+        self.assertEqual(screener.lookup_sector_change("旅游及景", smap), -1.90)
+        self.assertEqual(screener.lookup_sector_change("一般零售", smap), -2.06)
+
+        class _FakeResp:
+            def __init__(self, raw: bytes):
+                self._raw = raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return self._raw
+
+        def fake_urlopen_qq(req, timeout=8.0):
+            u = req.full_url
+            if "board_type=hy2" in u:
+                return _FakeResp(json.dumps({"data": {"rank_list": [{"name": "通信设备", "zdf": 2.89}]}}).encode("utf-8"))
+            if "board_type=hy" in u:
+                return _FakeResp(json.dumps({"data": {"rank_list": [{"name": "通信", "zdf": 2.94}]}}).encode("utf-8"))
+            raise RuntimeError("unexpected")
+
+        with patch.object(screener.urllib_request, "urlopen", side_effect=fake_urlopen_qq):
+            got = screener.fetch_industry_changes()
+        self.assertEqual(got["通信设备"], 2.89)
+        self.assertEqual(got["通信"], 2.94)
+
+        # 腾讯异常时降级至新浪接口
+        def fake_urlopen_sina(req, timeout=8.0):
+            if "newSinaHy" in req.full_url:
+                return _FakeResp('var S_Finance_bankuai_sinaindustry = {"new_dzxx":"new_dzxx,电子信息,10,1,0,0.45"}'.encode("gbk"))
+            raise TimeoutError("qq down")
+
+        with patch.object(screener.urllib_request, "urlopen", side_effect=fake_urlopen_sina):
+            got_fb = screener.fetch_industry_changes()
+        self.assertEqual(got_fb["电子信息"], 0.45)
 
 
 if __name__ == "__main__":
