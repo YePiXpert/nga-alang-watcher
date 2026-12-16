@@ -23,6 +23,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import secrets
 import threading
 import time
@@ -95,6 +96,7 @@ class MonitorManager:
         self.crowd_jsonl_path = self.logs_dir / "crowd_posts.jsonl"
         self.ai_summary_path = self.logs_dir / "latest_ai_summary.json"
         self.sentinel_snapshot_path = self.logs_dir / "sentinel_snapshot.json"
+        self.nightly_review_path = self.logs_dir / "latest_nightly_review.json"
         self.crowd_posts: list[dict[str, Any]] = watcher.load_recent_posts_jsonl(self.crowd_jsonl_path, limit=120)
         self.crowd_summary: dict[str, Any] = watcher.analyze_crowd_snapshot(
             self.crowd_posts,
@@ -102,6 +104,7 @@ class MonitorManager:
         )
         self.latest_ai_summary: dict[str, Any] = watcher.load_latest_ai_summary(self.ai_summary_path)
         self.sentinel_snapshot: dict[str, Any] = sentinel.load_sentinel_snapshot(self.sentinel_snapshot_path)
+        self.latest_nightly_review: dict[str, Any] = sentinel.load_nightly_review(self.nightly_review_path)
         self.is_running = False
         self.status_text = "已停止"
         self.status_mode = "stopped"  # stopped | trading | burst | off_hours | paused
@@ -641,11 +644,19 @@ class MonitorManager:
                 "config": self.get_sentinel_config(),
                 "snapshot": dict(self.sentinel_snapshot),
                 "ai_summary": dict(self.latest_ai_summary),
+                "nightly_review": dict(self.latest_nightly_review),
             }
 
     def _apply_sentinel_fields(self, sent_in: dict[str, Any]) -> tuple[bool, str]:
         cur = self.cfg.setdefault("sentinel", sentinel.default_sentinel_config())
-        for bkey in ("enabled", "enable_volume_fade", "enable_ma55_alerts", "push_alerts"):
+        for bkey in (
+            "enabled",
+            "enable_volume_fade",
+            "enable_ma55_alerts",
+            "push_alerts",
+            "nightly_review_enabled",
+            "nightly_review_push",
+        ):
             if bkey in sent_in:
                 cur[bkey] = bool(sent_in[bkey])
         for skey in ("symbol", "symbol_name", "index_code", "gauge_code", "gauge_name"):
@@ -653,6 +664,18 @@ class MonitorManager:
                 val = str(sent_in[skey]).strip()
                 if val:
                     cur[skey] = val.lower() if skey.endswith("_code") or skey == "symbol" else val
+        if "nightly_review_time" in sent_in:
+            raw_t = str(sent_in["nightly_review_time"] or "").strip()
+            m_t = re.match(r"^(\d{1,2}):(\d{2})$", raw_t)
+            if not m_t or int(m_t.group(1)) > 23 or int(m_t.group(2)) > 59:
+                return False, "晚间复盘时间格式需为 HH:MM（如 20:30）。"
+            cur["nightly_review_time"] = f"{int(m_t.group(1)):02d}:{int(m_t.group(2)):02d}"
+        if "nightly_review_model" in sent_in:
+            cur["nightly_review_model"] = str(sent_in["nightly_review_model"] or "").strip()[:80]
+        if "core_premises" in sent_in:
+            cur["core_premises"] = str(sent_in["core_premises"] or "").strip()[:2000]
+        if "extra_holdings" in sent_in:
+            cur["extra_holdings"] = sentinel.parse_extra_holdings(sent_in["extra_holdings"])
         if "weight_codes" in sent_in:
             raw_wc = sent_in["weight_codes"]
             if isinstance(raw_wc, str):
@@ -662,6 +685,8 @@ class MonitorManager:
         try:
             if "poll_interval_sec" in sent_in:
                 cur["poll_interval_sec"] = max(20, int(sent_in["poll_interval_sec"]))
+            if "nightly_review_days" in sent_in:
+                cur["nightly_review_days"] = max(1, min(14, int(float(sent_in["nightly_review_days"]))))
             if "position_shares" in sent_in:
                 cur["position_shares"] = max(0, int(float(sent_in["position_shares"])))
             for fkey, lo in (
@@ -679,7 +704,7 @@ class MonitorManager:
                 if fkey in sent_in:
                     cur[fkey] = round(max(lo, float(sent_in[fkey])), 4)
         except (TypeError, ValueError):
-            return False, "哨兵参数（持仓份数、价格、阈值、轮询秒数）必须是有效数字。"
+            return False, "哨兵参数（持仓份数、价格、阈值、回溯天数、轮询秒数）必须是有效数字。"
         return True, ""
 
     def update_sentinel_config(self, payload: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
@@ -698,16 +723,69 @@ class MonitorManager:
                 cost_p = float(s_cfg.get("cost_price", 0) or 0)
                 cash = float(s_cfg.get("cash_available", 0) or 0)
                 mkt_val = round(shares * sym_p, 2)
-                total_a = round(mkt_val + cash, 2)
+                pnl = round((sym_p - cost_p) * shares, 2) if (shares > 0 and cost_p > 0 and sym_p > 0) else 0.0
+                pnl_pct = round(((sym_p - cost_p) / cost_p * 100.0) if (cost_p > 0 and sym_p > 0) else 0.0, 2)
+
+                old_extra_map = {
+                    str(item.get("code") or ""): item
+                    for item in (snap.get("extra_holdings") or [])
+                    if isinstance(item, dict)
+                }
+                extra_out: list[dict[str, Any]] = []
+                extra_mkt = 0.0
+                extra_pnl = 0.0
+                sym_code = str(s_cfg.get("symbol") or "").strip().lower()
+                for eh in sentinel.parse_extra_holdings(s_cfg.get("extra_holdings")):
+                    ec = eh["code"]
+                    if ec == sym_code:
+                        continue
+                    prev_item = dict(old_extra_map.get(ec) or {})
+                    ep = float(prev_item.get("price") or 0)
+                    es = int(eh["shares"])
+                    ecost = float(eh["cost_price"])
+                    emv = round(es * ep, 2) if ep > 0 else round(es * ecost, 2)
+                    epnl = round((ep - ecost) * es, 2) if (ep > 0 and ecost > 0 and es > 0) else 0.0
+                    epnl_pct = round(((ep - ecost) / ecost * 100.0) if (ep > 0 and ecost > 0) else 0.0, 2)
+                    extra_mkt += emv
+                    extra_pnl += epnl
+                    extra_out.append({
+                        "code": ec,
+                        "short_code": prev_item.get("short_code") or ec[-6:],
+                        "name": prev_item.get("name") or eh["name"],
+                        "shares": es,
+                        "cost_price": round(ecost, 4),
+                        "price": ep,
+                        "prev_close": float(prev_item.get("prev_close") or 0),
+                        "open": float(prev_item.get("open") or 0),
+                        "high": float(prev_item.get("high") or 0),
+                        "low": float(prev_item.get("low") or 0),
+                        "chg_pct": float(prev_item.get("chg_pct") or 0),
+                        "amount_yi": float(prev_item.get("amount_yi") or 0),
+                        "est_amount_yi": float(prev_item.get("est_amount_yi") or 0),
+                        "market_value": round(emv, 2),
+                        "pnl": epnl,
+                        "pnl_pct": epnl_pct,
+                    })
+
+                extra_mkt = round(extra_mkt, 2)
+                extra_pnl = round(extra_pnl, 2)
+                total_mkt = round(mkt_val + extra_mkt, 2)
+                total_a = round(total_mkt + cash, 2)
+                total_pnl = round(pnl + extra_pnl, 2)
+                snap["extra_holdings"] = extra_out
                 snap["position"] = {
                     "shares": shares,
                     "cost_price": round(cost_p, 4),
                     "cash": round(cash, 2),
                     "market_value": mkt_val,
+                    "extra_market_value": extra_mkt,
+                    "extra_pnl": extra_pnl,
+                    "total_market_value": total_mkt,
                     "total_assets": total_a,
-                    "pnl": round((sym_p - cost_p) * shares, 2) if (shares > 0 and cost_p > 0 and sym_p > 0) else 0.0,
-                    "pnl_pct": round(((sym_p - cost_p) / cost_p * 100.0) if (cost_p > 0 and sym_p > 0) else 0.0, 2),
-                    "pos_pct": round((mkt_val / total_a * 100.0) if total_a > 0 else 0.0, 1),
+                    "pnl": pnl,
+                    "total_pnl": total_pnl,
+                    "pnl_pct": pnl_pct,
+                    "pos_pct": round((total_mkt / total_a * 100.0) if total_a > 0 else 0.0, 1),
                 }
                 snap["targets"] = {
                     "box_low": float(s_cfg.get("box_low", 0.766)),
@@ -717,11 +795,51 @@ class MonitorManager:
                     "index_support": float(s_cfg.get("index_support", 3600.0)),
                     "gauge_shrink_yi": float(s_cfg.get("gauge_shrink_yi", 135.0)),
                     "gauge_pullback_pct": float(s_cfg.get("gauge_pullback_pct", 3.0)),
+                    "core_premises": str(s_cfg.get("core_premises", "") or "").strip(),
                 }
                 self.sentinel_snapshot = snap
                 sentinel.save_sentinel_snapshot(self.sentinel_snapshot_path, snap)
             self.logger.info("已更新盘面哨兵参数（持仓 %s 份，成本 %s）。", s_cfg["position_shares"], s_cfg["cost_price"])
         return True, "哨兵参数已保存", self.get_sentinel_payload()
+
+    def run_nightly_review_now(self, push: bool = False) -> tuple[bool, str, dict[str, Any]]:
+        with self._lock:
+            cfg_snap = json.loads(json.dumps(self.cfg))
+            ai_cfg = cfg_snap.get("ai") or {}
+            if not str(ai_cfg.get("api_key", "")).strip():
+                return False, "请先在「账号与监控策略 → AI 情绪与干货总结」填入 API Key 并保存。", {}
+            state_work = json.loads(json.dumps(self.state))
+            snap_cur = dict(self.sentinel_snapshot)
+            recent_posts_path = self.logs_dir / "recent_posts.jsonl"
+        try:
+            review = sentinel.check_nightly_review_once(
+                cfg=cfg_snap,
+                state=state_work,
+                snapshot=snap_cur,
+                recent_posts_path=recent_posts_path,
+                crowd_jsonl_path=self.crowd_jsonl_path,
+                review_path=self.nightly_review_path,
+                logger=self.logger,
+                force=True,
+                push_override=bool(push),
+                snapshot_path=self.sentinel_snapshot_path,
+            )
+            if review is None:
+                return False, "晚间复盘生成失败，请检查 AI Base URL / API Key / 模型名（详见运行日志）。", self.get_sentinel_payload()
+            with self._lock:
+                self.state = state_work
+                watcher.save_state(self.state_path, self.state)
+                self.latest_nightly_review = review
+                latest_snap = sentinel.load_sentinel_snapshot(self.sentinel_snapshot_path)
+                if latest_snap:
+                    self.sentinel_snapshot = latest_snap
+            msg = f"盘后复盘剧本已生成（{review['model']}，参考阿狼 {review['alang_count']} 条发言）"
+            if push:
+                msg += "，已推送至手机通知渠道"
+            return True, msg, self.get_sentinel_payload()
+        except Exception as exc:
+            self.logger.warning("手动生成晚间复盘失败：%s", exc)
+            return False, str(exc), {}
 
     def refresh_sentinel_now(self) -> tuple[bool, str, dict[str, Any]]:
         with self._lock:
@@ -813,11 +931,19 @@ class MonitorManager:
                 "config": self.get_sentinel_config(),
                 "snapshot": dict(self.sentinel_snapshot),
                 "ai_summary": dict(self.latest_ai_summary),
+                "nightly_review": dict(self.latest_nightly_review),
             }
 
     def _apply_sentinel_fields(self, sent_in: dict[str, Any]) -> tuple[bool, str]:
         cur = self.cfg.setdefault("sentinel", sentinel.default_sentinel_config())
-        for bkey in ("enabled", "enable_volume_fade", "enable_ma55_alerts", "push_alerts"):
+        for bkey in (
+            "enabled",
+            "enable_volume_fade",
+            "enable_ma55_alerts",
+            "push_alerts",
+            "nightly_review_enabled",
+            "nightly_review_push",
+        ):
             if bkey in sent_in:
                 cur[bkey] = bool(sent_in[bkey])
         for skey in ("symbol", "symbol_name", "index_code", "gauge_code", "gauge_name"):
@@ -825,6 +951,18 @@ class MonitorManager:
                 val = str(sent_in[skey]).strip()
                 if val:
                     cur[skey] = val.lower() if skey.endswith("_code") or skey == "symbol" else val
+        if "nightly_review_time" in sent_in:
+            raw_t = str(sent_in["nightly_review_time"] or "").strip()
+            m_t = re.match(r"^(\d{1,2}):(\d{2})$", raw_t)
+            if not m_t or int(m_t.group(1)) > 23 or int(m_t.group(2)) > 59:
+                return False, "晚间复盘时间格式需为 HH:MM（如 20:30）。"
+            cur["nightly_review_time"] = f"{int(m_t.group(1)):02d}:{int(m_t.group(2)):02d}"
+        if "nightly_review_model" in sent_in:
+            cur["nightly_review_model"] = str(sent_in["nightly_review_model"] or "").strip()[:80]
+        if "core_premises" in sent_in:
+            cur["core_premises"] = str(sent_in["core_premises"] or "").strip()[:2000]
+        if "extra_holdings" in sent_in:
+            cur["extra_holdings"] = sentinel.parse_extra_holdings(sent_in["extra_holdings"])
         if "weight_codes" in sent_in:
             raw_wc = sent_in["weight_codes"]
             if isinstance(raw_wc, str):
@@ -834,6 +972,8 @@ class MonitorManager:
         try:
             if "poll_interval_sec" in sent_in:
                 cur["poll_interval_sec"] = max(20, int(sent_in["poll_interval_sec"]))
+            if "nightly_review_days" in sent_in:
+                cur["nightly_review_days"] = max(1, min(14, int(float(sent_in["nightly_review_days"]))))
             if "position_shares" in sent_in:
                 cur["position_shares"] = max(0, int(float(sent_in["position_shares"])))
             for fkey, lo in (
@@ -851,7 +991,7 @@ class MonitorManager:
                 if fkey in sent_in:
                     cur[fkey] = round(max(lo, float(sent_in[fkey])), 4)
         except (TypeError, ValueError):
-            return False, "哨兵参数（持仓份数、价格、阈值、轮询秒数）必须是有效数字。"
+            return False, "哨兵参数（持仓份数、价格、阈值、回溯天数、轮询秒数）必须是有效数字。"
         return True, ""
 
     def update_sentinel_config(self, payload: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
@@ -870,16 +1010,69 @@ class MonitorManager:
                 cost_p = float(s_cfg.get("cost_price", 0) or 0)
                 cash = float(s_cfg.get("cash_available", 0) or 0)
                 mkt_val = round(shares * sym_p, 2)
-                total_a = round(mkt_val + cash, 2)
+                pnl = round((sym_p - cost_p) * shares, 2) if (shares > 0 and cost_p > 0 and sym_p > 0) else 0.0
+                pnl_pct = round(((sym_p - cost_p) / cost_p * 100.0) if (cost_p > 0 and sym_p > 0) else 0.0, 2)
+
+                old_extra_map = {
+                    str(item.get("code") or ""): item
+                    for item in (snap.get("extra_holdings") or [])
+                    if isinstance(item, dict)
+                }
+                extra_out: list[dict[str, Any]] = []
+                extra_mkt = 0.0
+                extra_pnl = 0.0
+                sym_code = str(s_cfg.get("symbol") or "").strip().lower()
+                for eh in sentinel.parse_extra_holdings(s_cfg.get("extra_holdings")):
+                    ec = eh["code"]
+                    if ec == sym_code:
+                        continue
+                    prev_item = dict(old_extra_map.get(ec) or {})
+                    ep = float(prev_item.get("price") or 0)
+                    es = int(eh["shares"])
+                    ecost = float(eh["cost_price"])
+                    emv = round(es * ep, 2) if ep > 0 else round(es * ecost, 2)
+                    epnl = round((ep - ecost) * es, 2) if (ep > 0 and ecost > 0 and es > 0) else 0.0
+                    epnl_pct = round(((ep - ecost) / ecost * 100.0) if (ep > 0 and ecost > 0) else 0.0, 2)
+                    extra_mkt += emv
+                    extra_pnl += epnl
+                    extra_out.append({
+                        "code": ec,
+                        "short_code": prev_item.get("short_code") or ec[-6:],
+                        "name": prev_item.get("name") or eh["name"],
+                        "shares": es,
+                        "cost_price": round(ecost, 4),
+                        "price": ep,
+                        "prev_close": float(prev_item.get("prev_close") or 0),
+                        "open": float(prev_item.get("open") or 0),
+                        "high": float(prev_item.get("high") or 0),
+                        "low": float(prev_item.get("low") or 0),
+                        "chg_pct": float(prev_item.get("chg_pct") or 0),
+                        "amount_yi": float(prev_item.get("amount_yi") or 0),
+                        "est_amount_yi": float(prev_item.get("est_amount_yi") or 0),
+                        "market_value": round(emv, 2),
+                        "pnl": epnl,
+                        "pnl_pct": epnl_pct,
+                    })
+
+                extra_mkt = round(extra_mkt, 2)
+                extra_pnl = round(extra_pnl, 2)
+                total_mkt = round(mkt_val + extra_mkt, 2)
+                total_a = round(total_mkt + cash, 2)
+                total_pnl = round(pnl + extra_pnl, 2)
+                snap["extra_holdings"] = extra_out
                 snap["position"] = {
                     "shares": shares,
                     "cost_price": round(cost_p, 4),
                     "cash": round(cash, 2),
                     "market_value": mkt_val,
+                    "extra_market_value": extra_mkt,
+                    "extra_pnl": extra_pnl,
+                    "total_market_value": total_mkt,
                     "total_assets": total_a,
-                    "pnl": round((sym_p - cost_p) * shares, 2) if (shares > 0 and cost_p > 0 and sym_p > 0) else 0.0,
-                    "pnl_pct": round(((sym_p - cost_p) / cost_p * 100.0) if (cost_p > 0 and sym_p > 0) else 0.0, 2),
-                    "pos_pct": round((mkt_val / total_a * 100.0) if total_a > 0 else 0.0, 1),
+                    "pnl": pnl,
+                    "total_pnl": total_pnl,
+                    "pnl_pct": pnl_pct,
+                    "pos_pct": round((total_mkt / total_a * 100.0) if total_a > 0 else 0.0, 1),
                 }
                 snap["targets"] = {
                     "box_low": float(s_cfg.get("box_low", 0.766)),
@@ -889,11 +1082,51 @@ class MonitorManager:
                     "index_support": float(s_cfg.get("index_support", 3600.0)),
                     "gauge_shrink_yi": float(s_cfg.get("gauge_shrink_yi", 135.0)),
                     "gauge_pullback_pct": float(s_cfg.get("gauge_pullback_pct", 3.0)),
+                    "core_premises": str(s_cfg.get("core_premises", "") or "").strip(),
                 }
                 self.sentinel_snapshot = snap
                 sentinel.save_sentinel_snapshot(self.sentinel_snapshot_path, snap)
             self.logger.info("已更新盘面哨兵参数（持仓 %s 份，成本 %s）。", s_cfg["position_shares"], s_cfg["cost_price"])
         return True, "哨兵参数已保存", self.get_sentinel_payload()
+
+    def run_nightly_review_now(self, push: bool = False) -> tuple[bool, str, dict[str, Any]]:
+        with self._lock:
+            cfg_snap = json.loads(json.dumps(self.cfg))
+            ai_cfg = cfg_snap.get("ai") or {}
+            if not str(ai_cfg.get("api_key", "")).strip():
+                return False, "请先在「账号与监控策略 → AI 情绪与干货总结」填入 API Key 并保存。", {}
+            state_work = json.loads(json.dumps(self.state))
+            snap_cur = dict(self.sentinel_snapshot)
+            recent_posts_path = self.logs_dir / "recent_posts.jsonl"
+        try:
+            review = sentinel.check_nightly_review_once(
+                cfg=cfg_snap,
+                state=state_work,
+                snapshot=snap_cur,
+                recent_posts_path=recent_posts_path,
+                crowd_jsonl_path=self.crowd_jsonl_path,
+                review_path=self.nightly_review_path,
+                logger=self.logger,
+                force=True,
+                push_override=bool(push),
+                snapshot_path=self.sentinel_snapshot_path,
+            )
+            if review is None:
+                return False, "晚间复盘生成失败，请检查 AI Base URL / API Key / 模型名（详见运行日志）。", self.get_sentinel_payload()
+            with self._lock:
+                self.state = state_work
+                watcher.save_state(self.state_path, self.state)
+                self.latest_nightly_review = review
+                latest_snap = sentinel.load_sentinel_snapshot(self.sentinel_snapshot_path)
+                if latest_snap:
+                    self.sentinel_snapshot = latest_snap
+            msg = f"盘后复盘剧本已生成（{review['model']}，参考阿狼 {review['alang_count']} 条发言）"
+            if push:
+                msg += "，已推送至手机通知渠道"
+            return True, msg, self.get_sentinel_payload()
+        except Exception as exc:
+            self.logger.warning("手动生成晚间复盘失败：%s", exc)
+            return False, str(exc), {}
 
     def refresh_sentinel_now(self) -> tuple[bool, str, dict[str, Any]]:
         with self._lock:
@@ -956,6 +1189,20 @@ class MonitorManager:
                     )
                 except Exception as s_exc:
                     self.logger.warning("盘面哨兵检查异常（不影响主作者监控）：%s", s_exc)
+                nightly_updated: dict[str, Any] | None = None
+                try:
+                    nightly_updated = sentinel.check_nightly_review_once(
+                        cfg=cfg_snap,
+                        state=state_work,
+                        snapshot=(sentinel_updated or self.sentinel_snapshot),
+                        recent_posts_path=(self.logs_dir / "recent_posts.jsonl"),
+                        crowd_jsonl_path=self.crowd_jsonl_path,
+                        review_path=self.nightly_review_path,
+                        logger=self.logger,
+                        snapshot_path=self.sentinel_snapshot_path,
+                    )
+                except Exception as n_exc:
+                    self.logger.warning("晚间复盘检查异常（不影响主作者监控）：%s", n_exc)
                 with self._lock:
                     self.state = state_work
                     watcher.save_state(self.state_path, self.state)
@@ -965,6 +1212,11 @@ class MonitorManager:
                         self.latest_ai_summary = watcher.load_latest_ai_summary(self.ai_summary_path)
                     if sentinel_updated:
                         self.sentinel_snapshot = sentinel_updated
+                    if nightly_updated:
+                        self.latest_nightly_review = nightly_updated
+                        reloaded_snap = sentinel.load_sentinel_snapshot(self.sentinel_snapshot_path)
+                        if reloaded_snap:
+                            self.sentinel_snapshot = reloaded_snap
                     state_snap = dict(self.state)
                 if new_posts:
                     self._record_posts(new_posts, is_preview=False)
@@ -1326,6 +1578,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <button class="blue" onclick="refreshSentinelNow()">🔄 立即扫描盘面</button>
           <button onclick="runAiSummary(false)">🤖 AI 融合参谋</button>
           <button onclick="runAiSummary(true)">📤 融合参谋推手机</button>
+          <button class="primary" onclick="runNightlyReview(false)">🌙 生成今晚复盘剧本</button>
+          <button onclick="runNightlyReview(true)">📤 复盘推手机</button>
         </div>
       </div>
 
@@ -1353,6 +1607,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <span id="sentAiMeta" class="hint" style="margin:0;"></span>
         </div>
         <div id="sentAiBody" class="ai-body"></div>
+      </div>
+
+      <div id="sentNightlyCard" class="ai-card" style="margin-top:12px; border-color:#818cf8; background:#0f172a;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+          <strong>🌙 盘后深度复盘 & 明日条件单剧本</strong>
+          <span id="sentNightlyMeta" class="hint" style="margin:0;"></span>
+        </div>
+        <div id="sentNightlyBody" class="ai-body"></div>
       </div>
 
       <div class="sec-title">🔔 今日已触发盘面信号</div>
@@ -1412,11 +1674,34 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <label>交易时段扫描间隔（秒，最低 20）</label>
           <input id="sCfgInt" type="number" />
         </div>
+        <div>
+          <label>每晚自动复盘时间（北京时间 HH:MM）</label>
+          <input id="sCfgNightlyTime" type="text" placeholder="20:30" />
+        </div>
+        <div>
+          <label>复盘回溯阿狼发言天数（天）</label>
+          <input id="sCfgNightlyDays" type="number" min="1" max="14" />
+        </div>
+        <div>
+          <label>晚间复盘专用模型（留空则沿用通用 AI 模型）</label>
+          <input id="sCfgNightlyModel" type="text" placeholder="deepseek-v4-pro" />
+        </div>
+      </div>
+      <div style="margin-top:10px;">
+        <label>辅助持仓（每行一条：代码,名称,股数,成本价，例如 sz300570,太辰光,100,131.2925）</label>
+        <textarea id="sCfgExtra" rows="2" placeholder="sz300570,太辰光,100,131.2925"></textarea>
+      </div>
+      <div style="margin-top:10px;">
+        <label>当前核心大局观与前提（含失效条件，同时注入盘中与晚间复盘 Prompt）</label>
+        <textarea id="sCfgPremises" rows="4" placeholder="例如：放量做半导体、缩量做题材；外围大跌且海外链未出大红K时狗队护科创50..."></textarea>
       </div>
       <div class="check-row">
         <label><input id="sCfgEnabled" type="checkbox" /> 开启盘面策略哨兵</label>
         <label><input id="sCfgFade" type="checkbox" /> 检测急跌后“放转缩”</label>
-        <label><input id="sCfgPush" type="checkbox" /> 触发信号推手机</label>
+        <label><input id="sCfgMa55" type="checkbox" /> 开启 15m/60m 55线量能提醒</label>
+        <label><input id="sCfgPush" type="checkbox" /> 盘中信号推手机</label>
+        <label><input id="sCfgNightlyEnabled" type="checkbox" /> 工作日每晚自动复盘</label>
+        <label><input id="sCfgNightlyPush" type="checkbox" /> 晚间复盘完成推手机</label>
       </div>
       <div class="actions">
         <button class="primary" onclick="saveSentinelConfig()">💾 保存哨兵参数</button>
@@ -1940,11 +2225,24 @@ async function refreshSentinelNow() {
   }
 }
 
+async function runNightlyReview(push) {
+  toast(push ? '正在调用深度模型生成今晚复盘剧本并推手机（约 20~60 秒）...' : '正在调用深度模型生成今晚复盘与明日条件单剧本（约 20~60 秒）...');
+  const res = await api('/api/sentinel/nightly-review', 'POST', { push: !!push });
+  toast(res.message || (res.ok ? '复盘剧本已生成' : '生成失败'));
+  if (res.ok && res.sentinel) {
+    sentinelData = res.sentinel;
+    renderSentinel(false);
+  }
+}
+
 async function saveSentinelConfig() {
   const payload = {
     enabled: document.getElementById('sCfgEnabled').checked,
     enable_volume_fade: document.getElementById('sCfgFade').checked,
+    enable_ma55_alerts: document.getElementById('sCfgMa55').checked,
     push_alerts: document.getElementById('sCfgPush').checked,
+    nightly_review_enabled: document.getElementById('sCfgNightlyEnabled').checked,
+    nightly_review_push: document.getElementById('sCfgNightlyPush').checked,
     symbol: document.getElementById('sCfgSymbol').value.trim(),
     position_shares: Number(document.getElementById('sCfgShares').value),
     cost_price: Number(document.getElementById('sCfgCost').value),
@@ -1958,6 +2256,11 @@ async function saveSentinelConfig() {
     gauge_pullback_pct: Number(document.getElementById('sCfgGaugePb').value),
     surge_pct_5m: Number(document.getElementById('sCfgSurge').value),
     poll_interval_sec: Number(document.getElementById('sCfgInt').value),
+    nightly_review_time: document.getElementById('sCfgNightlyTime').value.trim(),
+    nightly_review_days: Number(document.getElementById('sCfgNightlyDays').value),
+    nightly_review_model: document.getElementById('sCfgNightlyModel').value.trim(),
+    extra_holdings: document.getElementById('sCfgExtra').value,
+    core_premises: document.getElementById('sCfgPremises').value,
   };
   const res = await api('/api/sentinel/config', 'POST', payload);
   toast(res.message || (res.ok ? '已保存' : '保存失败'));
@@ -1971,10 +2274,14 @@ function renderSentinel(fillForm = false) {
   const sc = sentinelData.config || {};
   const snap = sentinelData.snapshot || {};
   const aiSum = sentinelData.ai_summary || {};
+  const nightly = sentinelData.nightly_review || {};
   if (fillForm) {
     document.getElementById('sCfgEnabled').checked = sc.enabled !== false;
     document.getElementById('sCfgFade').checked = sc.enable_volume_fade !== false;
+    document.getElementById('sCfgMa55').checked = sc.enable_ma55_alerts !== false;
     document.getElementById('sCfgPush').checked = sc.push_alerts !== false;
+    document.getElementById('sCfgNightlyEnabled').checked = sc.nightly_review_enabled !== false;
+    document.getElementById('sCfgNightlyPush').checked = sc.nightly_review_push !== false;
     document.getElementById('sCfgSymbol').value = sc.symbol || 'sh588170';
     document.getElementById('sCfgShares').value = sc.position_shares ?? 105100;
     document.getElementById('sCfgCost').value = sc.cost_price ?? 0.8015;
@@ -1988,6 +2295,14 @@ function renderSentinel(fillForm = false) {
     document.getElementById('sCfgGaugePb').value = sc.gauge_pullback_pct ?? 3.0;
     document.getElementById('sCfgSurge').value = sc.surge_pct_5m ?? 1.5;
     document.getElementById('sCfgInt').value = sc.poll_interval_sec ?? 60;
+    document.getElementById('sCfgNightlyTime').value = sc.nightly_review_time || '20:30';
+    document.getElementById('sCfgNightlyDays').value = sc.nightly_review_days ?? 5;
+    document.getElementById('sCfgNightlyModel').value = sc.nightly_review_model ?? 'deepseek-v4-pro';
+    const extrasCfg = Array.isArray(sc.extra_holdings) ? sc.extra_holdings : [];
+    document.getElementById('sCfgExtra').value = extrasCfg
+      .map(x => `${x.code || ''},${x.name || ''},${x.shares || 0},${x.cost_price ?? 0}`)
+      .join('\n');
+    document.getElementById('sCfgPremises').value = sc.core_premises || '';
   }
 
   document.getElementById('sentUpdated').textContent = snap.updated_at ? `更新 ${snap.updated_at}` : '等待首次扫描';
@@ -2006,6 +2321,22 @@ function renderSentinel(fillForm = false) {
   const pnl = Number(pos.pnl || 0);
   const pnlCls = pnl > 0 ? 'up-color' : (pnl < 0 ? 'dn-color' : '');
 
+  const extras = snap.extra_holdings || [];
+  const extraKpiHtml = extras.map(eh => {
+    const ep = Number(eh.price || 0);
+    const ec = Number(eh.chg_pct || 0);
+    const epnl = Number(eh.pnl || 0);
+    const ecCls = ec > 0 ? 'up-color' : (ec < 0 ? 'dn-color' : '');
+    const epnlCls = epnl > 0 ? 'up-color' : (epnl < 0 ? 'dn-color' : '');
+    return `
+      <div class="kpi-box">
+        <div class="kpi-label">辅仓：${esc(eh.name || eh.short_code || eh.code)} (${esc(eh.short_code || eh.code)})</div>
+        <div class="kpi-val ${ecCls}">${ep > 0 ? ep.toFixed(2) : '--'} <span style="font-size:13px;">(${ec >= 0 ? '+' : ''}${ec.toFixed(2)}%)</span></div>
+        <div class="kpi-sub">${Number(eh.shares || 0)}股 成本${Number(eh.cost_price || 0).toFixed(2)} | <span class="${epnlCls}">${epnl >= 0 ? '+' : ''}${epnl.toFixed(1)}元</span></div>
+      </div>
+    `;
+  }).join('');
+
   document.getElementById('sentKpis').innerHTML = price > 0 ? `
     <div class="kpi-box">
       <div class="kpi-label">${esc(sym.name || sc.symbol_name || '主标的')} (${esc(sym.short_code || '')})</div>
@@ -2018,15 +2349,16 @@ function renderSentinel(fillForm = false) {
       <div class="kpi-sub">预估 ${Number(sym.est_amount_yi || 0).toFixed(1)} 亿 | 换手 ${Number(sym.turnover || 0).toFixed(2)}%</div>
     </div>
     <div class="kpi-box">
-      <div class="kpi-label">底仓与摊薄成本</div>
+      <div class="kpi-label">主仓与总仓位</div>
       <div class="kpi-val">${Number(pos.shares || 0)} 份</div>
-      <div class="kpi-sub">成本 ${Number(pos.cost_price || 0).toFixed(4)} | 现金 ${Number(pos.cash || 0).toFixed(0)} 元 (${Number(pos.pos_pct || 0).toFixed(1)}%)</div>
+      <div class="kpi-sub">成本 ${Number(pos.cost_price || 0).toFixed(4)} | 现金 ${Number(pos.cash || 0).toFixed(0)} 元 (总仓位 ${Number(pos.pos_pct || 0).toFixed(1)}%)</div>
     </div>
     <div class="kpi-box">
       <div class="kpi-label">实时持仓盈亏</div>
       <div class="kpi-val ${pnlCls}">${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} 元</div>
-      <div class="kpi-sub">收益率 ${Number(pos.pnl_pct || 0) >= 0 ? '+' : ''}${Number(pos.pnl_pct || 0).toFixed(2)}%</div>
+      <div class="kpi-sub">主仓 ${Number(pos.pnl_pct || 0) >= 0 ? '+' : ''}${Number(pos.pnl_pct || 0).toFixed(2)}%${extras.length ? ` | 含辅仓 ${Number(pos.total_pnl ?? pnl) >= 0 ? '+' : ''}${Number(pos.total_pnl ?? pnl).toFixed(1)}元` : ''}</div>
     </div>
+    ${extraKpiHtml}
   ` : '<div class="kpi-box"><div class="kpi-label">暂无行情</div><div class="kpi-sub">点击右上角“立即扫描盘面”</div></div>';
 
   const stop = Number(tgt.stop_loss || sc.stop_loss || 0.753);
@@ -2099,6 +2431,18 @@ function renderSentinel(fillForm = false) {
     document.getElementById('sentAiBody').textContent = aiSum.content;
   } else {
     sAiCard.style.display = 'none';
+  }
+
+  const sNightlyCard = document.getElementById('sentNightlyCard');
+  if (nightly && nightly.content) {
+    sNightlyCard.style.display = 'block';
+    document.getElementById('sentNightlyMeta').textContent =
+      `${nightly.date || ''} | ${nightly.model || ''} | 阿狼近${nightly.days || 5}日 ${nightly.alang_count || 0}条 | ${nightly.generated_at || ''}`;
+    document.getElementById('sentNightlyBody').textContent = nightly.content;
+  } else {
+    sNightlyCard.style.display = 'block';
+    document.getElementById('sentNightlyMeta').textContent = `自动计划：工作日 ${sc.nightly_review_time || '20:30'}`;
+    document.getElementById('sentNightlyBody').textContent = '暂无晚间复盘剧本，点击右上角“🌙 生成今晚复盘剧本”可立即生成。';
   }
 
   const alEl = document.getElementById('sentAlerts');
@@ -2528,6 +2872,12 @@ def make_handler(manager: MonitorManager) -> type[BaseHTTPRequestHandler]:
             if path == "/api/sentinel/config":
                 body = self._read_json_body()
                 ok, msg, sent_payload = manager.update_sentinel_config(body)
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "sentinel": sent_payload})
+                return
+
+            if path == "/api/sentinel/nightly-review":
+                body = self._read_json_body()
+                ok, msg, sent_payload = manager.run_nightly_review_now(push=bool(body.get("push", False)))
                 self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "sentinel": sent_payload})
                 return
 

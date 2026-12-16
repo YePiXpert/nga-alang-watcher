@@ -849,6 +849,52 @@ class TestNgaWatcher(unittest.TestCase):
             self.assertEqual(len(pushed), 1)
             self.assertIn("全楼观察简报 15:08", pushed[0][0])
 
+    def test_bark_truncates_oversized_body_while_serverchan_keeps_full(self) -> None:
+        logger = watcher.setup_logging()
+        long_body = ("盘后复盘剧本内容测试行1234567890\n") * 150
+        self.assertGreater(len(long_body.encode("utf-8")), 4000)
+
+        bark_payloads: list[dict] = []
+        sc_bodies: list[str] = []
+
+        def fake_post(url, payload, timeout=10):
+            bark_payloads.append(payload)
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return b'{"code":0}'
+
+        def fake_urlopen(req, timeout=10):
+            from urllib import parse as _up
+            sc_bodies.append(_up.unquote_plus(req.data.decode("utf-8")))
+            return _FakeResp()
+
+        ncfg = {
+            "windows_toast": False,
+            "bark_url": "https://api.day.app/demo",
+            "serverchan_sendkey": "SCT123456",
+        }
+        with (
+            patch.object(watcher, "_http_post_json", side_effect=fake_post),
+            patch.object(watcher.urllib_request, "urlopen", side_effect=fake_urlopen),
+        ):
+            sent = watcher.send_notifications("[盘后复盘剧本]", long_body, "https://bbs.nga.cn", ncfg, logger, group="NGA-Nightly")
+
+        self.assertEqual(sent, ["bark", "serverchan"])
+        self.assertEqual(len(bark_payloads), 1)
+        self.assertLessEqual(len(bark_payloads[0]["body"].encode("utf-8")), 3400)
+        self.assertIn("完整剧本请打开 Web 后台查看", bark_payloads[0]["body"])
+        self.assertEqual(len(sc_bodies), 1)
+        self.assertIn("盘后复盘剧本内容测试行", sc_bodies[0])
+        self.assertGreater(len(sc_bodies[0].encode("utf-8")), 4000)
+        self.assertNotIn("完整剧本请打开 Web 后台查看", sc_bodies[0])
+
 
 if __name__ == "__main__":
     unittest.main()

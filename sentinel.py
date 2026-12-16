@@ -5,6 +5,7 @@ import json
 import logging
 import math
 from pathlib import Path
+import re
 import time
 from typing import Any, Callable
 from urllib import request as urllib_request
@@ -17,7 +18,7 @@ DEFAULT_USER_AGENT = (
 
 
 def default_sentinel_config() -> dict[str, Any]:
-    """返回盘面策略哨兵默认配置（围绕 588170 箱体/均线/BOLL + 3700 三日 + 大光风向标）。"""
+    """返回盘面策略哨兵默认配置（围绕 588170 箱体/均线/BOLL + 3700 三日 + 大光风向标 + 晚间复盘）。"""
     return {
         "enabled": True,
         "poll_interval_sec": 60,
@@ -26,6 +27,8 @@ def default_sentinel_config() -> dict[str, Any]:
         "position_shares": 105100,
         "cost_price": 0.8015,
         "cash_available": 22256.70,
+        "extra_holdings": [],
+        "core_premises": "",
         "box_low": 0.766,
         "box_high": 0.831,
         "stop_loss": 0.753,
@@ -41,7 +44,76 @@ def default_sentinel_config() -> dict[str, Any]:
         "enable_volume_fade": True,
         "enable_ma55_alerts": True,
         "push_alerts": True,
+        "nightly_review_enabled": True,
+        "nightly_review_time": "20:30",
+        "nightly_review_days": 5,
+        "nightly_review_model": "deepseek-v4-pro",
+        "nightly_review_push": True,
     }
+
+
+def _normalize_stock_code(raw: str) -> str:
+    """规范化 A 股标的代码，支持纯 6 位代码按规则自动补齐交易所前缀。"""
+    s = str(raw or "").strip().lower()
+    if not s:
+        return ""
+    if re.match(r"^(sh|sz|bj)\d{6}$", s):
+        return s
+    if re.match(r"^\d{6}$", s):
+        if s.startswith(("5", "6", "9")):
+            return f"sh{s}"
+        if s.startswith(("4", "8")):
+            return f"bj{s}"
+        return f"sz{s}"
+    return s if re.match(r"^[a-z0-9]{4,12}$", s) else ""
+
+
+def parse_extra_holdings(raw: Any) -> list[dict[str, Any]]:
+    """解析辅助持仓列表（支持 list[dict] 或多行文本 `代码,名称,股数,成本价`），按 code 去重。"""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _push(code_v: Any, name_v: Any, shares_v: Any, cost_v: Any) -> None:
+        code = _normalize_stock_code(str(code_v or ""))
+        if not code or code in seen:
+            return
+        try:
+            shares = max(0, int(float(shares_v)))
+            cost = round(max(0.0, float(cost_v or 0.0)), 4)
+        except (TypeError, ValueError):
+            return
+        if shares <= 0:
+            return
+        seen.add(code)
+        name = str(name_v or "").strip() or code[-6:]
+        out.append({"code": code, "name": name, "shares": shares, "cost_price": cost})
+
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                _push(item.get("code"), item.get("name"), item.get("shares"), item.get("cost_price"))
+        return out
+
+    if isinstance(raw, str):
+        for line in raw.splitlines():
+            clean = line.strip()
+            if not clean or clean.startswith("#"):
+                continue
+            parts = [p.strip() for p in re.split(r"[,，\t]+|\s{2,}", clean) if p.strip()]
+            if len(parts) == 1:
+                parts = [p.strip() for p in clean.split() if p.strip()]
+            if len(parts) < 3:
+                continue
+            # 兼容 `代码,股数,成本` 与 `代码,名称,股数,成本`
+            try:
+                float(parts[1])
+                _push(parts[0], "", parts[1], parts[2] if len(parts) > 2 else 0.0)
+            except (TypeError, ValueError):
+                if len(parts) >= 4:
+                    _push(parts[0], parts[1], parts[2], parts[3])
+                else:
+                    _push(parts[0], parts[1], parts[2], 0.0)
+    return out
 
 
 def elapsed_trading_minutes(now_bj: datetime) -> int:
@@ -658,7 +730,7 @@ def evaluate_sentinel_signals(
     return signals
 
 
-def load_sentinel_snapshot(path: Path) -> dict[str, Any]:
+def _read_json_dict(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
     try:
@@ -668,10 +740,10 @@ def load_sentinel_snapshot(path: Path) -> dict[str, Any]:
         return {}
 
 
-def save_sentinel_snapshot(path: Path, snapshot: dict[str, Any]) -> None:
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     for attempt in range(5):
         try:
             tmp.replace(path)
@@ -680,6 +752,22 @@ def save_sentinel_snapshot(path: Path, snapshot: dict[str, Any]) -> None:
             if attempt >= 4:
                 raise
             time.sleep(0.05 * (attempt + 1))
+
+
+def load_sentinel_snapshot(path: Path) -> dict[str, Any]:
+    return _read_json_dict(path)
+
+
+def save_sentinel_snapshot(path: Path, snapshot: dict[str, Any]) -> None:
+    _write_json_atomic(path, snapshot)
+
+
+def load_nightly_review(path: Path) -> dict[str, Any]:
+    return _read_json_dict(path)
+
+
+def save_nightly_review(path: Path, review: dict[str, Any]) -> None:
+    _write_json_atomic(path, review)
 
 
 def format_sentinel_context_for_ai(snapshot: dict[str, Any]) -> str:
@@ -723,10 +811,26 @@ def format_sentinel_context_for_ai(snapshot: dict[str, Any]) -> str:
         f"MA13={tech.get('ma13', 0)} MA60={tech.get('ma60', 0)}{sym_55_suffix}"
     )
     if pos.get("shares", 0) > 0:
+        total_mkt = pos.get("total_market_value", pos.get("market_value", 0))
+        total_pnl = pos.get("total_pnl", pos.get("pnl", 0))
         lines.append(
-            f"个人持仓：{int(pos['shares'])}份，摊薄成本 {pos.get('cost_price', 0):.4f}，"
-            f"当前浮盈 {pos.get('pnl', 0):+.2f}元，可用现金 {pos.get('cash', 0):.2f}元（仓位 {pos.get('pos_pct', 0):.1f}%）"
+            f"个人主仓：{int(pos['shares'])}份，摊薄成本 {pos.get('cost_price', 0):.4f}，"
+            f"主仓浮盈 {pos.get('pnl', 0):+.2f}元，可用现金 {pos.get('cash', 0):.2f}元"
+            f"（含辅仓总市值 {float(total_mkt):.0f}元，总浮盈 {float(total_pnl):+.2f}元，总仓位 {pos.get('pos_pct', 0):.1f}%）"
         )
+    extra_holdings = snapshot.get("extra_holdings") or []
+    if extra_holdings:
+        eh_parts = [
+            f"{eh.get('name', eh.get('short_code', eh.get('code')))}({eh.get('short_code', eh.get('code'))}) "
+            f"{int(eh.get('shares', 0))}股 现{eh.get('price', 0)}({eh.get('chg_pct', 0):+.2f}%) "
+            f"成本{eh.get('cost_price', 0):.4f} 浮盈{eh.get('pnl', 0):+.2f}元"
+            for eh in extra_holdings
+        ]
+        lines.append("辅助持仓：" + "；".join(eh_parts))
+    premises = str((s_cfg or {}).get("core_premises", "") or "").strip()
+    if premises:
+        compact_p = re.sub(r"\s+", " ", premises)[:220]
+        lines.append(f"当前大局观前提：{compact_p}")
     w_str = " ".join(f"{w.get('name', w.get('code'))}{w.get('chg_pct', 0):+.2f}%" for w in weights[:3])
     idx_55_parts: list[str] = []
     if idx_m15.get("ma55"):
@@ -830,8 +934,10 @@ def check_sentinel_once(
     idx_code = str(s_cfg.get("index_code", "sh000001")).strip().lower()
     gauge_code = str(s_cfg.get("gauge_code", "sz300308")).strip().lower()
     weight_codes = [str(c).strip().lower() for c in (s_cfg.get("weight_codes") or []) if str(c).strip()]
+    extra_cfg = parse_extra_holdings(s_cfg.get("extra_holdings"))
+    extra_codes = [eh["code"] for eh in extra_cfg if eh["code"] != sym_code]
     all_codes = []
-    for c in [sym_code, idx_code, "sh000688", gauge_code] + weight_codes:
+    for c in [sym_code, idx_code, "sh000688", gauge_code] + weight_codes + extra_codes:
         if c and c not in all_codes:
             all_codes.append(c)
 
@@ -936,15 +1042,55 @@ def check_sentinel_once(
 
     weights_out = [dict(quotes[c]) for c in weight_codes if c in quotes]
 
-    # 持仓账本计算
+    # 持仓账本计算（主仓 + 辅助持仓）
     shares = max(0.0, float(s_cfg.get("position_shares", 0) or 0))
     cost_p = max(0.0, float(s_cfg.get("cost_price", 0) or 0))
     cash = max(0.0, float(s_cfg.get("cash_available", 0) or 0))
     mkt_val = round(shares * live_p, 2)
-    total_assets = round(mkt_val + cash, 2)
     pnl = round((live_p - cost_p) * shares, 2) if (shares > 0 and cost_p > 0 and live_p > 0) else 0.0
     pnl_pct = round(((live_p - cost_p) / cost_p * 100.0) if (cost_p > 0 and live_p > 0) else 0.0, 2)
-    pos_pct = round((mkt_val / total_assets * 100.0) if total_assets > 0 else 0.0, 1)
+
+    extra_holdings_out: list[dict[str, Any]] = []
+    extra_mkt_val = 0.0
+    extra_pnl = 0.0
+    for eh in extra_cfg:
+        ec = eh["code"]
+        if ec == sym_code:
+            continue
+        eq = dict(quotes.get(ec) or {})
+        ep = float(eq.get("price") or 0)
+        es = int(eh["shares"])
+        ecost = float(eh["cost_price"])
+        emv = round(es * ep, 2) if ep > 0 else round(es * ecost, 2)
+        epnl = round((ep - ecost) * es, 2) if (ep > 0 and ecost > 0 and es > 0) else 0.0
+        epnl_pct = round(((ep - ecost) / ecost * 100.0) if (ep > 0 and ecost > 0) else 0.0, 2)
+        extra_mkt_val += emv
+        extra_pnl += epnl
+        extra_holdings_out.append({
+            "code": ec,
+            "short_code": eq.get("short_code") or ec[-6:],
+            "name": eq.get("name") or eh["name"],
+            "shares": es,
+            "cost_price": round(ecost, 4),
+            "price": ep,
+            "prev_close": float(eq.get("prev_close") or 0),
+            "open": float(eq.get("open") or 0),
+            "high": float(eq.get("high") or 0),
+            "low": float(eq.get("low") or 0),
+            "chg_pct": float(eq.get("chg_pct") or 0),
+            "amount_yi": float(eq.get("amount_yi") or 0),
+            "est_amount_yi": estimate_full_day_amount(float(eq.get("amount_yi") or 0), now_bj),
+            "market_value": round(emv, 2),
+            "pnl": epnl,
+            "pnl_pct": epnl_pct,
+        })
+
+    extra_mkt_val = round(extra_mkt_val, 2)
+    extra_pnl = round(extra_pnl, 2)
+    total_mkt_val = round(mkt_val + extra_mkt_val, 2)
+    total_assets = round(total_mkt_val + cash, 2)
+    total_pnl = round(pnl + extra_pnl, 2)
+    pos_pct = round((total_mkt_val / total_assets * 100.0) if total_assets > 0 else 0.0, 1)
 
     if s_state.get("history_date") != today_str:
         s_state["history_date"] = today_str
@@ -965,11 +1111,16 @@ def check_sentinel_once(
             "cost_price": round(cost_p, 4),
             "cash": round(cash, 2),
             "market_value": mkt_val,
+            "extra_market_value": extra_mkt_val,
+            "extra_pnl": extra_pnl,
+            "total_market_value": total_mkt_val,
             "total_assets": total_assets,
             "pnl": pnl,
+            "total_pnl": total_pnl,
             "pnl_pct": pnl_pct,
             "pos_pct": pos_pct,
         },
+        "extra_holdings": extra_holdings_out,
         "index": idx_q,
         "kc50": kc50_q,
         "gauge": gauge_q,
@@ -982,6 +1133,7 @@ def check_sentinel_once(
             "index_support": float(s_cfg.get("index_support", 3600.0) or 3600.0),
             "gauge_shrink_yi": float(s_cfg.get("gauge_shrink_yi", 135.0) or 135.0),
             "gauge_pullback_pct": float(s_cfg.get("gauge_pullback_pct", 3.0) or 3.0),
+            "core_premises": str(s_cfg.get("core_premises", "") or "").strip(),
         },
         "alerts_today": list(history),
     }
@@ -1011,3 +1163,471 @@ def check_sentinel_once(
 
     save_sentinel_snapshot(snapshot_path, snapshot)
     return snapshot
+
+
+def _parse_hhmm(raw: str, default: tuple[int, int] = (20, 30)) -> dt_time:
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*$", str(raw or ""))
+    if not m:
+        return dt_time(*default)
+    h, mm = int(m.group(1)), int(m.group(2))
+    if 0 <= h <= 23 and 0 <= mm <= 59:
+        return dt_time(h, mm)
+    return dt_time(*default)
+
+
+def is_nightly_review_window(
+    now_bj: datetime,
+    target_str: str = "20:30",
+    window_minutes: int = 90,
+) -> bool:
+    """仅限工作日，且处于 target_str 起算的 window_minutes 分钟内返回 True（吸收低频轮询抖动）。"""
+    if now_bj.weekday() >= 5:
+        return False
+    target_t = _parse_hhmm(target_str)
+    start_dt = now_bj.replace(hour=target_t.hour, minute=target_t.minute, second=0, microsecond=0)
+    end_dt = start_dt + timedelta(minutes=max(10, int(window_minutes)))
+    return start_dt <= now_bj <= end_dt
+
+
+def _parse_post_ts(item: dict[str, Any]) -> int:
+    try:
+        ts = int(item.get("timestamp") or 0)
+        if ts > 0:
+            return ts
+    except (TypeError, ValueError):
+        pass
+    raw_date = str(item.get("post_date") or "").strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return int(datetime.strptime(raw_date, fmt).replace(tzinfo=BEIJING_TZ).timestamp())
+        except ValueError:
+            continue
+    return 0
+
+
+def _read_jsonl_dicts(jsonl_path: Path) -> list[dict[str, Any]]:
+    if not jsonl_path.exists():
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        for line in jsonl_path.read_text(encoding="utf-8").splitlines():
+            clean = line.strip()
+            if not clean:
+                continue
+            try:
+                obj = json.loads(clean)
+                if isinstance(obj, dict):
+                    out.append(obj)
+            except json.JSONDecodeError:
+                continue
+    except Exception:
+        return []
+    return out
+
+
+def collect_recent_alang_posts(
+    recent_posts_path: Path,
+    days: int = 5,
+    max_posts: int = 45,
+    now_bj: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """从 recent_posts.jsonl 提取近 N 天主作者发言，按时间正序（旧→新）排列以便 AI 识别跨日观点演变。"""
+    ref_now = now_bj or datetime.now(BEIJING_TZ)
+    cutoff_ts = int((ref_now - timedelta(days=max(1, int(days)))).timestamp())
+
+    by_pid: dict[str, dict[str, Any]] = {}
+    no_pid: list[dict[str, Any]] = []
+    for raw in _read_jsonl_dicts(recent_posts_path):
+        ts = _parse_post_ts(raw)
+        if ts < cutoff_ts:
+            continue
+        item = dict(raw)
+        item["_parsed_ts"] = ts
+        pid = str(item.get("pid") or "").strip()
+        if pid:
+            prev = by_pid.get(pid)
+            if prev is None or ts >= int(prev.get("_parsed_ts") or 0):
+                by_pid[pid] = item
+        else:
+            no_pid.append(item)
+
+    merged = list(by_pid.values()) + no_pid
+    if not merged:
+        return []
+
+    non_chat = [p for p in merged if str(p.get("category") or "") != "闲聊"]
+    chosen = non_chat if len(non_chat) >= 5 else merged
+    chosen.sort(key=lambda p: (int(p.get("_parsed_ts") or 0), int(p.get("lou") or 0), int(p.get("pid") or 0)))
+    return chosen[-max(1, int(max_posts)):]
+
+
+def collect_extra_holdings_technicals(
+    extra_holdings: list[dict[str, Any]],
+    today_str: str,
+    now_bj: datetime,
+    logger: logging.Logger,
+) -> dict[str, dict[str, Any]]:
+    """按需为辅助持仓拉取日K均线/BOLL 与 15m/60m 55线（仅晚间复盘调用，最多前 5 个）。"""
+    out: dict[str, dict[str, Any]] = {}
+    for eh in (extra_holdings or [])[:5]:
+        code = str(eh.get("code") or "").strip().lower()
+        if not code:
+            continue
+        live_p = float(eh.get("price") or 0)
+        item: dict[str, Any] = {"technicals": {}, "ma55": {}}
+        try:
+            d_rows = fetch_daily_kline(code, count=80, timeout=6.0)
+            if d_rows:
+                item["technicals"] = compute_technicals(d_rows, live_price=(live_p if live_p > 0 else None), today_str=today_str)
+        except Exception as exc:
+            logger.warning("拉取辅仓 %s 日K失败：%s", code, exc)
+        try:
+            m15_rows = fetch_minute_kline(code, "m15", count=80, timeout=6.0)
+            m60_rows = fetch_minute_kline(code, "m60", count=80, timeout=6.0)
+            item["ma55"] = {
+                "m15": compute_ma55_state(m15_rows, "m15", live_price=(live_p if live_p > 0 else None), now_bj=now_bj),
+                "m60": compute_ma55_state(m60_rows, "m60", live_price=(live_p if live_p > 0 else None), now_bj=now_bj),
+            }
+        except Exception as exc:
+            logger.warning("拉取辅仓 %s 分钟K失败：%s", code, exc)
+        out[code] = item
+    return out
+
+
+def _fmt_holding_line(item: dict[str, Any], tech: dict[str, Any], ma55: dict[str, Any]) -> str:
+    m15 = (ma55 or {}).get("m15") or {}
+    m60 = (ma55 or {}).get("m60") or {}
+    t_parts: list[str] = []
+    if tech.get("ma13") or tech.get("ma60"):
+        t_parts.append(f"MA5={tech.get('ma5', 0)}/MA13={tech.get('ma13', 0)}/MA60={tech.get('ma60', 0)}")
+    if tech.get("boll_mid"):
+        bpos = f"位{tech['boll_pos_pct']}%" if tech.get("boll_pos_pct") is not None else ""
+        t_parts.append(f"BOLL {tech.get('boll_lower', 0)}/{tech.get('boll_mid', 0)}/{tech.get('boll_upper', 0)}({bpos})")
+    if m15.get("ma55"):
+        vr = f" 量{m15['vol_ratio']}x" if m15.get("vol_ratio") is not None else ""
+        sig = f"[{m15['signal_label']}]" if m15.get("signal_label") else ""
+        t_parts.append(f"15m55={m15['ma55']}{vr}{sig}")
+    if m60.get("ma55"):
+        t_parts.append(f"60m55={m60['ma55']}")
+    tech_s = " | ".join(t_parts) if t_parts else "技术面暂无"
+    return (
+        f"- {item.get('name', item.get('short_code', item.get('code')))}({item.get('short_code', item.get('code'))})："
+        f"收盘/现价 {item.get('price', 0)} ({item.get('chg_pct', 0):+.2f}%)，日内 {item.get('low', 0)}~{item.get('high', 0)}，"
+        f"成交/预估 {item.get('amount_yi', 0)}/{item.get('est_amount_yi', 0)}亿；"
+        f"持仓 {int(item.get('shares', 0))} 股，成本 {float(item.get('cost_price', 0)):.4f}，"
+        f"市值 {float(item.get('market_value', 0)):.0f}元，浮盈 {float(item.get('pnl', 0)):+.2f}元({float(item.get('pnl_pct', 0)):+.2f}%)；{tech_s}"
+    )
+
+
+def build_nightly_review_prompt(
+    snapshot: dict[str, Any],
+    alang_posts: list[dict[str, Any]],
+    crowd_posts: list[dict[str, Any]],
+    s_cfg: dict[str, Any],
+    extra_tech: dict[str, dict[str, Any]] | None = None,
+    now_bj: datetime | None = None,
+) -> list[dict[str, str]]:
+    """组装盘后深度复盘 + 明日 4 情景 If-Then 条件单剧本 Prompt。"""
+    ref_now = now_bj or datetime.now(BEIJING_TZ)
+    days = max(1, int(s_cfg.get("nightly_review_days", 5) or 5))
+    sys_msg = (
+        "你是熟悉 NGA 大佬「-阿狼-」交易体系的 A 股盘后复盘与条件单策略参谋。\n"
+        "体系核心原则：日K定趋势、15分钟对应日内、量能为最高验证标准；"
+        "「放量做半导体、缩量做题材」；重视 15m/60m 55线与时间归一化量能共振；"
+        "严守核心大前提的证伪与失效边界，绝不刻舟求剑或情绪化追高割肉。\n\n"
+        "请基于今日收盘技术面、个人完整持仓与现金、核心大局观前提、以及阿狼近几天发言演变，"
+        "生成一份总字数约 850~1200 字、结构紧凑、可直接指导明日挂单的中文纯文本剧本，严格按以下 4 段输出（勿用多余 Markdown 装饰）：\n"
+        "【一、今日盘面与阿狼近" + str(days) + "日主线演变】\n"
+        "用 2~3 句说清阿狼近几日核心逻辑变化与今日盘面量价定性（含上证 3700 与中际旭创风向标意义）。\n"
+        "【二、当前持仓体检与风险敞口】\n"
+        "逐一简评主仓、全部辅助持仓与可用现金/总仓位风险。\n"
+        "【三、明日4大情景与 If-Then 条件单剧本】\n"
+        "- 情景A（外围大跌低开 / 托底博弈）：触发条件(价格/风向标) -> 操作动作与具体股数 -> 条件单/挂单价位\n"
+        "- 情景B（放量冲压 / 右侧突破）：触发条件(含15m55/箱体/量能阈值) -> 动作与股数 -> 参考价位\n"
+        "- 情景C（缩量窄幅磨盘 / 盘中做T）：触发条件 -> 低吸/高抛与股数 -> 参考价位\n"
+        "- 情景D（放量跌破防线 / 纪律防守）：触发条件 -> 减仓/止损动作与股数 -> 触发红线价位\n"
+        "（务必结合主仓和辅助持仓分别给出可执行价位与股数范围。）\n"
+        "【四、核心前提失效检验清单】\n"
+        "列出 2~3 条明确可观测的证伪信号；结尾必须单起一行附："
+        "「注：以上为基于公开行情与历史发言的纪律复盘剧本，不构成任何投资建议，实盘请自主决策并严守风控。」"
+    )
+
+    sym = snapshot.get("symbol") or {}
+    tech = snapshot.get("technicals") or {}
+    ma55 = snapshot.get("ma55") or {}
+    pos = snapshot.get("position") or {}
+    tgt = snapshot.get("targets") or {}
+    idx = snapshot.get("index") or {}
+    kc = snapshot.get("kc50") or {}
+    gauge = snapshot.get("gauge") or {}
+    weights = snapshot.get("weights") or []
+    extra_holdings = snapshot.get("extra_holdings") or []
+
+    premises = str(tgt.get("core_premises") or s_cfg.get("core_premises") or "").strip() or "（暂未填写核心大局观，请按阿狼近期主帖与客观量价推演）"
+
+    main_item = {
+        **sym,
+        "shares": pos.get("shares", s_cfg.get("position_shares", 0)),
+        "cost_price": pos.get("cost_price", s_cfg.get("cost_price", 0)),
+        "market_value": pos.get("market_value", 0),
+        "pnl": pos.get("pnl", 0),
+        "pnl_pct": pos.get("pnl_pct", 0),
+    }
+    holding_lines = [_fmt_holding_line(main_item, tech, ma55.get("symbol") or {})]
+    for eh in extra_holdings:
+        ec = str(eh.get("code") or "")
+        et = (extra_tech or {}).get(ec) or {}
+        holding_lines.append(_fmt_holding_line(eh, et.get("technicals") or {}, et.get("ma55") or {}))
+
+    idx_m15 = (ma55.get("index") or {}).get("m15") or {}
+    idx_m60 = (ma55.get("index") or {}).get("m60") or {}
+    w_str = " | ".join(f"{w.get('name', w.get('code'))}{w.get('chg_pct', 0):+.2f}%" for w in weights[:4]) or "暂无"
+
+    alang_lines: list[str] = []
+    for p in alang_posts[-40:]:
+        lou = p.get("lou", "?")
+        pdate = str(p.get("post_date") or "")[-11:]
+        cat = str(p.get("category") or "")
+        qt = ""
+        if p.get("quote_text"):
+            qa = str(p.get("quote_author") or "楼友")
+            q_clean = re.sub(r"\s+", " ", str(p["quote_text"])).strip()[:55]
+            qt = f"[回复 {qa}: {q_clean}] "
+        body = re.sub(r"\s+", " ", str(p.get("body_text") or "")).strip()[:160]
+        if body:
+            alang_lines.append(f"- #{lou} ({pdate} {cat}) {qt}{body}")
+
+    crowd_lines: list[str] = []
+    hot_candidates = [
+        p for p in crowd_posts
+        if int(p.get("author_id", 0) or 0) != int(s_cfg.get("author_id", 150058) or 150058)
+        and str(p.get("role", "")) != "primary"
+    ]
+    hot_candidates.sort(key=lambda x: (int(x.get("score") or 0), int(x.get("timestamp") or 0)), reverse=True)
+    for p in hot_candidates[:12]:
+        txt = re.sub(r"\s+", " ", str(p.get("body_text") or "")).strip()[:100]
+        if txt:
+            crowd_lines.append(f"- [{p.get('author_name', '楼友')} 赞{p.get('score', 0)}] {txt}")
+
+    user_parts = [
+        f"复盘时间：{ref_now.strftime('%Y-%m-%d %H:%M')}（北京） | 盘面快照时间：{snapshot.get('updated_at', '--')}",
+        f"\n【用户设定的当前核心大局观与前提】\n{premises}",
+        (
+            f"\n【账户总览与风控线】\n"
+            f"可用现金：{float(pos.get('cash', s_cfg.get('cash_available', 0))):.2f} 元 | "
+            f"总持仓市值：{float(pos.get('total_market_value', pos.get('market_value', 0))):.2f} 元 | "
+            f"总资产：{float(pos.get('total_assets', 0)):.2f} 元 | "
+            f"总仓位：{float(pos.get('pos_pct', 0)):.1f}% | "
+            f"主标的参考箱体：{tgt.get('box_low', 0.766)}~{tgt.get('box_high', 0.831)}（破位止损红线 {tgt.get('stop_loss', 0.753)}）"
+        ),
+        "\n【当前全部持仓明细与技术面】\n" + "\n".join(holding_lines),
+        (
+            f"\n【大盘与风向标】\n"
+            f"- 上证指数：{idx.get('price', '--')} ({idx.get('chg_pct', 0):+.2f}%)，站稳 {tgt.get('b_confirm_level', 3700):.0f} 连续 {idx.get('consec_above_days', 0)}/3 天，"
+            f"15m55={idx_m15.get('ma55', '--')} 60m55={idx_m60.get('ma55', '--')}\n"
+            f"- 科创50：{kc.get('price', '--')} ({kc.get('chg_pct', 0):+.2f}%)\n"
+            f"- 海外链风向标({gauge.get('name', '中际旭创')})：{gauge.get('price', '--')} ({gauge.get('chg_pct', 0):+.2f}%)，"
+            f"成交/预估 {gauge.get('amount_yi', 0)}/{gauge.get('est_amount_yi', 0)}亿，日高回撤 {gauge.get('pullback_from_high_pct', 0)}%\n"
+            f"- 半导体核心权重：{w_str}"
+        ),
+        "\n【-阿狼- 近 " + str(days) + " 日核心发言演变（按时间从早到晚）】\n" + ("\n".join(alang_lines) if alang_lines else "（近期暂无主作者发言存档）"),
+    ]
+    if crowd_lines:
+        user_parts.append("\n【全楼近期高赞有效讨论线索】\n" + "\n".join(crowd_lines))
+
+    return [
+        {"role": "system", "content": sys_msg},
+        {"role": "user", "content": "\n".join(user_parts)},
+    ]
+
+
+def generate_nightly_review(
+    cfg: dict[str, Any],
+    snapshot: dict[str, Any],
+    alang_posts: list[dict[str, Any]],
+    crowd_posts: list[dict[str, Any]],
+    logger: logging.Logger,
+    extra_tech: dict[str, dict[str, Any]] | None = None,
+    now_bj: datetime | None = None,
+) -> dict[str, Any] | None:
+    """调用深度 AI 模型生成盘后复盘与明日条件单剧本；主模型失败时自动降级到 ai.model 重试一次。"""
+    ai_cfg = cfg.get("ai") or {}
+    api_key = str(ai_cfg.get("api_key", "")).strip()
+    if not api_key:
+        return None
+
+    s_cfg = dict(default_sentinel_config())
+    s_cfg.update(cfg.get("sentinel") or {})
+
+    base_url = str(ai_cfg.get("base_url", "https://api.deepseek.com/v1")).strip().rstrip("/") or "https://api.deepseek.com/v1"
+    endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+
+    fallback_model = str(ai_cfg.get("model", "deepseek-chat")).strip() or "deepseek-chat"
+    primary_model = str(s_cfg.get("nightly_review_model") or "").strip() or fallback_model
+    candidates = [primary_model]
+    if fallback_model and fallback_model not in candidates:
+        candidates.append(fallback_model)
+
+    timeout_sec = max(90, int(ai_cfg.get("timeout_sec", 45) or 45))
+    max_tokens = max(6144, int(ai_cfg.get("max_tokens", 4096) or 4096))
+    ref_now = now_bj or datetime.now(BEIJING_TZ)
+
+    messages = build_nightly_review_prompt(
+        snapshot=snapshot,
+        alang_posts=alang_posts,
+        crowd_posts=crowd_posts,
+        s_cfg=s_cfg,
+        extra_tech=extra_tech,
+        now_bj=ref_now,
+    )
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": DEFAULT_USER_AGENT,
+    }
+
+    content = ""
+    used_model = ""
+    for model_name in candidates:
+        payload = {
+            "model": model_name,
+            "messages": messages,
+            "temperature": 0.25,
+            "max_tokens": max_tokens,
+        }
+        req = urllib_request.Request(
+            endpoint,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib_request.urlopen(req, timeout=timeout_sec) as resp:
+                raw_text = resp.read().decode("utf-8", errors="replace")
+            resp_obj = json.loads(raw_text)
+            choices = resp_obj.get("choices") or []
+            if not choices or not isinstance(choices[0], dict):
+                raise ValueError("AI 接口未返回 choices 内容")
+            msg = choices[0].get("message") or {}
+            txt = str(msg.get("content", "")).strip()
+            if not txt:
+                finish_reason = choices[0].get("finish_reason")
+                usage_details = (resp_obj.get("usage") or {}).get("completion_tokens_details") or {}
+                raise ValueError(
+                    f"AI 返回正文为空 (finish_reason={finish_reason}, reasoning_tokens={usage_details.get('reasoning_tokens')})"
+                )
+            content = txt
+            used_model = model_name
+            break
+        except Exception as exc:
+            logger.warning("晚间复盘调用模型 %s 失败：%s", model_name, exc)
+
+    if not content:
+        return None
+
+    pos = snapshot.get("position") or {}
+    sym = snapshot.get("symbol") or {}
+    h_parts = [f"{sym.get('name', s_cfg.get('symbol_name', '588170'))} {int(pos.get('shares', 0))}份"]
+    for eh in snapshot.get("extra_holdings") or []:
+        h_parts.append(f"{eh.get('name', eh.get('short_code', eh.get('code')))} {int(eh.get('shares', 0))}股")
+
+    return {
+        "date": ref_now.strftime("%Y-%m-%d"),
+        "generated_at": ref_now.strftime("%Y-%m-%d %H:%M:%S"),
+        "model": used_model,
+        "alang_count": len(alang_posts),
+        "days": max(1, int(s_cfg.get("nightly_review_days", 5) or 5)),
+        "holdings_summary": " + ".join(h_parts),
+        "premises": str(s_cfg.get("core_premises") or "").strip(),
+        "content": content,
+    }
+
+
+def check_nightly_review_once(
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    snapshot: dict[str, Any],
+    recent_posts_path: Path,
+    crowd_jsonl_path: Path,
+    review_path: Path,
+    logger: logging.Logger,
+    now_ts: float | None = None,
+    force: bool = False,
+    push_override: bool | None = None,
+    notify_fn: Callable[..., list[str]] | None = None,
+    snapshot_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """检查并按需执行盘后深度复盘（工作日 nightly_review_time 起 90 分钟窗口内自动触发一次，按日去重）。"""
+    ai_cfg = cfg.get("ai") or {}
+    if not str(ai_cfg.get("api_key", "")).strip():
+        return None
+
+    s_cfg = dict(default_sentinel_config())
+    s_cfg.update(cfg.get("sentinel") or {})
+
+    cur_ts = time.time() if now_ts is None else now_ts
+    now_bj = datetime.fromtimestamp(cur_ts, tz=BEIJING_TZ)
+    today_str = now_bj.strftime("%Y-%m-%d")
+
+    s_state = state.setdefault("sentinel", {})
+    if not isinstance(s_state, dict):
+        s_state = {}
+        state["sentinel"] = s_state
+
+    if not force:
+        if not bool(s_cfg.get("nightly_review_enabled", True)):
+            return None
+        target_t = str(s_cfg.get("nightly_review_time", "20:30") or "20:30")
+        if not is_nightly_review_window(now_bj, target_t, window_minutes=90):
+            return None
+        if s_state.get("nightly_review_date") == today_str:
+            return None
+
+    work_snap = dict(snapshot or {})
+    snap_updated = str(work_snap.get("updated_at") or "")
+    need_refresh = (not work_snap or not (work_snap.get("symbol") or {}).get("price")) or (
+        now_bj.time() >= dt_time(15, 5) and snap_updated < f"{today_str} 15:00"
+    )
+    if snapshot_path is not None and need_refresh:
+        try:
+            refreshed = check_sentinel_once(cfg, state, snapshot_path, logger, now_ts=cur_ts, force=True, notify_fn=notify_fn)
+            if refreshed and (refreshed.get("symbol") or {}).get("price"):
+                work_snap = refreshed
+        except Exception as exc:
+            logger.warning("晚间复盘前刷新收盘快照失败（沿用现有快照）：%s", exc)
+
+    days = max(1, int(s_cfg.get("nightly_review_days", 5) or 5))
+    alang_posts = collect_recent_alang_posts(recent_posts_path, days=days, max_posts=45, now_bj=now_bj)
+    crowd_posts = list(reversed(_read_jsonl_dicts(crowd_jsonl_path)[-60:]))
+    extra_tech = collect_extra_holdings_technicals(work_snap.get("extra_holdings") or [], today_str, now_bj, logger)
+
+    review = generate_nightly_review(
+        cfg=cfg,
+        snapshot=work_snap,
+        alang_posts=alang_posts,
+        crowd_posts=crowd_posts,
+        logger=logger,
+        extra_tech=extra_tech,
+        now_bj=now_bj,
+    )
+    if review is None:
+        return None
+
+    save_nightly_review(review_path, review)
+    if not force or now_bj.time() >= dt_time(15, 5):
+        s_state["nightly_review_date"] = today_str
+    s_state["nightly_review_ts"] = cur_ts
+
+    should_push = bool(s_cfg.get("nightly_review_push", True)) if push_override is None else bool(push_override)
+    if should_push:
+        if notify_fn is None:
+            import watcher as _watcher
+
+            notify_fn = _watcher.send_notifications
+        tid = int(cfg.get("tid", 47288722))
+        url = f"https://bbs.nga.cn/read.php?tid={tid}&page=e"
+        title = f"[盘后复盘剧本] {review['holdings_summary']} ({today_str[5:]})"
+        body = f"{review['content']}\n\n模型：{review['model']} | 阿狼近{review['days']}日发言：{review['alang_count']}条"
+        notify_fn(title, body, url, cfg.get("notify", {}), logger, group="NGA-Nightly")
+
+    return review

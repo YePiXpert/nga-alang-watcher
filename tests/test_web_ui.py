@@ -359,6 +359,85 @@ class TestWebUiServer(unittest.TestCase):
         self.assertEqual(cfg_after["config"]["nga_cid"], "keep_my_cid_safe")
         self.assertEqual(cfg_after["config"]["ai"]["api_key"], "sk-keep-my-key")
 
+    def test_sentinel_nightly_review_config_and_endpoint(self) -> None:
+        code, _ = self._req("/api/login", method="POST", payload={"password": "secret123"})
+        self.assertEqual(code, 200)
+
+        cfg_payload = self.manager.get_editable_config()
+        cfg_payload["nga_uid"] = "12345678"
+        cfg_payload["nga_cid"] = "keep_cid_nightly"
+        cfg_payload["notify"]["windows_toast"] = False
+        cfg_payload["ai"]["api_key"] = "sk-keep-nightly"
+        code, _ = self._req("/api/config", method="POST", payload=cfg_payload)
+        self.assertEqual(code, 200)
+
+        fake_quotes = {
+            "sh588170": {"code": "sh588170", "short_code": "588170", "name": "科创半导体ETF", "price": 0.822, "prev_close": 0.815, "open": 0.816, "chg_pct": 0.86, "high": 0.825, "low": 0.810, "amount_yi": 75.0, "turnover": 10.0, "time": "20261216150000"},
+            "sh000001": {"code": "sh000001", "short_code": "000001", "name": "上证指数", "price": 3640.0, "prev_close": 3630.0, "open": 3630.0, "chg_pct": 0.28, "high": 3645.0, "low": 3625.0, "amount_yi": 6100.0, "turnover": 0.8, "time": "20261216150000"},
+            "sh000688": {"code": "sh000688", "short_code": "000688", "name": "科创50", "price": 1358.0, "prev_close": 1350.0, "open": 1352.0, "chg_pct": 0.59, "high": 1362.0, "low": 1348.0, "amount_yi": 850.0, "turnover": 1.5, "time": "20261216150000"},
+            "sz300308": {"code": "sz300308", "short_code": "300308", "name": "中际旭创", "price": 412.0, "prev_close": 410.0, "open": 409.0, "chg_pct": 0.49, "high": 416.0, "low": 405.0, "amount_yi": 138.0, "turnover": 3.0, "time": "20261216150000"},
+            "sz300570": {"code": "sz300570", "short_code": "300570", "name": "太辰光", "price": 133.5, "prev_close": 130.0, "open": 131.0, "chg_pct": 2.69, "high": 134.0, "low": 130.5, "amount_yi": 18.0, "turnover": 4.0, "time": "20261216150000"},
+        }
+        fake_rows = [[f"2026-11-{i:02d}", "0.80", "0.80", "0.81", "0.79", "100"] for i in range(1, 26)]
+        with (
+            patch.object(sentinel, "fetch_quotes", return_value=fake_quotes),
+            patch.object(sentinel, "fetch_daily_kline", return_value=fake_rows),
+            patch.object(sentinel, "fetch_minute_kline", return_value=[]),
+        ):
+            code, body = self._req(
+                "/api/sentinel/config",
+                method="POST",
+                payload={
+                    "position_shares": 110000,
+                    "cost_price": 0.8013,
+                    "cash_available": 5226.14,
+                    "extra_holdings": "sz300570,太辰光,100,131.2925",
+                    "core_premises": "放量做半导体，缩量做题材；海外链出大红K切Case2。",
+                    "nightly_review_time": "20:30",
+                    "nightly_review_days": 5,
+                    "nightly_review_model": "deepseek-v4-pro",
+                    "enable_ma55_alerts": False,
+                },
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(body["sentinel"]["config"]["extra_holdings"][0]["code"], "sz300570")
+            self.assertEqual(body["sentinel"]["config"]["nightly_review_model"], "deepseek-v4-pro")
+            self.assertFalse(body["sentinel"]["config"]["enable_ma55_alerts"])
+
+            code, body = self._req("/api/sentinel/refresh", method="POST", payload={})
+            self.assertEqual(code, 200)
+            self.assertEqual(len(body["sentinel"]["snapshot"]["extra_holdings"]), 1)
+
+        mock_review = {
+            "date": "2026-12-16",
+            "generated_at": "2026-12-16 20:30:05",
+            "model": "deepseek-v4-pro",
+            "alang_count": 12,
+            "days": 5,
+            "holdings_summary": "科创半导体ETF 110000份 + 太辰光 100股",
+            "premises": "放量做半导体，缩量做题材；海外链出大红K切Case2。",
+            "content": "【一、今日盘面】\n测试明日条件单剧本正文",
+        }
+        with (
+            patch.object(sentinel, "fetch_quotes", return_value=fake_quotes),
+            patch.object(sentinel, "fetch_daily_kline", return_value=fake_rows),
+            patch.object(sentinel, "fetch_minute_kline", return_value=[]),
+            patch.object(sentinel, "generate_nightly_review", return_value=mock_review),
+            patch.object(watcher, "send_notifications", return_value=["bark"]) as mock_send,
+        ):
+            code, body = self._req("/api/sentinel/nightly-review", method="POST", payload={"push": True})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["sentinel"]["nightly_review"]["model"], "deepseek-v4-pro")
+        self.assertIn("条件单剧本", body["sentinel"]["nightly_review"]["content"])
+        mock_send.assert_called_once()
+        self.assertEqual(mock_send.call_args.kwargs.get("group"), "NGA-Nightly")
+        self.assertTrue((self.base_dir / "logs" / "latest_nightly_review.json").exists())
+
+        code, cfg_after = self._req("/api/config")
+        self.assertEqual(cfg_after["config"]["nga_cid"], "keep_cid_nightly")
+        self.assertEqual(cfg_after["config"]["ai"]["api_key"], "sk-keep-nightly")
+
 
 if __name__ == "__main__":
     unittest.main()

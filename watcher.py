@@ -1307,9 +1307,13 @@ def send_notifications(
     bark_url = str(notify_cfg.get("bark_url", "")).strip().rstrip("/")
     if bark_url:
         try:
+            bark_body = body
+            if len(bark_body.encode("utf-8")) > 3400:
+                clipped = bark_body.encode("utf-8")[:3200].decode("utf-8", errors="ignore").rstrip()
+                bark_body = clipped + "\n…（完整剧本请打开 Web 后台查看）"
             payload: dict[str, Any] = {
                 "title": title,
-                "body": body,
+                "body": bark_body,
                 "group": group or "NGA-Alang",
                 "url": url,
                 "isArchive": 1,

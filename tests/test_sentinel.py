@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 from pathlib import Path
 import sys
@@ -222,6 +223,182 @@ class TestSentinel(unittest.TestCase):
         ctx = sentinel.format_sentinel_context_for_ai(snap)
         self.assertIn("15m55=", ctx)
         self.assertIn("60m55=", ctx)
+
+    def test_parse_extra_holdings_and_multi_holding_snapshot(self) -> None:
+        raw_txt = """
+        # 辅助持仓清单
+        300570，太辰光，100，131.2925
+        sz300570,太辰光重复,200,130.0
+        688012 中微公司 100 250.5
+        invalid_line
+        """
+        parsed = sentinel.parse_extra_holdings(raw_txt)
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0], {"code": "sz300570", "name": "太辰光", "shares": 100, "cost_price": 131.2925})
+        self.assertEqual(parsed[1], {"code": "sh688012", "name": "中微公司", "shares": 100, "cost_price": 250.5})
+
+        logger = watcher.setup_logging()
+        cfg = watcher.default_config()
+        cfg["notify"] = {"windows_toast": False}
+        cfg["sentinel"]["position_shares"] = 110000
+        cfg["sentinel"]["cost_price"] = 0.8013
+        cfg["sentinel"]["cash_available"] = 5226.14
+        cfg["sentinel"]["extra_holdings"] = [parsed[0]]
+        cfg["sentinel"]["core_premises"] = "放量做半导体，缩量做题材；二线光绑定中际旭创。"
+        state = watcher.load_state(Path("/nonexistent/state.json"))
+
+        fake_quotes = {
+            "sh588170": {"code": "sh588170", "short_code": "588170", "name": "科创半导体ETF", "price": 0.820, "prev_close": 0.815, "open": 0.816, "chg_pct": 0.61, "high": 0.825, "low": 0.810, "amount_yi": 70.0, "turnover": 10.0, "time": "20261216145500"},
+            "sh000001": {"code": "sh000001", "short_code": "000001", "name": "上证指数", "price": 3640.0, "prev_close": 3630.0, "open": 3630.0, "chg_pct": 0.28, "high": 3645.0, "low": 3625.0, "amount_yi": 6100.0, "turnover": 0.8, "time": "20261216145500"},
+            "sh000688": {"code": "sh000688", "short_code": "000688", "name": "科创50", "price": 1360.0, "prev_close": 1350.0, "open": 1352.0, "chg_pct": 0.74, "high": 1365.0, "low": 1345.0, "amount_yi": 880.0, "turnover": 1.5, "time": "20261216145500"},
+            "sz300308": {"code": "sz300308", "short_code": "300308", "name": "中际旭创", "price": 412.0, "prev_close": 410.0, "open": 409.0, "chg_pct": 0.49, "high": 416.0, "low": 405.0, "amount_yi": 138.0, "turnover": 3.0, "time": "20261216145500"},
+            "sz300570": {"code": "sz300570", "short_code": "300570", "name": "太辰光", "price": 135.0, "prev_close": 130.0, "open": 131.0, "chg_pct": 3.85, "high": 136.0, "low": 130.5, "amount_yi": 18.5, "turnover": 4.2, "time": "20261216145500"},
+        }
+        fake_rows = [[f"2026-11-{i:02d}", "0.80", "0.80", "0.81", "0.79", "100"] for i in range(1, 26)]
+        now_ts = _bj(2026, 12, 16, 14, 55).timestamp()
+        with tempfile.TemporaryDirectory() as td:
+            snap_path = Path(td) / "sentinel_snapshot.json"
+            with (
+                patch.object(sentinel, "fetch_quotes", return_value=fake_quotes),
+                patch.object(sentinel, "fetch_daily_kline", return_value=fake_rows),
+                patch.object(sentinel, "fetch_minute_kline", return_value=[]),
+            ):
+                snap = sentinel.check_sentinel_once(cfg, state, snap_path, logger, now_ts=now_ts, force=True, notify_fn=lambda *a, **k: [])
+
+        self.assertEqual(snap["position"]["shares"], 110000)
+        self.assertAlmostEqual(snap["position"]["extra_market_value"], 13500.0, places=2)
+        self.assertAlmostEqual(snap["position"]["extra_pnl"], round((135.0 - 131.2925) * 100, 2), places=2)
+        self.assertAlmostEqual(snap["position"]["total_assets"], round(110000 * 0.82 + 13500.0 + 5226.14, 2), places=2)
+        self.assertEqual(len(snap["extra_holdings"]), 1)
+        self.assertEqual(snap["extra_holdings"][0]["name"], "太辰光")
+        ctx = sentinel.format_sentinel_context_for_ai(snap)
+        self.assertIn("太辰光", ctx)
+        self.assertIn("当前大局观前提：放量做半导体", ctx)
+
+    def test_collect_recent_alang_posts_5day_window(self) -> None:
+        now_bj = _bj(2026, 12, 16, 20, 35)
+        with tempfile.TemporaryDirectory() as td:
+            p_path = Path(td) / "recent_posts.jsonl"
+            records = [
+                {"pid": 1, "lou": 2500, "post_date": "2026-12-09 10:00", "timestamp": int(_bj(2026, 12, 9, 10, 0).timestamp()), "body_text": "7天前旧帖", "category": "盘面"},
+                {"pid": 2, "lou": 2610, "post_date": "2026-12-12 10:00", "timestamp": int(_bj(2026, 12, 12, 10, 0).timestamp()), "body_text": "第一条市场分析", "category": "盘面"},
+                {"pid": 3, "lou": 2620, "post_date": "2026-12-13 21:00", "timestamp": int(_bj(2026, 12, 13, 21, 0).timestamp()), "body_text": "今晚看剧", "category": "闲聊"},
+                {"pid": 4, "lou": 2630, "post_date": "2026-12-14 14:00", "timestamp": int(_bj(2026, 12, 14, 14, 0).timestamp()), "body_text": "第二条原版", "category": "盘面"},
+                {"pid": 4, "lou": 2630, "post_date": "2026-12-14 14:05", "timestamp": int(_bj(2026, 12, 14, 14, 5).timestamp()), "body_text": "第二条补充版", "category": "盘面"},
+                {"pid": 5, "lou": 2640, "post_date": "2026-12-15 11:00", "timestamp": int(_bj(2026, 12, 15, 11, 0).timestamp()), "body_text": "放量做半导体", "category": "盘面"},
+                {"pid": 6, "lou": 2650, "post_date": "2026-12-15 15:00", "timestamp": int(_bj(2026, 12, 15, 15, 0).timestamp()), "body_text": "Case1与Case2", "category": "盘面"},
+                {"pid": 7, "lou": 2680, "post_date": "2026-12-16 10:45", "timestamp": int(_bj(2026, 12, 16, 10, 45).timestamp()), "body_text": "二线光机会", "category": "盘面"},
+            ]
+            # 乱序写入，验证返回按时间正序且过滤闲聊、去重 pid
+            p_path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in reversed(records)) + "\n", encoding="utf-8")
+            got = sentinel.collect_recent_alang_posts(p_path, days=5, max_posts=40, now_bj=now_bj)
+            self.assertEqual([x["pid"] for x in got], [2, 4, 5, 6, 7])
+            self.assertEqual(got[1]["body_text"], "第二条补充版")
+
+    def test_nightly_review_prompt_model_fallback_and_window_dedup(self) -> None:
+        logger = watcher.setup_logging()
+        cfg = watcher.default_config()
+        cfg["notify"] = {"windows_toast": False}
+        cfg["ai"] = {
+            "enabled": True,
+            "base_url": "https://api.example.com/v1",
+            "api_key": "sk-mock",
+            "model": "deepseek-flash",
+            "timeout_sec": 30,
+            "max_tokens": 2048,
+        }
+        cfg["sentinel"]["core_premises"] = "外围大跌狗队护盘；海外链出大红K进入Case2。"
+        cfg["sentinel"]["nightly_review_model"] = "deepseek-v4-pro"
+        cfg["sentinel"]["nightly_review_time"] = "20:30"
+        cfg["sentinel"]["nightly_review_push"] = True
+
+        snap = {
+            "updated_at": "2026-12-16 15:01:00",
+            "symbol": {"code": "sh588170", "short_code": "588170", "name": "科创半导体ETF", "price": 0.822, "chg_pct": 1.2, "low": 0.809, "high": 0.825, "amount_yi": 78.0, "est_amount_yi": 78.0},
+            "technicals": {"ma5": 0.812, "ma13": 0.805, "ma60": 0.785, "boll_lower": 0.76, "boll_mid": 0.80, "boll_upper": 0.84, "boll_pos_pct": 77.5},
+            "ma55": {"symbol": {"m15": {"ma55": 0.811, "vol_ratio": 1.15}, "m60": {"ma55": 0.804}}, "index": {"m15": {"ma55": 3630.0}, "m60": {"ma55": 3622.0}}},
+            "position": {"shares": 110000, "cost_price": 0.8013, "cash": 5226.14, "market_value": 90420.0, "total_market_value": 103548.0, "total_assets": 108774.14, "pnl": 2277.0, "total_pnl": 2276.75, "pnl_pct": 2.58, "pos_pct": 95.2},
+            "extra_holdings": [{"code": "sz300570", "short_code": "300570", "name": "太辰光", "shares": 100, "cost_price": 131.2925, "price": 131.28, "chg_pct": 1.1, "low": 129.0, "high": 133.0, "amount_yi": 15.0, "est_amount_yi": 15.0, "market_value": 13128.0, "pnl": -1.25, "pnl_pct": -0.01}],
+            "index": {"price": 3640.0, "chg_pct": 0.3, "consec_above_days": 0},
+            "kc50": {"price": 1358.0, "chg_pct": 0.8},
+            "gauge": {"name": "中际旭创", "price": 412.0, "chg_pct": 0.4, "amount_yi": 138.0, "est_amount_yi": 138.0, "pullback_from_high_pct": 0.9},
+            "weights": [{"name": "中微公司", "chg_pct": 1.5}],
+            "targets": {"box_low": 0.766, "box_high": 0.831, "stop_loss": 0.753, "b_confirm_level": 3700.0, "core_premises": "外围大跌狗队护盘；海外链出大红K进入Case2。"},
+        }
+
+        msgs = sentinel.build_nightly_review_prompt(
+            snap,
+            [{"lou": 2680, "post_date": "2026-12-16 10:45", "category": "盘面", "quote_author": "楼友A", "quote_text": "二线光能看吗", "body_text": "缩量第三天回水面"}],
+            [{"author_id": 999, "author_name": "高赞友", "score": 20, "body_text": "看下午量能"}],
+            cfg["sentinel"],
+        )
+        self.assertIn("外围大跌狗队护盘", msgs[1]["content"])
+        self.assertIn("太辰光", msgs[1]["content"])
+        self.assertIn("#2680", msgs[1]["content"])
+
+        called_models: list[str] = []
+
+        class _OkResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": "【一、今日盘面与阿狼近5日主线演变】\n测试剧本正文"}}]}).encode("utf-8")
+
+        def fake_urlopen(req, timeout=30):
+            body = json.loads(req.data.decode("utf-8"))
+            called_models.append(body["model"])
+            if body["model"] == "deepseek-v4-pro":
+                raise TimeoutError("pro timeout")
+            return _OkResp()
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            rec_path = td_p / "recent_posts.jsonl"
+            crowd_path = td_p / "crowd_posts.jsonl"
+            rev_path = td_p / "latest_nightly_review.json"
+            rec_path.write_text(
+                json.dumps({"pid": 101, "lou": 2680, "post_date": "2026-12-16 10:45", "timestamp": int(_bj(2026, 12, 16, 10, 45).timestamp()), "body_text": "二线光有机会", "category": "盘面"}, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            state: dict = {}
+            pushed: list[tuple[str, str]] = []
+
+            def fake_notify(t, b, u, ncfg, log, **kw):
+                pushed.append((t, kw.get("group", "")))
+                return ["bark"]
+
+            with (
+                patch.object(sentinel, "fetch_daily_kline", return_value=[]),
+                patch.object(sentinel, "fetch_minute_kline", return_value=[]),
+                patch.object(sentinel.urllib_request, "urlopen", side_effect=fake_urlopen),
+            ):
+                # 1) 周末不触发
+                self.assertIsNone(sentinel.check_nightly_review_once(cfg, state, snap, rec_path, crowd_path, rev_path, logger, now_ts=_bj(2026, 12, 19, 20, 40).timestamp(), notify_fn=fake_notify))
+                # 2) 工作日 19:50 窗口外不触发
+                self.assertIsNone(sentinel.check_nightly_review_once(cfg, state, snap, rec_path, crowd_path, rev_path, logger, now_ts=_bj(2026, 12, 16, 19, 50).timestamp(), notify_fn=fake_notify))
+                # 3) 盘中 14:00 force=True 不占掉晚间配额
+                res_day = sentinel.check_nightly_review_once(cfg, state, snap, rec_path, crowd_path, rev_path, logger, now_ts=_bj(2026, 12, 16, 14, 0).timestamp(), force=True, push_override=False, notify_fn=fake_notify)
+                self.assertIsNotNone(res_day)
+                self.assertEqual(res_day["model"], "deepseek-flash")
+                self.assertNotIn("nightly_review_date", state.get("sentinel", {}))
+                self.assertEqual(len(pushed), 0)
+
+                # 4) 晚间 20:45 窗口内自动触发并去重
+                called_models.clear()
+                res_night = sentinel.check_nightly_review_once(cfg, state, snap, rec_path, crowd_path, rev_path, logger, now_ts=_bj(2026, 12, 16, 20, 45).timestamp(), notify_fn=fake_notify)
+                self.assertIsNotNone(res_night)
+                self.assertEqual(called_models, ["deepseek-v4-pro", "deepseek-flash"])
+                self.assertEqual(state["sentinel"]["nightly_review_date"], "2026-12-16")
+                self.assertEqual(len(pushed), 1)
+                self.assertEqual(pushed[0][1], "NGA-Nightly")
+                self.assertTrue(rev_path.exists())
+
+                # 同晚第二次不重复触发
+                self.assertIsNone(sentinel.check_nightly_review_once(cfg, state, snap, rec_path, crowd_path, rev_path, logger, now_ts=_bj(2026, 12, 16, 20, 55).timestamp(), notify_fn=fake_notify))
 
 
 if __name__ == "__main__":
