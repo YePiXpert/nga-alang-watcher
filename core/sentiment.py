@@ -15,10 +15,11 @@ DEFAULT_UA = (
 
 
 def _fetch_push2ex_pool(endpoint: str, date_yyyymmdd: str, timeout: float = 8.0) -> tuple[str, list[dict[str, Any]]]:
+    sort_param = "fund%3Aasc" if endpoint == "getTopicDTPool" else "fbt%3Aasc"
     url = (
         f"https://push2ex.eastmoney.com/{endpoint}"
         f"?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt"
-        f"&Pageindex=0&pagesize=200&sort=fbt%3Aasc&date={date_yyyymmdd}"
+        f"&Pageindex=0&pagesize=200&sort={sort_param}&date={date_yyyymmdd}"
     )
     req = urllib_request.Request(
         url,

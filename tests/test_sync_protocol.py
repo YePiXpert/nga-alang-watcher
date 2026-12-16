@@ -1,6 +1,8 @@
+import json
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -57,6 +59,37 @@ class TestSyncProtocolAndSentiment(unittest.TestCase):
         self.assertEqual(res["max_boards"], 5)
         self.assertGreaterEqual(res["score"], 50)
         self.assertIn("情绪", res["summary"])
+
+    def test_push2ex_pool_sort_param_per_endpoint(self) -> None:
+        captured_urls: list[str] = []
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps({"data": {"qdate": "20261216", "pool": []}}).encode("utf-8")
+
+        def _fake_urlopen(req, timeout=8.0):
+            captured_urls.append(req.full_url)
+            return _FakeResp()
+
+        with mock.patch("core.sentiment.urllib_request.urlopen", side_effect=_fake_urlopen):
+            res = sentiment.fetch_market_sentiment("20261216")
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(captured_urls), 3)
+        by_ep = {}
+        for url in captured_urls:
+            for ep in ("getTopicZTPool", "getTopicZBPool", "getTopicDTPool"):
+                if ep in url:
+                    by_ep[ep] = url
+        self.assertIn("sort=fbt%3Aasc", by_ep["getTopicZTPool"])
+        self.assertIn("sort=fbt%3Aasc", by_ep["getTopicZBPool"])
+        self.assertIn("sort=fund%3Aasc", by_ep["getTopicDTPool"])
 
 
 if __name__ == "__main__":
