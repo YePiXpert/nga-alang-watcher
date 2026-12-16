@@ -619,6 +619,36 @@ class TestSentinel(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 sentinel.fetch_daily_kline("sz000001", count=40)
 
+    def test_market_volume_inflection_rule10(self) -> None:
+        s_cfg = sentinel.default_sentinel_config()
+        s_state: dict = {}
+        snap = {
+            "symbol": {"name": "科创半导体ETF", "price": 0.815, "chg_pct": 0.4, "low": 0.805, "high": 0.819, "est_amount_yi": 130.0},
+            "technicals": {},
+            "index": {"name": "上证指数", "price": 3630.0, "chg_pct": 0.1, "consec_above_days": 0},
+            "gauge": {"name": "中际旭创", "price": 430.0, "prev_close": 420.0, "high": 432.0, "chg_pct": 2.38, "est_amount_yi": 180.0},
+            "market_volume": {
+                "total_amount_yi": 9800.0,
+                "delta_pct": 12.5,
+                "est_full_yi": 16800.0,
+                "vol_trend": "expand",
+                "vol_trend_label": "↗缩转放",
+                "vol_trend_ratio": 1.38,
+            },
+        }
+        sigs = sentinel.evaluate_sentinel_signals(s_cfg, snap, s_state, _bj(2026, 12, 16, 13, 20))
+        self.assertIn("market_vol_expand", {s["key"] for s in sigs})
+        mv_sig = next(s for s in sigs if s["key"] == "market_vol_expand")
+        self.assertIn("↗缩转放", mv_sig["title"])
+        # 30 分钟冷却内同方向不重复
+        sigs2 = sentinel.evaluate_sentinel_signals(s_cfg, snap, s_state, _bj(2026, 12, 16, 13, 35))
+        self.assertNotIn("market_vol_expand", {s["key"] for s in sigs2})
+        # 切换为放转缩可立即触发
+        snap["market_volume"]["vol_trend"] = "shrink"
+        snap["market_volume"]["vol_trend_label"] = "↘放转缩"
+        sigs3 = sentinel.evaluate_sentinel_signals(s_cfg, snap, s_state, _bj(2026, 12, 16, 13, 36))
+        self.assertIn("market_vol_shrink", {s["key"] for s in sigs3})
+
 
 if __name__ == "__main__":
     unittest.main()

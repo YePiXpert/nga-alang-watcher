@@ -506,6 +506,103 @@ class TestWebUiServer(unittest.TestCase):
         self.assertEqual(cfg_after["config"]["nga_cid"], "keep_cid_nightly")
         self.assertEqual(cfg_after["config"]["ai"]["api_key"], "sk-keep-nightly")
 
+    def test_sync_api_token_events_and_bidirectional_state(self) -> None:
+        # 1. 带 issue_token=True 登录应签发 api_token（且 /api/config 不暴露）
+        code, login_body = self._req("/api/login", method="POST", payload={"password": "secret123", "issue_token": True})
+        self.assertEqual(code, 200)
+        api_token = login_body.get("api_token", "")
+        self.assertTrue(len(api_token) >= 32)
+
+        # 用无 Cookie 的新 opener + X-API-Token 访问同步接口
+        no_cookie_opener = urllib_request.build_opener(urllib_request.ProxyHandler({}))
+
+        def tok_req(path: str, method: str = "GET", payload: dict | None = None, token: str = api_token) -> tuple[int, dict]:
+            data = json.dumps(payload).encode("utf-8") if payload is not None else None
+            headers = {"X-API-Token": token}
+            if data is not None:
+                headers["Content-Type"] = "application/json"
+            req = urllib_request.Request(self.base_url + path, data=data, headers=headers, method=method)
+            try:
+                with no_cookie_opener.open(req, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except urllib_error.HTTPError as exc:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
+
+        bad_code, _ = tok_req("/api/sync/state", token="wrong-token")
+        self.assertEqual(bad_code, 401)
+
+        # 2. 触发通知应通过 watcher.set_event_sink 自动落盘 EventBus 并被 /api/sync/poll 拉取
+        logger = watcher.setup_logging()
+        watcher.send_notifications(
+            "[高抛区] 科创半导体ETF 触及 0.831",
+            "测试统一事件流",
+            "https://bbs.nga.cn/read.php?tid=47288722",
+            {},
+            logger,
+            group="NGA-Sentinel",
+            category="sentinel",
+            symbol="sh588170",
+            ai_brief="上方有压力，可逢高减仓。",
+        )
+        code, poll_res = tok_req("/api/sync/poll?since_id=0&state_rev=0")
+        self.assertEqual(code, 200)
+        self.assertTrue(poll_res["ok"])
+        self.assertGreaterEqual(poll_res["latest_event_id"], 1)
+        self.assertEqual(poll_res["events"][-1]["category"], "sentinel")
+        self.assertEqual(poll_res["events"][-1]["ai_brief"], "上方有压力，可逢高减仓。")
+        self.assertIsNotNone(poll_res["state"])
+
+        # 3. 桌面端推送持仓变更 -> 云端递增 revision 并更新 sentinel 配置
+        cur_state = dict(poll_res["state"])
+        base_rev = cur_state["revision"]
+        cur_state["cash_available"] = 8888.50
+        cur_state["holdings"] = [
+            {"code": "sh588170", "name": "科创半导体ETF", "shares": 90000, "cost_price": 0.795},
+            {"code": "sz300570", "name": "太辰光", "shares": 200, "cost_price": 132.5},
+        ]
+        code, push_res = tok_req(
+            "/api/sync/state",
+            method="POST",
+            payload={"base_revision": base_rev, "source": "desktop", "state": cur_state},
+        )
+        self.assertEqual(code, 200)
+        new_rev = push_res["revision"]
+        self.assertGreater(new_rev, base_rev)
+        s_cfg = self.manager.get_sentinel_config()
+        self.assertEqual(s_cfg["position_shares"], 90000)
+        self.assertAlmostEqual(s_cfg["cash_available"], 8888.50, places=2)
+        self.assertEqual(len(s_cfg["extra_holdings"]), 1)
+        self.assertEqual(s_cfg["extra_holdings"][0]["shares"], 200)
+
+        # 4. 重复相同内容推送不产生虚假版本膨胀
+        code, dup_res = tok_req(
+            "/api/sync/state",
+            method="POST",
+            payload={"base_revision": new_rev, "source": "desktop", "state": push_res["state"]},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(dup_res["revision"], new_rev)
+
+        # 5. 过期 base_revision + 不同内容触发 409 冲突
+        stale = dict(push_res["state"])
+        stale["cash_available"] = 1234.0
+        code, conf_res = tok_req(
+            "/api/sync/state",
+            method="POST",
+            payload={"base_revision": max(1, new_rev - 1) if new_rev > 1 else 0, "source": "desktop", "state": stale},
+        )
+        if new_rev > 1:
+            self.assertEqual(code, 409)
+            self.assertTrue(conf_res.get("conflict"))
+
+        # 6. /api/sync/hub 返回完整聚合面板数据
+        code, hub_res = tok_req("/api/sync/hub")
+        self.assertEqual(code, 200)
+        self.assertTrue(hub_res["ok"])
+        self.assertIn("events", hub_res)
+        self.assertIn("brief", hub_res)
+        self.assertIn("sentinel_config", hub_res)
+
 
 if __name__ == "__main__":
     unittest.main()
