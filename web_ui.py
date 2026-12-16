@@ -32,6 +32,7 @@ from urllib import parse as urllib_parse
 
 import watcher
 import sentinel
+import screener
 
 
 class RingLogHandler(logging.Handler):
@@ -97,6 +98,7 @@ class MonitorManager:
         self.ai_summary_path = self.logs_dir / "latest_ai_summary.json"
         self.sentinel_snapshot_path = self.logs_dir / "sentinel_snapshot.json"
         self.nightly_review_path = self.logs_dir / "latest_nightly_review.json"
+        self.screener_path = self.logs_dir / "latest_screener.json"
         self.crowd_posts: list[dict[str, Any]] = watcher.load_recent_posts_jsonl(self.crowd_jsonl_path, limit=120)
         self.crowd_summary: dict[str, Any] = watcher.analyze_crowd_snapshot(
             self.crowd_posts,
@@ -105,6 +107,7 @@ class MonitorManager:
         self.latest_ai_summary: dict[str, Any] = watcher.load_latest_ai_summary(self.ai_summary_path)
         self.sentinel_snapshot: dict[str, Any] = sentinel.load_sentinel_snapshot(self.sentinel_snapshot_path)
         self.latest_nightly_review: dict[str, Any] = sentinel.load_nightly_review(self.nightly_review_path)
+        self.latest_screen: dict[str, Any] = screener.load_latest_screen(self.screener_path)
         self.is_running = False
         self.status_text = "已停止"
         self.status_mode = "stopped"  # stopped | trading | burst | off_hours | paused
@@ -638,6 +641,14 @@ class MonitorManager:
                 merged.update(raw)
             return merged
 
+    def get_screener_config(self) -> dict[str, Any]:
+        with self._lock:
+            merged = screener.default_screener_config()
+            raw = self.cfg.get("screener")
+            if isinstance(raw, dict):
+                merged.update(raw)
+            return merged
+
     def get_sentinel_payload(self) -> dict[str, Any]:
         with self._lock:
             return {
@@ -645,6 +656,8 @@ class MonitorManager:
                 "snapshot": dict(self.sentinel_snapshot),
                 "ai_summary": dict(self.latest_ai_summary),
                 "nightly_review": dict(self.latest_nightly_review),
+                "screener": dict(self.latest_screen),
+                "screener_config": self.get_screener_config(),
             }
 
     def _apply_sentinel_fields(self, sent_in: dict[str, Any]) -> tuple[bool, str]:
@@ -672,6 +685,17 @@ class MonitorManager:
             if not m_t or int(m_t.group(1)) > 23 or int(m_t.group(2)) > 59:
                 return False, "晚间复盘时间格式需为 HH:MM（如 20:30）。"
             cur["nightly_review_time"] = f"{int(m_t.group(1)):02d}:{int(m_t.group(2)):02d}"
+        sc_cur = self.cfg.setdefault("screener", screener.default_screener_config())
+        if "screener_enabled" in sent_in:
+            sc_cur["enabled"] = bool(sent_in["screener_enabled"])
+        if "screener_push" in sent_in:
+            sc_cur["push"] = bool(sent_in["screener_push"])
+        if "screener_time" in sent_in:
+            raw_st = str(sent_in["screener_time"] or "").strip()
+            m_st = re.match(r"^(\d{1,2}):(\d{2})$", raw_st)
+            if not m_st or int(m_st.group(1)) > 23 or int(m_st.group(2)) > 59:
+                return False, "双跌停筛选时间格式需为 HH:MM（如 20:05）。"
+            sc_cur["run_time"] = f"{int(m_st.group(1)):02d}:{int(m_st.group(2)):02d}"
         if "nightly_review_model" in sent_in:
             cur["nightly_review_model"] = str(sent_in["nightly_review_model"] or "").strip()[:80]
         if "core_premises" in sent_in:
@@ -889,6 +913,35 @@ class MonitorManager:
         if reply is None:
             return False, "AI 参谋暂时未响应，请检查 API Key / 模型名或稍后重试。", {}
         return True, f"AI 参谋已回复（{reply['model']}）", reply
+
+    def run_screener_now(self, push: bool = False, date_str: str = "") -> tuple[bool, str, dict[str, Any]]:
+        with self._lock:
+            cfg_snap = json.loads(json.dumps(self.cfg))
+            state_work = json.loads(json.dumps(self.state))
+        try:
+            res = screener.check_screener_once(
+                cfg=cfg_snap,
+                state=state_work,
+                screen_path=self.screener_path,
+                logger=self.logger,
+                force=True,
+                push_override=bool(push),
+                date_yyyymmdd=str(date_str or "").strip(),
+            )
+            if res is None:
+                return False, "双跌停筛选未返回结果。", self.get_sentinel_payload()
+            with self._lock:
+                self.state = state_work
+                watcher.save_state(self.state_path, self.state)
+                self.latest_screen = res
+            cands = res.get("candidates") or []
+            msg = f"缩量双跌停筛选完成（{res.get('date')}）：跌停池 {res.get('pool_total', 0)} 只，入围 {len(cands)} 只"
+            if push:
+                msg += "，已推送手机"
+            return True, msg, self.get_sentinel_payload()
+        except Exception as exc:
+            self.logger.warning("手动运行双跌停筛选失败：%s", exc)
+            return False, str(exc), {}
 
     def refresh_sentinel_now(self) -> tuple[bool, str, dict[str, Any]]:
         with self._lock:
@@ -974,6 +1027,14 @@ class MonitorManager:
                 merged.update(raw)
             return merged
 
+    def get_screener_config(self) -> dict[str, Any]:
+        with self._lock:
+            merged = screener.default_screener_config()
+            raw = self.cfg.get("screener")
+            if isinstance(raw, dict):
+                merged.update(raw)
+            return merged
+
     def get_sentinel_payload(self) -> dict[str, Any]:
         with self._lock:
             return {
@@ -981,6 +1042,8 @@ class MonitorManager:
                 "snapshot": dict(self.sentinel_snapshot),
                 "ai_summary": dict(self.latest_ai_summary),
                 "nightly_review": dict(self.latest_nightly_review),
+                "screener": dict(self.latest_screen),
+                "screener_config": self.get_screener_config(),
             }
 
     def _apply_sentinel_fields(self, sent_in: dict[str, Any]) -> tuple[bool, str]:
@@ -1008,6 +1071,17 @@ class MonitorManager:
             if not m_t or int(m_t.group(1)) > 23 or int(m_t.group(2)) > 59:
                 return False, "晚间复盘时间格式需为 HH:MM（如 20:30）。"
             cur["nightly_review_time"] = f"{int(m_t.group(1)):02d}:{int(m_t.group(2)):02d}"
+        sc_cur = self.cfg.setdefault("screener", screener.default_screener_config())
+        if "screener_enabled" in sent_in:
+            sc_cur["enabled"] = bool(sent_in["screener_enabled"])
+        if "screener_push" in sent_in:
+            sc_cur["push"] = bool(sent_in["screener_push"])
+        if "screener_time" in sent_in:
+            raw_st = str(sent_in["screener_time"] or "").strip()
+            m_st = re.match(r"^(\d{1,2}):(\d{2})$", raw_st)
+            if not m_st or int(m_st.group(1)) > 23 or int(m_st.group(2)) > 59:
+                return False, "双跌停筛选时间格式需为 HH:MM（如 20:05）。"
+            sc_cur["run_time"] = f"{int(m_st.group(1)):02d}:{int(m_st.group(2)):02d}"
         if "nightly_review_model" in sent_in:
             cur["nightly_review_model"] = str(sent_in["nightly_review_model"] or "").strip()[:80]
         if "core_premises" in sent_in:
@@ -1226,6 +1300,35 @@ class MonitorManager:
             return False, "AI 参谋暂时未响应，请检查 API Key / 模型名或稍后重试。", {}
         return True, f"AI 参谋已回复（{reply['model']}）", reply
 
+    def run_screener_now(self, push: bool = False, date_str: str = "") -> tuple[bool, str, dict[str, Any]]:
+        with self._lock:
+            cfg_snap = json.loads(json.dumps(self.cfg))
+            state_work = json.loads(json.dumps(self.state))
+        try:
+            res = screener.check_screener_once(
+                cfg=cfg_snap,
+                state=state_work,
+                screen_path=self.screener_path,
+                logger=self.logger,
+                force=True,
+                push_override=bool(push),
+                date_yyyymmdd=str(date_str or "").strip(),
+            )
+            if res is None:
+                return False, "双跌停筛选未返回结果。", self.get_sentinel_payload()
+            with self._lock:
+                self.state = state_work
+                watcher.save_state(self.state_path, self.state)
+                self.latest_screen = res
+            cands = res.get("candidates") or []
+            msg = f"缩量双跌停筛选完成（{res.get('date')}）：跌停池 {res.get('pool_total', 0)} 只，入围 {len(cands)} 只"
+            if push:
+                msg += "，已推送手机"
+            return True, msg, self.get_sentinel_payload()
+        except Exception as exc:
+            self.logger.warning("手动运行双跌停筛选失败：%s", exc)
+            return False, str(exc), {}
+
     def refresh_sentinel_now(self) -> tuple[bool, str, dict[str, Any]]:
         with self._lock:
             cfg_snap = json.loads(json.dumps(self.cfg))
@@ -1301,6 +1404,16 @@ class MonitorManager:
                     )
                 except Exception as n_exc:
                     self.logger.warning("晚间复盘检查异常（不影响主作者监控）：%s", n_exc)
+                screen_updated: dict[str, Any] | None = None
+                try:
+                    screen_updated = screener.check_screener_once(
+                        cfg=cfg_snap,
+                        state=state_work,
+                        screen_path=self.screener_path,
+                        logger=self.logger,
+                    )
+                except Exception as sc_exc:
+                    self.logger.warning("双跌停筛选检查异常（不影响主作者监控）：%s", sc_exc)
                 with self._lock:
                     self.state = state_work
                     watcher.save_state(self.state_path, self.state)
@@ -1315,6 +1428,8 @@ class MonitorManager:
                         reloaded_snap = sentinel.load_sentinel_snapshot(self.sentinel_snapshot_path)
                         if reloaded_snap:
                             self.sentinel_snapshot = reloaded_snap
+                    if screen_updated:
+                        self.latest_screen = screen_updated
                     state_snap = dict(self.state)
                 if new_posts:
                     self._record_posts(new_posts, is_preview=False)
@@ -1678,6 +1793,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <button onclick="runAiSummary(true)">📤 融合参谋推手机</button>
           <button class="primary" onclick="runNightlyReview(false)">🌙 生成今晚复盘剧本</button>
           <button onclick="runNightlyReview(true)">📤 复盘推手机</button>
+          <button onclick="runScreenerNow(false)">🎯 跑双跌停筛选</button>
+          <button onclick="runScreenerNow(true)">📤 筛选推手机</button>
         </div>
       </div>
 
@@ -1730,6 +1847,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <span id="sentNightlyMeta" class="hint" style="margin:0;"></span>
         </div>
         <div id="sentNightlyBody" class="ai-body"></div>
+      </div>
+
+      <div id="sentScreenerCard" class="ai-card" style="margin-top:12px; border-color:#34d399; background:#0f172a;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+          <strong>🎯 缩量双跌停 · 六条焚决筛选结果（纯机械验证 / 含近7日龙虎榜）</strong>
+          <span id="sentScreenerMeta" class="hint" style="margin:0;"></span>
+        </div>
+        <div id="sentScreenerBody" class="ai-body"></div>
       </div>
 
       <div class="sec-title">🔔 今日已触发盘面信号</div>
@@ -1801,6 +1926,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <label>晚间复盘模型（留空默认沿用 deepseek-flash）</label>
           <input id="sCfgNightlyModel" type="text" placeholder="留空默认沿用 deepseek-flash" />
         </div>
+        <div>
+          <label>双跌停筛选时间（工作日 HH:MM）</label>
+          <input id="sCfgScreenTime" type="text" placeholder="20:05" />
+        </div>
       </div>
       <div style="margin-top:10px;">
         <label>辅助持仓（每行一条：代码,名称,股数,成本价，例如 sz300570,太辰光,100,131.2925）</label>
@@ -1819,6 +1948,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <label><input id="sCfgPush" type="checkbox" /> 盘中信号推手机</label>
         <label><input id="sCfgNightlyEnabled" type="checkbox" /> 工作日每晚自动复盘</label>
         <label><input id="sCfgNightlyPush" type="checkbox" /> 晚间复盘完成推手机</label>
+        <label><input id="sCfgScreenEnabled" type="checkbox" /> 开启每日双跌停筛选</label>
+        <label><input id="sCfgScreenPush" type="checkbox" /> 双跌停筛选推手机</label>
       </div>
       <div class="actions">
         <button class="primary" onclick="saveSentinelConfig()">💾 保存哨兵参数</button>
@@ -2352,6 +2483,16 @@ async function runNightlyReview(push) {
   }
 }
 
+async function runScreenerNow(push) {
+  toast(push ? '正在全市场扫描缩量双跌停并推手机...' : '正在全市场扫描缩量双跌停六条焚决...');
+  const res = await api('/api/sentinel/screener', 'POST', { push: !!push });
+  toast(res.message || (res.ok ? '筛选完成' : '筛选失败'));
+  if (res.ok && res.sentinel) {
+    sentinelData = res.sentinel;
+    renderSentinel(false);
+  }
+}
+
 function quickAskAi(q) {
   document.getElementById('sentAskInput').value = q;
   askSentinelAi();
@@ -2383,6 +2524,9 @@ async function saveSentinelConfig() {
     push_alerts: document.getElementById('sCfgPush').checked,
     nightly_review_enabled: document.getElementById('sCfgNightlyEnabled').checked,
     nightly_review_push: document.getElementById('sCfgNightlyPush').checked,
+    screener_enabled: document.getElementById('sCfgScreenEnabled').checked,
+    screener_push: document.getElementById('sCfgScreenPush').checked,
+    screener_time: document.getElementById('sCfgScreenTime').value.trim(),
     symbol: document.getElementById('sCfgSymbol').value.trim(),
     position_shares: Number(document.getElementById('sCfgShares').value),
     cost_price: Number(document.getElementById('sCfgCost').value),
@@ -2412,9 +2556,11 @@ async function saveSentinelConfig() {
 
 function renderSentinel(fillForm = false) {
   const sc = sentinelData.config || {};
+  const scc = sentinelData.screener_config || {};
   const snap = sentinelData.snapshot || {};
   const aiSum = sentinelData.ai_summary || {};
   const nightly = sentinelData.nightly_review || {};
+  const scr = sentinelData.screener || {};
   if (fillForm) {
     document.getElementById('sCfgEnabled').checked = sc.enabled !== false;
     document.getElementById('sCfgFade').checked = sc.enable_volume_fade !== false;
@@ -2424,6 +2570,9 @@ function renderSentinel(fillForm = false) {
     document.getElementById('sCfgPush').checked = sc.push_alerts !== false;
     document.getElementById('sCfgNightlyEnabled').checked = sc.nightly_review_enabled !== false;
     document.getElementById('sCfgNightlyPush').checked = sc.nightly_review_push !== false;
+    document.getElementById('sCfgScreenEnabled').checked = scc.enabled !== false;
+    document.getElementById('sCfgScreenPush').checked = scc.push !== false;
+    document.getElementById('sCfgScreenTime').value = scc.run_time || '20:05';
     document.getElementById('sCfgSymbol').value = sc.symbol || 'sh588170';
     document.getElementById('sCfgShares').value = sc.position_shares ?? 105100;
     document.getElementById('sCfgCost').value = sc.cost_price ?? 0.8015;
@@ -2585,6 +2734,16 @@ function renderSentinel(fillForm = false) {
     sNightlyCard.style.display = 'block';
     document.getElementById('sentNightlyMeta').textContent = `自动计划：工作日 ${sc.nightly_review_time || '20:30'}`;
     document.getElementById('sentNightlyBody').textContent = '暂无晚间复盘剧本，点击右上角“🌙 生成今晚复盘剧本”可立即生成。';
+  }
+
+  const sScrMeta = document.getElementById('sentScreenerMeta');
+  const sScrBody = document.getElementById('sentScreenerBody');
+  if (scr && scr.report_text) {
+    sScrMeta.textContent = `${scr.date || ''} | 跌停池 ${scr.pool_total || 0}只 | 入围 ${(scr.candidates || []).length}只 | ${scr.generated_at || ''}`;
+    sScrBody.textContent = scr.report_text;
+  } else {
+    sScrMeta.textContent = `自动计划：工作日 ${scc.run_time || '20:05'}`;
+    sScrBody.textContent = '暂无筛选结果，点击右上角“🎯 跑双跌停筛选”可立即扫全市场跌停池。';
   }
 
   const alEl = document.getElementById('sentAlerts');
@@ -3027,6 +3186,15 @@ def make_handler(manager: MonitorManager) -> type[BaseHTTPRequestHandler]:
                 body = self._read_json_body()
                 ok, msg, reply = manager.ask_sentinel_ai_now(str(body.get("question", "")))
                 self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "reply": reply})
+                return
+
+            if path == "/api/sentinel/screener":
+                body = self._read_json_body()
+                ok, msg, sent_payload = manager.run_screener_now(
+                    push=bool(body.get("push", False)),
+                    date_str=str(body.get("date", "")),
+                )
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "sentinel": sent_payload})
                 return
 
             self._send_json(404, {"ok": False, "message": "接口不存在"})

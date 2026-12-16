@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import watcher  # noqa: E402
 import sentinel  # noqa: E402
+import screener  # noqa: E402
 import web_ui  # noqa: E402
 
 
@@ -470,6 +471,36 @@ class TestWebUiServer(unittest.TestCase):
         self.assertTrue(body["ok"])
         self.assertEqual(body["reply"]["model"], "deepseek-flash")
         self.assertIn("15m55", body["reply"]["answer"])
+
+        # 测试双跌停筛选配置 & POST /api/sentinel/screener 接口
+        code, body = self._req(
+            "/api/sentinel/config",
+            method="POST",
+            payload={"screener_enabled": True, "screener_push": True, "screener_time": "20:08"},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(body["sentinel"]["screener_config"]["run_time"], "20:08")
+
+        mock_screen = {
+            "date": "2026-12-15",
+            "generated_at": "2026-12-16 14:15:00",
+            "pool_total": 31,
+            "candidates": [{"short_code": "002017", "name": "东信和平", "vol_ratio": 0.281}],
+            "rejected": {"黑K之后跌停": 13},
+            "report_text": "【缩量双跌停·12/15】明日观察 1 只\n东信和平 002017",
+        }
+        with (
+            patch.object(screener, "run_double_limit_down_screen", return_value=mock_screen),
+            patch.object(watcher, "send_notifications", return_value=["bark"]) as mock_send_scr,
+        ):
+            code, body = self._req("/api/sentinel/screener", method="POST", payload={"push": True, "date": "20261215"})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["sentinel"]["screener"]["pool_total"], 31)
+        self.assertIn("东信和平", body["sentinel"]["screener"]["report_text"])
+        mock_send_scr.assert_called_once()
+        self.assertEqual(mock_send_scr.call_args.kwargs.get("group"), "NGA-Screener")
+        self.assertTrue((self.base_dir / "logs" / "latest_screener.json").exists())
 
         code, cfg_after = self._req("/api/config")
         self.assertEqual(cfg_after["config"]["nga_cid"], "keep_cid_nightly")
