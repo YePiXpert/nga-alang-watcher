@@ -562,6 +562,63 @@ class TestSentinel(unittest.TestCase):
         sigs_cd = sentinel.evaluate_sentinel_signals(s_cfg, snap_dive, s_state, _bj(2026, 12, 16, 13, 30))
         self.assertNotIn("dive_warn_divergence", {s["key"] for s in sigs_cd})
 
+    def test_fetch_daily_kline_uses_ifzq_and_proxy_fallback(self) -> None:
+        from unittest import mock
+
+        class _Resp:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+
+            def read(self) -> bytes:
+                return self._payload
+
+            def __enter__(self) -> "_Resp":
+                return self
+
+            def __exit__(self, exc_type, exc, tb) -> None:
+                return None
+
+        sample_rows = [["2026-12-16", "10.00", "10.20", "10.30", "9.90", "12345"]]
+
+        # 1) 主源 ifzq.gtimg.cn（不带 web. 前缀）直接成功
+        seen_urls: list[str] = []
+
+        def ok_urlopen(req, timeout=6.0):
+            seen_urls.append(req.full_url)
+            body = json.dumps({"code": 0, "data": {"sh588170": {"qfqday": sample_rows}}}).encode("utf-8")
+            return _Resp(body)
+
+        with mock.patch.object(sentinel.urllib_request, "urlopen", side_effect=ok_urlopen):
+            rows = sentinel.fetch_daily_kline("sh588170", count=30)
+        self.assertEqual(rows, sample_rows)
+        self.assertEqual(len(seen_urls), 1)
+        self.assertTrue(seen_urls[0].startswith("https://ifzq.gtimg.cn/appstock/app/fqkline/get"))
+        self.assertNotIn("web.ifzq.gtimg.cn", seen_urls[0])
+
+        # 2) 主源报错时自动回退 proxy.finance.qq.com（兼容前导 '='）
+        fallback_urls: list[str] = []
+
+        def fallback_urlopen(req, timeout=6.0):
+            fallback_urls.append(req.full_url)
+            if "ifzq.gtimg.cn" in req.full_url:
+                raise RuntimeError("HTTP 501")
+            body = ("=" + json.dumps({"code": 0, "data": {"sz000001": {"qfqday": sample_rows}}})).encode("utf-8")
+            return _Resp(body)
+
+        with mock.patch.object(sentinel.urllib_request, "urlopen", side_effect=fallback_urlopen):
+            rows_fb = sentinel.fetch_daily_kline("sz000001", count=40)
+        self.assertEqual(rows_fb, sample_rows)
+        self.assertEqual(len(fallback_urls), 2)
+        self.assertIn("proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get", fallback_urls[1])
+
+        # 3) 主备全部失败时抛出异常
+        def fail_urlopen(req, timeout=6.0):
+            raise RuntimeError("network down")
+
+        with mock.patch.object(sentinel.urllib_request, "urlopen", side_effect=fail_urlopen):
+            with self.assertRaises(RuntimeError):
+                sentinel.fetch_daily_kline("sz000001", count=40)
+
 
 if __name__ == "__main__":
     unittest.main()

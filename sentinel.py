@@ -211,25 +211,46 @@ def fetch_quotes(codes: list[str], timeout: float = 5.0) -> dict[str, dict[str, 
 
 
 def fetch_daily_kline(code: str, count: int = 80, timeout: float = 6.0) -> list[list[Any]]:
-    """拉取腾讯前复权日 K 数据，返回 [[date, open, close, high, low, vol], ...]。"""
+    """拉取腾讯前复权日 K 数据（ifzq 主源 + proxy.finance.qq.com 备源），返回 [[date, open, close, high, low, vol], ...]。"""
     norm = str(code).strip().lower()
     if not norm:
         return []
     n = max(25, min(200, int(count)))
-    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={norm},day,,,{n},qfq"
-    req = urllib_request.Request(
-        url,
-        headers={
-            "User-Agent": DEFAULT_USER_AGENT,
-            "Referer": "https://gu.qq.com/",
-        },
-        method="GET",
+    urls = (
+        f"https://ifzq.gtimg.cn/appstock/app/fqkline/get?param={norm},day,,,{n},qfq",
+        f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?_var=&param={norm},day,,,{n},qfq",
     )
-    with urllib_request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    node = (data.get("data") or {}).get(norm) or {}
-    rows = node.get("qfqday") or node.get("day") or []
-    return rows if isinstance(rows, list) else []
+    last_exc: Exception | None = None
+    any_ok = False
+    for url in urls:
+        req = urllib_request.Request(
+            url,
+            headers={
+                "User-Agent": DEFAULT_USER_AGENT,
+                "Referer": "https://gu.qq.com/",
+                "Connection": "close",
+            },
+            method="GET",
+        )
+        try:
+            with urllib_request.urlopen(req, timeout=timeout) as resp:
+                raw_text = resp.read().decode("utf-8", errors="replace").strip()
+            if raw_text and not raw_text.startswith("{"):
+                brace_idx = raw_text.find("{")
+                eq_idx = raw_text.find("=")
+                if eq_idx != -1 and (brace_idx == -1 or eq_idx < brace_idx):
+                    raw_text = raw_text[eq_idx + 1 :].lstrip()
+            data = json.loads(raw_text)
+            any_ok = True
+            node = (data.get("data") or {}).get(norm) or {}
+            rows = node.get("qfqday") or node.get("day") or []
+            if isinstance(rows, list) and rows:
+                return rows
+        except Exception as exc:
+            last_exc = exc
+    if not any_ok and last_exc is not None:
+        raise last_exc
+    return []
 
 
 def fetch_minute_kline(code: str, period: str = "m15", count: int = 80, timeout: float = 6.0) -> list[list[Any]]:
