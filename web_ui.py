@@ -653,6 +653,7 @@ class MonitorManager:
             "enabled",
             "enable_volume_fade",
             "enable_ma55_alerts",
+            "enable_ai_alert_brief",
             "push_alerts",
             "nightly_review_enabled",
             "nightly_review_push",
@@ -840,6 +841,53 @@ class MonitorManager:
         except Exception as exc:
             self.logger.warning("手动生成晚间复盘失败：%s", exc)
             return False, str(exc), {}
+
+    def ask_sentinel_ai_now(self, question: str) -> tuple[bool, str, dict[str, Any]]:
+        q_clean = str(question or "").strip()[:300]
+        if not q_clean:
+            return False, "请输入要询问盘面 AI 参谋的问题。", {}
+        with self._lock:
+            cfg_snap = json.loads(json.dumps(self.cfg))
+            ai_cfg = cfg_snap.get("ai") or {}
+            if not str(ai_cfg.get("api_key", "")).strip():
+                return False, "请先在「账号与监控策略 → AI 情绪与干货总结」填入 API Key 并保存。", {}
+            state_work = json.loads(json.dumps(self.state))
+            snap_cur = dict(self.sentinel_snapshot)
+            crowd_snap = list(self.crowd_posts)[:40]
+            recent_posts_path = self.logs_dir / "recent_posts.jsonl"
+            last_poll = float((state_work.get("sentinel") or {}).get("last_poll_ts", 0.0) or 0.0)
+
+        if not snap_cur or not (snap_cur.get("symbol") or {}).get("price") or (time.time() - last_poll) >= 30:
+            try:
+                refreshed = sentinel.check_sentinel_once(
+                    cfg_snap,
+                    state_work,
+                    self.sentinel_snapshot_path,
+                    self.logger,
+                    force=True,
+                )
+                if refreshed and (refreshed.get("symbol") or {}).get("price"):
+                    snap_cur = refreshed
+                    with self._lock:
+                        self.state = state_work
+                        watcher.save_state(self.state_path, self.state)
+                        self.sentinel_snapshot = refreshed
+            except Exception as exc:
+                self.logger.warning("实时问答前刷新行情失败（沿用现有快照）：%s", exc)
+
+        days = max(1, int((cfg_snap.get("sentinel") or {}).get("nightly_review_days", 5) or 5))
+        alang_posts = sentinel.collect_recent_alang_posts(recent_posts_path, days=days, max_posts=25)
+        reply = sentinel.ask_sentinel_ai(
+            cfg=cfg_snap,
+            snapshot=snap_cur,
+            question=q_clean,
+            alang_posts=alang_posts,
+            crowd_posts=crowd_snap,
+            logger=self.logger,
+        )
+        if reply is None:
+            return False, "AI 参谋暂时未响应，请检查 API Key / 模型名或稍后重试。", {}
+        return True, f"AI 参谋已回复（{reply['model']}）", reply
 
     def refresh_sentinel_now(self) -> tuple[bool, str, dict[str, Any]]:
         with self._lock:
@@ -940,6 +988,7 @@ class MonitorManager:
             "enabled",
             "enable_volume_fade",
             "enable_ma55_alerts",
+            "enable_ai_alert_brief",
             "push_alerts",
             "nightly_review_enabled",
             "nightly_review_push",
@@ -1127,6 +1176,53 @@ class MonitorManager:
         except Exception as exc:
             self.logger.warning("手动生成晚间复盘失败：%s", exc)
             return False, str(exc), {}
+
+    def ask_sentinel_ai_now(self, question: str) -> tuple[bool, str, dict[str, Any]]:
+        q_clean = str(question or "").strip()[:300]
+        if not q_clean:
+            return False, "请输入要询问盘面 AI 参谋的问题。", {}
+        with self._lock:
+            cfg_snap = json.loads(json.dumps(self.cfg))
+            ai_cfg = cfg_snap.get("ai") or {}
+            if not str(ai_cfg.get("api_key", "")).strip():
+                return False, "请先在「账号与监控策略 → AI 情绪与干货总结」填入 API Key 并保存。", {}
+            state_work = json.loads(json.dumps(self.state))
+            snap_cur = dict(self.sentinel_snapshot)
+            crowd_snap = list(self.crowd_posts)[:40]
+            recent_posts_path = self.logs_dir / "recent_posts.jsonl"
+            last_poll = float((state_work.get("sentinel") or {}).get("last_poll_ts", 0.0) or 0.0)
+
+        if not snap_cur or not (snap_cur.get("symbol") or {}).get("price") or (time.time() - last_poll) >= 30:
+            try:
+                refreshed = sentinel.check_sentinel_once(
+                    cfg_snap,
+                    state_work,
+                    self.sentinel_snapshot_path,
+                    self.logger,
+                    force=True,
+                )
+                if refreshed and (refreshed.get("symbol") or {}).get("price"):
+                    snap_cur = refreshed
+                    with self._lock:
+                        self.state = state_work
+                        watcher.save_state(self.state_path, self.state)
+                        self.sentinel_snapshot = refreshed
+            except Exception as exc:
+                self.logger.warning("实时问答前刷新行情失败（沿用现有快照）：%s", exc)
+
+        days = max(1, int((cfg_snap.get("sentinel") or {}).get("nightly_review_days", 5) or 5))
+        alang_posts = sentinel.collect_recent_alang_posts(recent_posts_path, days=days, max_posts=25)
+        reply = sentinel.ask_sentinel_ai(
+            cfg=cfg_snap,
+            snapshot=snap_cur,
+            question=q_clean,
+            alang_posts=alang_posts,
+            crowd_posts=crowd_snap,
+            logger=self.logger,
+        )
+        if reply is None:
+            return False, "AI 参谋暂时未响应，请检查 API Key / 模型名或稍后重试。", {}
+        return True, f"AI 参谋已回复（{reply['model']}）", reply
 
     def refresh_sentinel_now(self) -> tuple[bool, str, dict[str, Any]]:
         with self._lock:
@@ -1601,6 +1697,23 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
       <div id="sentGauges" class="kpi-grid"></div>
 
+      <div class="ai-card" style="margin-top:12px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+          <strong>💬 随时问盘面 AI 参谋（实时行情 + 5日阿狼 + 当前持仓）</strong>
+          <span id="sentAskMeta" class="hint" style="margin:0;"></span>
+        </div>
+        <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap;">
+          <input id="sentAskInput" type="text" placeholder="输入问题，例如：现在半导体算圣诞树吗，588170 和太辰光怎么操作？" style="flex:1; min-width:220px;" onkeydown="if(event.key==='Enter')askSentinelAi()" />
+          <button class="primary" onclick="askSentinelAi()">🚀 发送提问</button>
+        </div>
+        <div style="display:flex; gap:6px; margin-top:8px; flex-wrap:wrap;">
+          <button type="button" onclick="quickAskAi('现在算真突破还是圣诞树？')">📌 真突破还是圣诞树？</button>
+          <button type="button" onclick="quickAskAi('588170与太辰光现在该怎么动？')">📊 持仓怎么动？</button>
+          <button type="button" onclick="quickAskAi('结合阿狼最新发言点评当前盘面与风向标')">🐺 结合阿狼最新点评</button>
+        </div>
+        <div id="sentAskResp" class="ai-body" style="margin-top:8px;"></div>
+      </div>
+
       <div id="sentAiCard" class="ai-card" style="margin-top:12px;">
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
           <strong>🤖 最新 AI 盘面+帖子融合参谋</strong>
@@ -1683,8 +1796,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <input id="sCfgNightlyDays" type="number" min="1" max="14" />
         </div>
         <div>
-          <label>晚间复盘专用模型（留空则沿用通用 AI 模型）</label>
-          <input id="sCfgNightlyModel" type="text" placeholder="deepseek-v4-pro" />
+          <label>晚间复盘模型（留空默认沿用 deepseek-flash）</label>
+          <input id="sCfgNightlyModel" type="text" placeholder="留空默认沿用 deepseek-flash" />
         </div>
       </div>
       <div style="margin-top:10px;">
@@ -1699,6 +1812,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <label><input id="sCfgEnabled" type="checkbox" /> 开启盘面策略哨兵</label>
         <label><input id="sCfgFade" type="checkbox" /> 检测急跌后“放转缩”</label>
         <label><input id="sCfgMa55" type="checkbox" /> 开启 15m/60m 55线量能提醒</label>
+        <label><input id="sCfgAiAlert" type="checkbox" /> 触发盘面告警自动附带 AI 研判</label>
         <label><input id="sCfgPush" type="checkbox" /> 盘中信号推手机</label>
         <label><input id="sCfgNightlyEnabled" type="checkbox" /> 工作日每晚自动复盘</label>
         <label><input id="sCfgNightlyPush" type="checkbox" /> 晚间复盘完成推手机</label>
@@ -2226,7 +2340,7 @@ async function refreshSentinelNow() {
 }
 
 async function runNightlyReview(push) {
-  toast(push ? '正在调用深度模型生成今晚复盘剧本并推手机（约 20~60 秒）...' : '正在调用深度模型生成今晚复盘与明日条件单剧本（约 20~60 秒）...');
+  toast(push ? '正在调用 AI 生成今晚复盘剧本并推手机...' : '正在调用 AI 生成今晚复盘与明日条件单剧本...');
   const res = await api('/api/sentinel/nightly-review', 'POST', { push: !!push });
   toast(res.message || (res.ok ? '复盘剧本已生成' : '生成失败'));
   if (res.ok && res.sentinel) {
@@ -2235,11 +2349,33 @@ async function runNightlyReview(push) {
   }
 }
 
+function quickAskAi(q) {
+  document.getElementById('sentAskInput').value = q;
+  askSentinelAi();
+}
+
+async function askSentinelAi() {
+  const inp = document.getElementById('sentAskInput');
+  const q = inp.value.trim();
+  if (!q) { toast('请先输入问题'); return; }
+  document.getElementById('sentAskMeta').textContent = 'AI 思考分析中...';
+  const res = await api('/api/sentinel/ask', 'POST', { question: q });
+  toast(res.message || (res.ok ? 'AI 已回复' : '请求失败'));
+  if (res.ok && res.reply) {
+    document.getElementById('sentAskMeta').textContent = `${res.reply.model || ''} | ${res.reply.asked_at || ''}`;
+    document.getElementById('sentAskResp').textContent = res.reply.answer || '';
+    loadSentinel(false);
+  } else {
+    document.getElementById('sentAskMeta').textContent = '';
+  }
+}
+
 async function saveSentinelConfig() {
   const payload = {
     enabled: document.getElementById('sCfgEnabled').checked,
     enable_volume_fade: document.getElementById('sCfgFade').checked,
     enable_ma55_alerts: document.getElementById('sCfgMa55').checked,
+    enable_ai_alert_brief: document.getElementById('sCfgAiAlert').checked,
     push_alerts: document.getElementById('sCfgPush').checked,
     nightly_review_enabled: document.getElementById('sCfgNightlyEnabled').checked,
     nightly_review_push: document.getElementById('sCfgNightlyPush').checked,
@@ -2279,6 +2415,7 @@ function renderSentinel(fillForm = false) {
     document.getElementById('sCfgEnabled').checked = sc.enabled !== false;
     document.getElementById('sCfgFade').checked = sc.enable_volume_fade !== false;
     document.getElementById('sCfgMa55').checked = sc.enable_ma55_alerts !== false;
+    document.getElementById('sCfgAiAlert').checked = sc.enable_ai_alert_brief !== false;
     document.getElementById('sCfgPush').checked = sc.push_alerts !== false;
     document.getElementById('sCfgNightlyEnabled').checked = sc.nightly_review_enabled !== false;
     document.getElementById('sCfgNightlyPush').checked = sc.nightly_review_push !== false;
@@ -2297,7 +2434,7 @@ function renderSentinel(fillForm = false) {
     document.getElementById('sCfgInt').value = sc.poll_interval_sec ?? 60;
     document.getElementById('sCfgNightlyTime').value = sc.nightly_review_time || '20:30';
     document.getElementById('sCfgNightlyDays').value = sc.nightly_review_days ?? 5;
-    document.getElementById('sCfgNightlyModel').value = sc.nightly_review_model ?? 'deepseek-v4-pro';
+    document.getElementById('sCfgNightlyModel').value = sc.nightly_review_model || '';
     const extrasCfg = Array.isArray(sc.extra_holdings) ? sc.extra_holdings : [];
     document.getElementById('sCfgExtra').value = extrasCfg
       .map(x => `${x.code || ''},${x.name || ''},${x.shares || 0},${x.cost_price ?? 0}`)
@@ -2879,6 +3016,12 @@ def make_handler(manager: MonitorManager) -> type[BaseHTTPRequestHandler]:
                 body = self._read_json_body()
                 ok, msg, sent_payload = manager.run_nightly_review_now(push=bool(body.get("push", False)))
                 self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "sentinel": sent_payload})
+                return
+
+            if path == "/api/sentinel/ask":
+                body = self._read_json_body()
+                ok, msg, reply = manager.ask_sentinel_ai_now(str(body.get("question", "")))
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "reply": reply})
                 return
 
             self._send_json(404, {"ok": False, "message": "接口不存在"})

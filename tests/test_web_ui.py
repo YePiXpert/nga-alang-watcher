@@ -333,6 +333,7 @@ class TestWebUiServer(unittest.TestCase):
             patch.object(sentinel, "fetch_quotes", return_value=fake_quotes),
             patch.object(sentinel, "fetch_daily_kline", return_value=fake_rows),
             patch.object(sentinel, "fetch_minute_kline", return_value=[]),
+            patch.object(sentinel, "generate_ai_alert_brief", return_value=""),
         ):
             code, body = self._req("/api/sentinel/refresh", method="POST", payload={})
         self.assertEqual(code, 200)
@@ -343,6 +344,7 @@ class TestWebUiServer(unittest.TestCase):
             patch.object(sentinel, "fetch_quotes", return_value=fake_quotes),
             patch.object(sentinel, "fetch_daily_kline", return_value=fake_rows),
             patch.object(sentinel, "fetch_minute_kline", return_value=[]),
+            patch.object(sentinel, "generate_ai_alert_brief", return_value=""),
         ):
             code, body = self._req(
                 "/api/sentinel/config",
@@ -383,6 +385,7 @@ class TestWebUiServer(unittest.TestCase):
             patch.object(sentinel, "fetch_quotes", return_value=fake_quotes),
             patch.object(sentinel, "fetch_daily_kline", return_value=fake_rows),
             patch.object(sentinel, "fetch_minute_kline", return_value=[]),
+            patch.object(sentinel, "generate_ai_alert_brief", return_value=""),
         ):
             code, body = self._req(
                 "/api/sentinel/config",
@@ -422,6 +425,7 @@ class TestWebUiServer(unittest.TestCase):
             patch.object(sentinel, "fetch_quotes", return_value=fake_quotes),
             patch.object(sentinel, "fetch_daily_kline", return_value=fake_rows),
             patch.object(sentinel, "fetch_minute_kline", return_value=[]),
+            patch.object(sentinel, "generate_ai_alert_brief", return_value=""),
             patch.object(sentinel, "generate_nightly_review", return_value=mock_review),
             patch.object(watcher, "send_notifications", return_value=["bark"]) as mock_send,
         ):
@@ -433,6 +437,38 @@ class TestWebUiServer(unittest.TestCase):
         mock_send.assert_called_once()
         self.assertEqual(mock_send.call_args.kwargs.get("group"), "NGA-Nightly")
         self.assertTrue((self.base_dir / "logs" / "latest_nightly_review.json").exists())
+
+        # 测试 enable_ai_alert_brief 配置保存 & POST /api/sentinel/ask 实时问答接口
+        code, body = self._req(
+            "/api/sentinel/config",
+            method="POST",
+            payload={"enable_ai_alert_brief": False, "nightly_review_model": ""},
+        )
+        self.assertEqual(code, 200)
+        self.assertFalse(body["sentinel"]["config"]["enable_ai_alert_brief"])
+        self.assertEqual(body["sentinel"]["config"]["nightly_review_model"], "")
+
+        with (
+            patch.object(sentinel, "fetch_quotes", return_value=fake_quotes),
+            patch.object(sentinel, "fetch_daily_kline", return_value=fake_rows),
+            patch.object(sentinel, "fetch_minute_kline", return_value=[]),
+            patch.object(sentinel, "generate_ai_alert_brief", return_value=""),
+            patch.object(
+                sentinel,
+                "ask_sentinel_ai",
+                return_value={
+                    "question": "现在算圣诞树吗",
+                    "answer": "属于缩量冲高回落，守住15m55可暂不割肉。不构成投资建议。",
+                    "model": "deepseek-flash",
+                    "asked_at": "2026-12-16 13:38:00",
+                },
+            ),
+        ):
+            code, body = self._req("/api/sentinel/ask", method="POST", payload={"question": "现在算圣诞树吗"})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["reply"]["model"], "deepseek-flash")
+        self.assertIn("15m55", body["reply"]["answer"])
 
         code, cfg_after = self._req("/api/config")
         self.assertEqual(cfg_after["config"]["nga_cid"], "keep_cid_nightly")

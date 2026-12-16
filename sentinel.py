@@ -43,11 +43,12 @@ def default_sentinel_config() -> dict[str, Any]:
         "surge_pct_5m": 1.5,
         "enable_volume_fade": True,
         "enable_ma55_alerts": True,
+        "enable_ai_alert_brief": True,
         "push_alerts": True,
         "nightly_review_enabled": True,
         "nightly_review_time": "20:30",
         "nightly_review_days": 5,
-        "nightly_review_model": "deepseek-v4-pro",
+        "nightly_review_model": "",
         "nightly_review_push": True,
     }
 
@@ -565,6 +566,7 @@ def evaluate_sentinel_signals(
                         f"若分时出现缩量企稳且未破 {stop_loss:.3f}，可观察分批动用机动现金低吸。\n"
                         f"日内高低 {low:.3f}~{high:.3f} | 预估成交 {est_amt:.1f} 亿"
                     ),
+                    level="timeSensitive",
                 )
 
         # 3) 高抛 / 箱体上沿做 T 提醒
@@ -581,6 +583,7 @@ def evaluate_sentinel_signals(
                     f"当前 {price:.3f} ({chg_pct:+.2f}%)，进入上方压力带：{'、'.join(sell_reasons)}。\n"
                     f"在上证未确认站稳 {s_cfg.get('b_confirm_level', 3700)} 三天前，冲高滞涨可考虑把机动仓做正 T 减回底仓。"
                 ),
+                level="timeSensitive",
             )
 
         # 4) 急跌后盘中“放转缩”信号
@@ -1140,7 +1143,24 @@ def check_sentinel_once(
 
     triggered = evaluate_sentinel_signals(s_cfg, snapshot, s_state, now_bj)
     if triggered:
+        ai_alert_on = bool(s_cfg.get("enable_ai_alert_brief", True)) and bool(
+            str((cfg.get("ai") or {}).get("api_key", "")).strip()
+        )
+        ai_alert_keys = {"stop_loss_breach", "low_buy_zone", "high_sell_zone", "volume_fade", "surge_5m", "gauge_pullback"}
+        alang_brief_posts: list[dict[str, Any]] | None = None
         for sig in triggered:
+            sk = str(sig.get("key") or "")
+            if ai_alert_on and (sk in ai_alert_keys or sk.startswith("ma55_")):
+                if alang_brief_posts is None:
+                    alang_brief_posts = collect_recent_alang_posts(
+                        snapshot_path.parent / "recent_posts.jsonl",
+                        days=5,
+                        max_posts=12,
+                        now_bj=now_bj,
+                    )
+                brief = generate_ai_alert_brief(cfg, snapshot, sig, alang_brief_posts, logger, now_bj=now_bj)
+                if brief:
+                    sig["body"] = f"{sig['body']}\n\n🤖 AI 实时研判：\n{brief}"
             history.append(sig)
         if len(history) > 30:
             del history[:-30]
@@ -1159,7 +1179,12 @@ def check_sentinel_once(
                 extra_kw: dict[str, Any] = {"group": "NGA-Sentinel"}
                 if sig.get("level"):
                     extra_kw["level"] = sig["level"]
-                notify_fn(sig["title"], sig["body"], url, notify_cfg, logger, **extra_kw)
+                channels = notify_fn(sig["title"], sig["body"], url, notify_cfg, logger, **extra_kw)
+                logger.info(
+                    "盘面哨兵告警已推送至渠道：%s | %s",
+                    ", ".join(channels) if channels else "无渠道",
+                    sig["title"],
+                )
 
     save_sentinel_snapshot(snapshot_path, snapshot)
     return snapshot
@@ -1441,6 +1466,189 @@ def build_nightly_review_prompt(
     ]
 
 
+def _resolve_ai_endpoint(ai_cfg: dict[str, Any]) -> tuple[str, str, str]:
+    api_key = str(ai_cfg.get("api_key", "")).strip()
+    base_url = str(ai_cfg.get("base_url", "https://api.deepseek.com/v1")).strip().rstrip("/") or "https://api.deepseek.com/v1"
+    endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+    model = str(ai_cfg.get("model", "deepseek-chat")).strip() or "deepseek-chat"
+    return endpoint, api_key, model
+
+
+def _call_chat_completion(
+    endpoint: str,
+    api_key: str,
+    model: str,
+    messages: list[dict[str, str]],
+    *,
+    temperature: float = 0.25,
+    max_tokens: int = 1500,
+    timeout_sec: int = 30,
+) -> tuple[str, str | None, int | None]:
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": DEFAULT_USER_AGENT,
+    }
+    req = urllib_request.Request(
+        endpoint,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with urllib_request.urlopen(req, timeout=timeout_sec) as resp:
+        raw_text = resp.read().decode("utf-8", errors="replace")
+    resp_obj = json.loads(raw_text)
+    choices = resp_obj.get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        raise ValueError("AI 接口未返回 choices 内容")
+    msg = choices[0].get("message") or {}
+    txt = str(msg.get("content", "")).strip()
+    finish_reason = choices[0].get("finish_reason")
+    usage_details = (resp_obj.get("usage") or {}).get("completion_tokens_details") or {}
+    return txt, finish_reason, usage_details.get("reasoning_tokens")
+
+
+def generate_ai_alert_brief(
+    cfg: dict[str, Any],
+    snapshot: dict[str, Any],
+    sig: dict[str, Any],
+    alang_posts: list[dict[str, Any]],
+    logger: logging.Logger,
+    now_bj: datetime | None = None,
+) -> str:
+    """盘中核心信号触发时，调用快速 AI 模型（deepseek-flash）生成 2~3 句量价+阿狼体系实时研判，失败返回空串。"""
+    ai_cfg = cfg.get("ai") or {}
+    endpoint, api_key, model = _resolve_ai_endpoint(ai_cfg)
+    if not api_key:
+        return ""
+
+    ref_now = now_bj or datetime.now(BEIJING_TZ)
+    ctx = format_sentinel_context_for_ai(snapshot)
+    alang_lines: list[str] = []
+    for p in (alang_posts or [])[-10:]:
+        b = re.sub(r"\s+", " ", str(p.get("body_text") or "")).strip()[:120]
+        if b:
+            alang_lines.append(f"- #{p.get('lou', '?')} ({str(p.get('post_date') or '')[-11:]}) {b}")
+
+    sys_msg = (
+        "你是熟悉 NGA「-阿狼-」体系（日K定趋势、15m看日内、量能最高、放量半导体/缩量题材、55线共振）的盘中告警即时研判员。\n"
+        "请针对刚触发的盘面告警，用 2~3 句不超过 150 字的紧凑中文给出：\n"
+        "1) 量价定性（放量真突破还是缩量圣诞树/洗盘）；\n"
+        "2) 结合阿狼主线与大局观怎么看；\n"
+        "3) 当前持仓具体建议动作（减多少/买多少/观望/防守）。\n"
+        "直接输出正文，不要标题和免责废话。"
+    )
+    user_msg = (
+        f"时间：{ref_now.strftime('%H:%M:%S')}\n"
+        f"触发信号：{sig.get('title', '')}\n{sig.get('body', '')}\n\n"
+        f"当前盘面与持仓快照：\n{ctx}\n\n"
+        f"阿狼近期关键发言：\n" + ("\n".join(alang_lines) if alang_lines else "（暂无）")
+    )
+    timeout_sec = min(15, max(8, int(ai_cfg.get("timeout_sec", 45) or 45)))
+    try:
+        txt, _, _ = _call_chat_completion(
+            endpoint,
+            api_key,
+            model,
+            [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}],
+            temperature=0.25,
+            max_tokens=512,
+            timeout_sec=timeout_sec,
+        )
+        return txt[:300]
+    except Exception as exc:
+        logger.warning("盘面哨兵 AI 实时研判失败（已降级为纯规则推送）：%s", exc)
+        return ""
+
+
+def ask_sentinel_ai(
+    cfg: dict[str, Any],
+    snapshot: dict[str, Any],
+    question: str,
+    alang_posts: list[dict[str, Any]],
+    crowd_posts: list[dict[str, Any]],
+    logger: logging.Logger,
+    now_bj: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Web 后台随时向 AI 参谋（deepseek-flash）提问，结合实时持仓、盘面与阿狼近5日发言作答。"""
+    q_clean = str(question or "").strip()[:300]
+    if not q_clean:
+        return None
+    ai_cfg = cfg.get("ai") or {}
+    endpoint, api_key, model = _resolve_ai_endpoint(ai_cfg)
+    if not api_key:
+        return None
+
+    ref_now = now_bj or datetime.now(BEIJING_TZ)
+    s_cfg = dict(default_sentinel_config())
+    s_cfg.update(cfg.get("sentinel") or {})
+
+    ctx = format_sentinel_context_for_ai(snapshot) or "（暂无盘面快照）"
+    alang_lines: list[str] = []
+    for p in (alang_posts or [])[-25:]:
+        b = re.sub(r"\s+", " ", str(p.get("body_text") or "")).strip()[:140]
+        if b:
+            alang_lines.append(f"- #{p.get('lou', '?')} ({str(p.get('post_date') or '')[-11:]}) {b}")
+
+    hot_crowd = [
+        p for p in (crowd_posts or [])
+        if int(p.get("author_id", 0) or 0) != int(s_cfg.get("author_id", 150058) or 150058)
+        and str(p.get("role", "")) != "primary"
+    ]
+    hot_crowd.sort(key=lambda x: (int(x.get("score") or 0), int(x.get("timestamp") or 0)), reverse=True)
+    crowd_lines: list[str] = []
+    for p in hot_crowd[:8]:
+        c_txt = re.sub(r"\s+", " ", str(p.get("body_text") or "")).strip()[:90]
+        if c_txt:
+            crowd_lines.append(f"- [{p.get('author_name', '楼友')} 赞{p.get('score', 0)}] {c_txt}")
+
+    sys_msg = (
+        "你是基于 NGA「-阿狼-」交易体系（日K定趋势、15m看日内、量能最高、放量做半导体/缩量做题材、55线共振）的个人盘面 AI 参谋。\n"
+        "请直接回答用户问题，控制在 250~550 字以内，结构清晰：\n"
+        "1) 核心结论与量价证据（结合上证/3700/中际旭创风向标/55线量能）；\n"
+        "2) 对照阿狼近期观点与核心前提；\n"
+        "3) 结合当前主仓/辅仓/现金给出具体价位与应对策略。\n"
+        "末尾附简短「不构成投资建议，请自主决策。」"
+    )
+    user_parts = [
+        f"当前时间：{ref_now.strftime('%Y-%m-%d %H:%M:%S')}（北京） | 快照时间：{snapshot.get('updated_at', '--')}",
+        f"\n【实时盘面与持仓】\n{ctx}",
+        "\n【-阿狼- 近期发言演变（旧→新）】\n" + ("\n".join(alang_lines) if alang_lines else "（暂无）"),
+    ]
+    if crowd_lines:
+        user_parts.append("\n【楼友近期高赞观点】\n" + "\n".join(crowd_lines))
+    user_parts.append(f"\n【用户提问】\n{q_clean}")
+
+    timeout_sec = max(30, int(ai_cfg.get("timeout_sec", 45) or 45))
+    try:
+        txt, _, _ = _call_chat_completion(
+            endpoint,
+            api_key,
+            model,
+            [{"role": "system", "content": sys_msg}, {"role": "user", "content": "\n".join(user_parts)}],
+            temperature=0.25,
+            max_tokens=1500,
+            timeout_sec=timeout_sec,
+        )
+        if not txt:
+            return None
+        return {
+            "question": q_clean,
+            "answer": txt,
+            "model": model,
+            "asked_at": ref_now.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+    except Exception as exc:
+        logger.warning("实时问答 AI 调用失败（%s）：%s", model, exc)
+        return None
+
+
 def generate_nightly_review(
     cfg: dict[str, Any],
     snapshot: dict[str, Any],
@@ -1450,19 +1658,15 @@ def generate_nightly_review(
     extra_tech: dict[str, dict[str, Any]] | None = None,
     now_bj: datetime | None = None,
 ) -> dict[str, Any] | None:
-    """调用深度 AI 模型生成盘后复盘与明日条件单剧本；主模型失败时自动降级到 ai.model 重试一次。"""
+    """调用 AI 模型生成盘后复盘与明日条件单剧本；默认沿用 ai.model (deepseek-flash)，指定模型失败时自动降级重试。"""
     ai_cfg = cfg.get("ai") or {}
-    api_key = str(ai_cfg.get("api_key", "")).strip()
+    endpoint, api_key, fallback_model = _resolve_ai_endpoint(ai_cfg)
     if not api_key:
         return None
 
     s_cfg = dict(default_sentinel_config())
     s_cfg.update(cfg.get("sentinel") or {})
 
-    base_url = str(ai_cfg.get("base_url", "https://api.deepseek.com/v1")).strip().rstrip("/") or "https://api.deepseek.com/v1"
-    endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
-
-    fallback_model = str(ai_cfg.get("model", "deepseek-chat")).strip() or "deepseek-chat"
     primary_model = str(s_cfg.get("nightly_review_model") or "").strip() or fallback_model
     candidates = [primary_model]
     if fallback_model and fallback_model not in candidates:
@@ -1480,46 +1684,26 @@ def generate_nightly_review(
         extra_tech=extra_tech,
         now_bj=ref_now,
     )
-    headers = {
-        "Content-Type": "application/json; charset=utf-8",
-        "Authorization": f"Bearer {api_key}",
-        "User-Agent": DEFAULT_USER_AGENT,
-    }
 
     content = ""
     used_model = ""
     for idx, model_name in enumerate(candidates):
         has_fallback = idx < len(candidates) - 1
-        payload = {
-            "model": model_name,
-            "messages": messages,
-            "temperature": 0.25,
-            "max_tokens": max_tokens,
-        }
-        req = urllib_request.Request(
-            endpoint,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
         try:
-            with urllib_request.urlopen(req, timeout=timeout_sec) as resp:
-                raw_text = resp.read().decode("utf-8", errors="replace")
-            resp_obj = json.loads(raw_text)
-            choices = resp_obj.get("choices") or []
-            if not choices or not isinstance(choices[0], dict):
-                raise ValueError("AI 接口未返回 choices 内容")
-            msg = choices[0].get("message") or {}
-            txt = str(msg.get("content", "")).strip()
-            finish_reason = choices[0].get("finish_reason")
-            usage_details = (resp_obj.get("usage") or {}).get("completion_tokens_details") or {}
+            txt, finish_reason, r_tokens = _call_chat_completion(
+                endpoint,
+                api_key,
+                model_name,
+                messages,
+                temperature=0.25,
+                max_tokens=max_tokens,
+                timeout_sec=timeout_sec,
+            )
             if not txt:
-                raise ValueError(
-                    f"AI 返回正文为空 (finish_reason={finish_reason}, reasoning_tokens={usage_details.get('reasoning_tokens')})"
-                )
+                raise ValueError(f"AI 返回正文为空 (finish_reason={finish_reason}, reasoning_tokens={r_tokens})")
             if finish_reason == "length" and has_fallback:
                 raise ValueError(
-                    f"AI 输出触发 max_tokens 截断 (len={len(txt)}, reasoning_tokens={usage_details.get('reasoning_tokens')})，自动切换备用模型"
+                    f"AI 输出触发 max_tokens 截断 (len={len(txt)}, reasoning_tokens={r_tokens})，自动切换备用模型"
                 )
             content = txt
             used_model = model_name

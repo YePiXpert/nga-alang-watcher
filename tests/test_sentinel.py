@@ -90,13 +90,23 @@ class TestSentinel(unittest.TestCase):
             },
         }
         sigs = sentinel.evaluate_sentinel_signals(s_cfg, snap, s_state, now_active)
-        keys = {s["key"] for s in sigs}
-        self.assertIn("low_buy_zone", keys)
-        self.assertIn("volume_fade", keys)
-        self.assertIn("index_3600_breach", keys)
-        self.assertIn("gauge_pullback", keys)
-        self.assertIn("gauge_shrink", keys)
-        self.assertNotIn("stop_loss_breach", keys)
+        keys_map = {s["key"]: s for s in sigs}
+        self.assertIn("low_buy_zone", keys_map)
+        self.assertEqual(keys_map["low_buy_zone"]["level"], "timeSensitive")
+        self.assertIn("volume_fade", keys_map)
+        self.assertIn("index_3600_breach", keys_map)
+        self.assertIn("gauge_pullback", keys_map)
+        self.assertIn("gauge_shrink", keys_map)
+        self.assertNotIn("stop_loss_breach", keys_map)
+
+        # 验证高抛区同样为 timeSensitive 且 default nightly_review_model 为空（默认沿用 ai.model）
+        self.assertEqual(s_cfg.get("nightly_review_model"), "")
+        snap_high = dict(snap)
+        snap_high["symbol"] = dict(snap["symbol"], price=0.832, chg_pct=2.5)
+        sigs_high = sentinel.evaluate_sentinel_signals(s_cfg, snap_high, s_state, now_active)
+        self.assertIn("high_sell_zone", {s["key"] for s in sigs_high})
+        high_sig = [s for s in sigs_high if s["key"] == "high_sell_zone"][0]
+        self.assertEqual(high_sig["level"], "timeSensitive")
 
         # Same-day repeat must not re-fire
         sigs_again = sentinel.evaluate_sentinel_signals(s_cfg, snap, s_state, now_active)
@@ -409,6 +419,102 @@ class TestSentinel(unittest.TestCase):
 
                 # 同晚第二次不重复触发
                 self.assertIsNone(sentinel.check_nightly_review_once(cfg, state, snap, rec_path, crowd_path, rev_path, logger, now_ts=_bj(2026, 12, 16, 20, 55).timestamp(), notify_fn=fake_notify))
+
+    def test_alert_ai_brief_and_ask_sentinel_ai(self) -> None:
+        logger = watcher.setup_logging()
+        cfg = watcher.default_config()
+        cfg["notify"] = {"windows_toast": False}
+        cfg["ai"] = {
+            "enabled": True,
+            "base_url": "https://api.example.com/v1",
+            "api_key": "sk-mock-flash",
+            "model": "deepseek-flash",
+            "timeout_sec": 20,
+            "max_tokens": 2048,
+        }
+        cfg["sentinel"]["enable_ai_alert_brief"] = True
+        state = watcher.load_state(Path("/nonexistent/state.json"))
+
+        fake_quotes = {
+            "sh588170": {"code": "sh588170", "short_code": "588170", "name": "科创半导体ETF", "price": 0.835, "prev_close": 0.810, "open": 0.812, "chg_pct": 3.09, "high": 0.838, "low": 0.808, "amount_yi": 95.0, "turnover": 13.0, "time": "20261216100500"},
+            "sh000001": {"code": "sh000001", "short_code": "000001", "name": "上证指数", "price": 3630.0, "prev_close": 3620.0, "open": 3621.0, "chg_pct": 0.28, "high": 3635.0, "low": 3610.0, "amount_yi": 5000.0, "turnover": 0.7, "time": "20261216100500"},
+            "sh000688": {"code": "sh000688", "short_code": "000688", "name": "科创50", "price": 1350.0, "prev_close": 1340.0, "open": 1341.0, "chg_pct": 0.75, "high": 1355.0, "low": 1335.0, "amount_yi": 800.0, "turnover": 1.4, "time": "20261216100500"},
+            "sz300308": {"code": "sz300308", "short_code": "300308", "name": "中际旭创", "price": 438.0, "prev_close": 418.0, "open": 415.0, "chg_pct": 4.78, "high": 442.0, "low": 412.0, "amount_yi": 160.0, "turnover": 3.5, "time": "20261216100500"},
+        }
+        fake_rows = [[f"2026-11-{i:02d}", "0.80", "0.80", "0.81", "0.79", "100"] for i in range(1, 26)]
+        sent_msgs: list[tuple[str, str, str]] = []
+
+        def fake_notify(title, body, url, ncfg, log, **kw):
+            sent_msgs.append((title, body, kw.get("level", "")))
+            return ["bark"]
+
+        captured_models: list[str] = []
+
+        class _FlashResp:
+            def __init__(self, text: str):
+                self._text = text
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": self._text}}]}).encode("utf-8")
+
+        def fake_urlopen(req, timeout=20):
+            payload = json.loads(req.data.decode("utf-8"))
+            captured_models.append(payload["model"])
+            return _FlashResp("量价温和放量突破箱体上沿0.831，建议逢滞涨分批减1万份锁利。")
+
+        now_bj = _bj(2026, 12, 16, 10, 5)
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            snap_path = td_p / "sentinel_snapshot.json"
+            rec_path = td_p / "recent_posts.jsonl"
+            rec_path.write_text(
+                json.dumps({"pid": 1, "lou": 2680, "post_date": "2026-12-16 10:04", "timestamp": int(now_bj.timestamp()), "body_text": "大光回水面", "category": "盘面"}, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            with (
+                patch.object(sentinel, "fetch_quotes", return_value=fake_quotes),
+                patch.object(sentinel, "fetch_daily_kline", return_value=fake_rows),
+                patch.object(sentinel, "fetch_minute_kline", return_value=[]),
+                patch.object(sentinel.urllib_request, "urlopen", side_effect=fake_urlopen),
+            ):
+                snap = sentinel.check_sentinel_once(cfg, state, snap_path, logger, now_ts=now_bj.timestamp(), force=True, notify_fn=fake_notify)
+
+                reply = sentinel.ask_sentinel_ai(
+                    cfg,
+                    snap,
+                    "现在算真突破还是圣诞树？",
+                    [{"lou": 2691, "post_date": "2026-12-16 13:24", "body_text": "320E净投放转移到海外链"}],
+                    [],
+                    logger,
+                    now_bj=now_bj,
+                )
+
+            self.assertTrue(any(m[2] == "timeSensitive" and "高抛区" in m[0] for m in sent_msgs))
+            high_msg = [m for m in sent_msgs if "高抛区" in m[0]][0]
+            self.assertIn("🤖 AI 实时研判：", high_msg[1])
+            self.assertIn("锁利", high_msg[1])
+            self.assertTrue(all(m == "deepseek-flash" for m in captured_models))
+            self.assertIsNotNone(reply)
+            self.assertEqual(reply["model"], "deepseek-flash")
+            self.assertIn("0.831", reply["answer"])
+
+            # AI 失败时绝不阻塞原规则告警发送
+            state2 = watcher.load_state(Path("/nonexistent/state.json"))
+            sent_msgs.clear()
+            with (
+                patch.object(sentinel, "fetch_quotes", return_value=fake_quotes),
+                patch.object(sentinel, "fetch_daily_kline", return_value=fake_rows),
+                patch.object(sentinel, "fetch_minute_kline", return_value=[]),
+                patch.object(sentinel.urllib_request, "urlopen", side_effect=TimeoutError("ai down")),
+            ):
+                sentinel.check_sentinel_once(cfg, state2, snap_path, logger, now_ts=now_bj.timestamp(), force=True, notify_fn=fake_notify)
+            self.assertTrue(any("高抛区" in m[0] for m in sent_msgs))
 
 
 if __name__ == "__main__":
