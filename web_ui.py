@@ -653,6 +653,7 @@ class MonitorManager:
             "enabled",
             "enable_volume_fade",
             "enable_ma55_alerts",
+            "enable_dive_warning",
             "enable_ai_alert_brief",
             "push_alerts",
             "nightly_review_enabled",
@@ -988,6 +989,7 @@ class MonitorManager:
             "enabled",
             "enable_volume_fade",
             "enable_ma55_alerts",
+            "enable_dive_warning",
             "enable_ai_alert_brief",
             "push_alerts",
             "nightly_review_enabled",
@@ -1812,6 +1814,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <label><input id="sCfgEnabled" type="checkbox" /> 开启盘面策略哨兵</label>
         <label><input id="sCfgFade" type="checkbox" /> 检测急跌后“放转缩”</label>
         <label><input id="sCfgMa55" type="checkbox" /> 开启 15m/60m 55线量能提醒</label>
+        <label><input id="sCfgDive" type="checkbox" /> 开启“防跳水·权重背离”预警</label>
         <label><input id="sCfgAiAlert" type="checkbox" /> 触发盘面告警自动附带 AI 研判</label>
         <label><input id="sCfgPush" type="checkbox" /> 盘中信号推手机</label>
         <label><input id="sCfgNightlyEnabled" type="checkbox" /> 工作日每晚自动复盘</label>
@@ -2375,6 +2378,7 @@ async function saveSentinelConfig() {
     enabled: document.getElementById('sCfgEnabled').checked,
     enable_volume_fade: document.getElementById('sCfgFade').checked,
     enable_ma55_alerts: document.getElementById('sCfgMa55').checked,
+    enable_dive_warning: document.getElementById('sCfgDive').checked,
     enable_ai_alert_brief: document.getElementById('sCfgAiAlert').checked,
     push_alerts: document.getElementById('sCfgPush').checked,
     nightly_review_enabled: document.getElementById('sCfgNightlyEnabled').checked,
@@ -2415,6 +2419,7 @@ function renderSentinel(fillForm = false) {
     document.getElementById('sCfgEnabled').checked = sc.enabled !== false;
     document.getElementById('sCfgFade').checked = sc.enable_volume_fade !== false;
     document.getElementById('sCfgMa55').checked = sc.enable_ma55_alerts !== false;
+    document.getElementById('sCfgDive').checked = sc.enable_dive_warning !== false;
     document.getElementById('sCfgAiAlert').checked = sc.enable_ai_alert_brief !== false;
     document.getElementById('sCfgPush').checked = sc.push_alerts !== false;
     document.getElementById('sCfgNightlyEnabled').checked = sc.nightly_review_enabled !== false;

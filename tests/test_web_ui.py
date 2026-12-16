@@ -438,14 +438,15 @@ class TestWebUiServer(unittest.TestCase):
         self.assertEqual(mock_send.call_args.kwargs.get("group"), "NGA-Nightly")
         self.assertTrue((self.base_dir / "logs" / "latest_nightly_review.json").exists())
 
-        # 测试 enable_ai_alert_brief 配置保存 & POST /api/sentinel/ask 实时问答接口
+        # 测试 enable_ai_alert_brief / enable_dive_warning 配置保存 & POST /api/sentinel/ask 实时问答接口
         code, body = self._req(
             "/api/sentinel/config",
             method="POST",
-            payload={"enable_ai_alert_brief": False, "nightly_review_model": ""},
+            payload={"enable_ai_alert_brief": False, "enable_dive_warning": False, "nightly_review_model": ""},
         )
         self.assertEqual(code, 200)
         self.assertFalse(body["sentinel"]["config"]["enable_ai_alert_brief"])
+        self.assertFalse(body["sentinel"]["config"]["enable_dive_warning"])
         self.assertEqual(body["sentinel"]["config"]["nightly_review_model"], "")
 
         with (

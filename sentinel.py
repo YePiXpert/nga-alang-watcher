@@ -39,10 +39,11 @@ def default_sentinel_config() -> dict[str, Any]:
         "gauge_name": "中际旭创",
         "gauge_shrink_yi": 135.0,
         "gauge_pullback_pct": 3.0,
-        "weight_codes": ["sh688012", "sz002371", "sh688019"],
+        "weight_codes": ["sh688012", "sz002371", "sh688072", "sh688019"],
         "surge_pct_5m": 1.5,
         "enable_volume_fade": True,
         "enable_ma55_alerts": True,
+        "enable_dive_warning": True,
         "enable_ai_alert_brief": True,
         "push_alerts": True,
         "nightly_review_enabled": True,
@@ -730,6 +731,73 @@ def evaluate_sentinel_signals(
                         level="timeSensitive" if sig in ("break_down", "breakout_up") else "",
                     )
 
+    # 9) 防跳水·权重背离预警（ETF 因做市商滞后，权重先行拐头 + 海外链抽血或缩量弱反抽，45 分钟冷却）
+    prev_close = float(sym.get("prev_close") or 0)
+    weights = snapshot.get("weights") or []
+    sym_m15_vr = (((ma55_block.get("symbol") or {}).get("m15") or {}) if isinstance(ma55_block, dict) else {}).get("vol_ratio")
+    if (
+        bool(s_cfg.get("enable_dive_warning", True))
+        and price > 0
+        and prev_close > 0
+        and high > 0
+        and high >= prev_close * 1.008
+        and chg_pct >= -0.5
+        and (price <= high * 0.996 or (box_high > 0 and price >= box_high * 0.990))
+        and isinstance(weights, list)
+        and weights
+    ):
+        lead_drops: list[tuple[str, float | None, float | None]] = []
+        valid_w5: list[float] = []
+        pb_cnt = 0
+        for w in weights:
+            if not isinstance(w, dict):
+                continue
+            w_name = str(w.get("name") or w.get("code") or "")
+            w_5m = w.get("pct_5m")
+            w_dd5 = w.get("dd_5m")
+            if w_5m is not None:
+                valid_w5.append(float(w_5m))
+            if float(w.get("pullback_from_high_pct") or 0) >= 1.5:
+                pb_cnt += 1
+            if (w_5m is not None and float(w_5m) <= -0.35) or (w_dd5 is not None and float(w_dd5) <= -0.50):
+                lead_drops.append((w_name, w_5m, w_dd5))
+
+        avg_w_5m = (sum(valid_w5) / len(valid_w5)) if valid_w5 else None
+        is_lead = (
+            len(lead_drops) >= 2
+            and avg_w_5m is not None
+            and ((pct_5m is not None and avg_w_5m <= float(pct_5m) - 0.30) or avg_w_5m <= -0.50)
+        )
+        g_5m = gauge.get("pct_5m")
+        is_siphon = g_5m is not None and float(g_5m) >= 0.50 and g_chg >= 1.5
+        is_weak_bounce = (rate_ratio is not None and float(rate_ratio) <= 0.78) or (
+            sym_m15_vr is not None and float(sym_m15_vr) <= 0.78
+        )
+        is_w_pb = pb_cnt >= 2
+
+        if is_lead and (is_siphon or is_weak_bounce or is_w_pb) and _can_fire("dive_warn_divergence", cooldown_sec=2700):
+            drop_txt = "、".join(
+                f"{n}({float(p5):+.2f}%)" if p5 is not None else f"{n}(回撤{float(dd5 or 0):.2f}%)"
+                for n, p5, dd5 in lead_drops[:4]
+            )
+            reasons: list[str] = []
+            if is_siphon:
+                reasons.append(f"{g_name}5分钟放量拉升{float(g_5m):+.2f}%抽血")
+            if is_weak_bounce:
+                reasons.append("主标的量能偏弱难封突破")
+            if is_w_pb:
+                reasons.append(f"{pb_cnt}只权重自日高回撤≥1.5%")
+            _emit(
+                "dive_warn_divergence",
+                f"[防跳水·权重背离] {sym_name} 现{price:.3f}，{len(lead_drops)}只权重先砸",
+                (
+                    f"权重抢跑走弱：{drop_txt}（{sym_name} 现 {price:.3f}，日高 {high:.3f}）。\n"
+                    f"共振信号：{'；'.join(reasons)}。\n"
+                    f"ETF 存在做市滞后，可考虑趁回落尚未完全传导前先小批做 T 锁利防守。"
+                ),
+                level="timeSensitive",
+            )
+
     return signals
 
 
@@ -834,7 +902,7 @@ def format_sentinel_context_for_ai(snapshot: dict[str, Any]) -> str:
     if premises:
         compact_p = re.sub(r"\s+", " ", premises)[:220]
         lines.append(f"当前大局观前提：{compact_p}")
-    w_str = " ".join(f"{w.get('name', w.get('code'))}{w.get('chg_pct', 0):+.2f}%" for w in weights[:3])
+    w_str = " ".join(f"{w.get('name', w.get('code'))}{w.get('chg_pct', 0):+.2f}%" for w in weights[:4])
     idx_55_parts: list[str] = []
     if idx_m15.get("ma55"):
         tag = f"/{idx_m15['signal_label']}" if idx_m15.get("signal_label") else ""
@@ -894,6 +962,57 @@ def _update_intraday_samples(
                 break
 
     return pct_5m, rate_ratio_10m
+
+
+def _update_multi_samples(
+    s_state: dict[str, Any],
+    quotes: dict[str, dict[str, Any]],
+    codes: list[str],
+    now_ts: float,
+    today_str: str,
+) -> dict[str, dict[str, float | None]]:
+    """为多只权重股与风向标记录分时价格，计算 5 分钟涨跌幅(pct_5m)与近10分钟高点回撤(dd_5m)。"""
+    if s_state.get("multi_samples_date") != today_str:
+        s_state["multi_samples_date"] = today_str
+        s_state["multi_samples"] = {}
+    store = s_state.setdefault("multi_samples", {})
+    if not isinstance(store, dict):
+        store = {}
+        s_state["multi_samples"] = store
+
+    out: dict[str, dict[str, float | None]] = {}
+    for code in codes:
+        q = quotes.get(code)
+        if not q:
+            continue
+        try:
+            wp = float(q.get("price") or 0)
+        except (TypeError, ValueError):
+            wp = 0.0
+        if wp <= 0:
+            continue
+
+        arr = store.setdefault(code, [])
+        if not isinstance(arr, list):
+            arr = []
+            store[code] = arr
+        if not arr or (now_ts - float(arr[-1][0])) >= 45:
+            arr.append([round(now_ts, 1), wp])
+            if len(arr) > 16:
+                del arr[:-16]
+
+        pct_5m: float | None = None
+        peak_10m = wp
+        for ts_s, p_s in arr:
+            age = now_ts - float(ts_s)
+            pv = float(p_s)
+            if 0 <= age <= 600 and pv > peak_10m:
+                peak_10m = pv
+            if pct_5m is None and 180 <= age <= 420 and pv > 0:
+                pct_5m = round((wp - pv) / pv * 100.0, 2)
+        dd_5m = round((wp - peak_10m) / peak_10m * 100.0, 2) if peak_10m > 0 else 0.0
+        out[code] = {"pct_5m": pct_5m, "dd_5m": dd_5m}
+    return out
 
 
 def check_sentinel_once(
@@ -1036,14 +1155,27 @@ def check_sentinel_once(
     )
 
     kc50_q = dict(quotes.get("sh000688") or {})
+    multi_mom = _update_multi_samples(s_state, quotes, weight_codes + ([gauge_code] if gauge_code else []), cur_ts, today_str)
     gauge_q = dict(quotes.get(gauge_code) or {})
     if gauge_q:
         gauge_q["est_amount_yi"] = estimate_full_day_amount(float(gauge_q.get("amount_yi") or 0), now_bj)
         gh = float(gauge_q.get("high") or 0)
         gp = float(gauge_q.get("price") or 0)
         gauge_q["pullback_from_high_pct"] = round(((gh - gp) / gh * 100.0) if gh > 0 else 0.0, 2)
+        gauge_q["pct_5m"] = (multi_mom.get(gauge_code) or {}).get("pct_5m")
 
-    weights_out = [dict(quotes[c]) for c in weight_codes if c in quotes]
+    weights_out: list[dict[str, Any]] = []
+    for c in weight_codes:
+        if c not in quotes:
+            continue
+        wq = dict(quotes[c])
+        wh = float(wq.get("high") or 0)
+        wp = float(wq.get("price") or 0)
+        wq["pullback_from_high_pct"] = round(((wh - wp) / wh * 100.0) if wh > 0 else 0.0, 2)
+        wm = multi_mom.get(c) or {}
+        wq["pct_5m"] = wm.get("pct_5m")
+        wq["dd_5m"] = wm.get("dd_5m")
+        weights_out.append(wq)
 
     # 持仓账本计算（主仓 + 辅助持仓）
     shares = max(0.0, float(s_cfg.get("position_shares", 0) or 0))
@@ -1146,7 +1278,7 @@ def check_sentinel_once(
         ai_alert_on = bool(s_cfg.get("enable_ai_alert_brief", True)) and bool(
             str((cfg.get("ai") or {}).get("api_key", "")).strip()
         )
-        ai_alert_keys = {"stop_loss_breach", "low_buy_zone", "high_sell_zone", "volume_fade", "surge_5m", "gauge_pullback"}
+        ai_alert_keys = {"stop_loss_breach", "low_buy_zone", "high_sell_zone", "volume_fade", "surge_5m", "gauge_pullback", "dive_warn_divergence"}
         alang_brief_posts: list[dict[str, Any]] | None = None
         for sig in triggered:
             sk = str(sig.get("key") or "")

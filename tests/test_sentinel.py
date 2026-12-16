@@ -516,6 +516,52 @@ class TestSentinel(unittest.TestCase):
                 sentinel.check_sentinel_once(cfg, state2, snap_path, logger, now_ts=now_bj.timestamp(), force=True, notify_fn=fake_notify)
             self.assertTrue(any("高抛区" in m[0] for m in sent_msgs))
 
+    def test_dive_warning_weight_divergence_and_cooldown(self) -> None:
+        s_cfg = sentinel.default_sentinel_config()
+        self.assertIn("sh688072", s_cfg["weight_codes"])
+        s_state: dict = {}
+        t0 = _bj(2026, 12, 16, 13, 19)
+
+        # 1) 权重未拐头 -> 不误报
+        snap_flat = {
+            "symbol": {"name": "科创半导体ETF华夏", "price": 0.830, "prev_close": 0.818, "high": 0.843, "chg_pct": 1.47, "est_amount_yi": 160.0, "pct_5m": 0.12, "rate_ratio_10m": 0.65},
+            "technicals": {"ma13": 0.805, "ma60": 0.785, "boll_lower": 0.76, "boll_upper": 0.840},
+            "ma55": {"symbol": {"m15": {"ma55": 0.809, "vol_ratio": 0.62}}},
+            "index": {"price": 3633.0, "chg_pct": 0.1, "consec_above_days": 0},
+            "gauge": {"name": "中际旭创", "price": 448.0, "prev_close": 418.0, "high": 450.5, "chg_pct": 7.18, "est_amount_yi": 240.0, "pct_5m": 1.20},
+            "weights": [
+                {"name": "中微公司", "pct_5m": 0.10, "dd_5m": -0.05, "pullback_from_high_pct": 0.8},
+                {"name": "拓荆科技", "pct_5m": -0.10, "dd_5m": -0.15, "pullback_from_high_pct": 0.9},
+            ],
+        }
+        sigs_flat = sentinel.evaluate_sentinel_signals(s_cfg, snap_flat, s_state, t0)
+        self.assertNotIn("dive_warn_divergence", {s["key"] for s in sigs_flat})
+
+        # 2) 还原 13:19 跳水前现场：588170 卡在 0.830 缩量滞后，权重先砸 + 大光 5m 爆拉抽血 -> 触发 timeSensitive
+        snap_dive = {
+            "symbol": {"name": "科创半导体ETF华夏", "price": 0.830, "prev_close": 0.818, "high": 0.843, "chg_pct": 1.47, "est_amount_yi": 160.0, "pct_5m": 0.0, "rate_ratio_10m": 0.62},
+            "technicals": {"ma13": 0.805, "ma60": 0.785, "boll_lower": 0.76, "boll_upper": 0.840},
+            "ma55": {"symbol": {"m15": {"ma55": 0.809, "vol_ratio": 0.62}}},
+            "index": {"price": 3633.0, "chg_pct": 0.1, "consec_above_days": 0},
+            "gauge": {"name": "中际旭创", "price": 448.97, "prev_close": 418.0, "high": 450.5, "chg_pct": 7.41, "est_amount_yi": 245.0, "pct_5m": 1.35},
+            "weights": [
+                {"name": "中微公司", "pct_5m": -0.48, "dd_5m": -0.55, "pullback_from_high_pct": 1.7},
+                {"name": "北方华创", "pct_5m": -0.36, "dd_5m": -0.45, "pullback_from_high_pct": 2.4},
+                {"name": "拓荆科技", "pct_5m": -0.62, "dd_5m": -0.78, "pullback_from_high_pct": 3.5},
+            ],
+        }
+        sigs_dive = sentinel.evaluate_sentinel_signals(s_cfg, snap_dive, s_state, t0)
+        dive_hits = [s for s in sigs_dive if s["key"] == "dive_warn_divergence"]
+        self.assertEqual(len(dive_hits), 1)
+        self.assertEqual(dive_hits[0]["level"], "timeSensitive")
+        self.assertIn("防跳水·权重背离", dive_hits[0]["title"])
+        self.assertIn("拓荆科技", dive_hits[0]["body"])
+        self.assertIn("抽血", dive_hits[0]["body"])
+
+        # 3) 45 分钟冷却期内不重复触发
+        sigs_cd = sentinel.evaluate_sentinel_signals(s_cfg, snap_dive, s_state, _bj(2026, 12, 16, 13, 30))
+        self.assertNotIn("dive_warn_divergence", {s["key"] for s in sigs_cd})
+
 
 if __name__ == "__main__":
     unittest.main()
