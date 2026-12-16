@@ -1336,7 +1336,7 @@ def build_nightly_review_prompt(
         "「放量做半导体、缩量做题材」；重视 15m/60m 55线与时间归一化量能共振；"
         "严守核心大前提的证伪与失效边界，绝不刻舟求剑或情绪化追高割肉。\n\n"
         "请基于今日收盘技术面、个人完整持仓与现金、核心大局观前提、以及阿狼近几天发言演变，"
-        "生成一份总字数约 850~1200 字、结构紧凑、可直接指导明日挂单的中文纯文本剧本，严格按以下 4 段输出（勿用多余 Markdown 装饰）：\n"
+        "直接抓核心要点精炼思考后输出，总字数控制在 850~1200 字、结构紧凑、可直接指导明日挂单，严格按以下 4 段输出（勿用多余 Markdown 装饰）：\n"
         "【一、今日盘面与阿狼近" + str(days) + "日主线演变】\n"
         "用 2~3 句说清阿狼近几日核心逻辑变化与今日盘面量价定性（含上证 3700 与中际旭创风向标意义）。\n"
         "【二、当前持仓体检与风险敞口】\n"
@@ -1468,8 +1468,8 @@ def generate_nightly_review(
     if fallback_model and fallback_model not in candidates:
         candidates.append(fallback_model)
 
-    timeout_sec = max(90, int(ai_cfg.get("timeout_sec", 45) or 45))
-    max_tokens = max(6144, int(ai_cfg.get("max_tokens", 4096) or 4096))
+    timeout_sec = max(150, int(ai_cfg.get("timeout_sec", 45) or 45))
+    max_tokens = max(16384, int(ai_cfg.get("max_tokens", 4096) or 4096))
     ref_now = now_bj or datetime.now(BEIJING_TZ)
 
     messages = build_nightly_review_prompt(
@@ -1488,7 +1488,8 @@ def generate_nightly_review(
 
     content = ""
     used_model = ""
-    for model_name in candidates:
+    for idx, model_name in enumerate(candidates):
+        has_fallback = idx < len(candidates) - 1
         payload = {
             "model": model_name,
             "messages": messages,
@@ -1510,11 +1511,15 @@ def generate_nightly_review(
                 raise ValueError("AI 接口未返回 choices 内容")
             msg = choices[0].get("message") or {}
             txt = str(msg.get("content", "")).strip()
+            finish_reason = choices[0].get("finish_reason")
+            usage_details = (resp_obj.get("usage") or {}).get("completion_tokens_details") or {}
             if not txt:
-                finish_reason = choices[0].get("finish_reason")
-                usage_details = (resp_obj.get("usage") or {}).get("completion_tokens_details") or {}
                 raise ValueError(
                     f"AI 返回正文为空 (finish_reason={finish_reason}, reasoning_tokens={usage_details.get('reasoning_tokens')})"
+                )
+            if finish_reason == "length" and has_fallback:
+                raise ValueError(
+                    f"AI 输出触发 max_tokens 截断 (len={len(txt)}, reasoning_tokens={usage_details.get('reasoning_tokens')})，自动切换备用模型"
                 )
             content = txt
             used_model = model_name

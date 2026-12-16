@@ -348,11 +348,21 @@ class TestSentinel(unittest.TestCase):
             def read(self):
                 return json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": "【一、今日盘面与阿狼近5日主线演变】\n测试剧本正文"}}]}).encode("utf-8")
 
+        class _LenResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return json.dumps({"choices": [{"finish_reason": "length", "message": {"content": "【一、半截截断正文"}}]}).encode("utf-8")
+
         def fake_urlopen(req, timeout=30):
             body = json.loads(req.data.decode("utf-8"))
             called_models.append(body["model"])
             if body["model"] == "deepseek-v4-pro":
-                raise TimeoutError("pro timeout")
+                return _LenResp()
             return _OkResp()
 
         with tempfile.TemporaryDirectory() as td:
