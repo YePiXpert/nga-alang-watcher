@@ -6,8 +6,10 @@ NGA -阿狼- 发言高频监控 VPS 轻量网页管理后台（纯 Python 3 标�
 1. 适配 Linux VPS（Ubuntu / Debian / CentOS）与 Windows，支持手机/电脑浏览器随时访问；
 2. 内置密码登录保护 + HttpOnly Session Cookie + 登录防爆破限速；
 3. 支持在网页随时修改 NGA UID / CID、帖子 TID、作者 UID、轮询频率与 6 大手机推送渠道；
-4. 支持服务启动后自动开启高频监控（VPS 重启不掉线）、手动立即抓一次、预览最新 3 条、测试推送；
-5. 实时发言流（按盘面/闲聊筛选、点击直达原楼）、实时日志查看、一键下载完整 Markdown 存档。
+4. 支持服务启动后自动开启高频监控（VPS 重启不掉线）、手动立即抓一次、预览最新 5 条、测试推送；
+5. 发言流、盘面哨兵、全楼观察、运行日志与完整 Markdown 存档下载。
+
+网页本体在 ``server/static``（由 ``server/web_static.py`` 载入），本模块只提供接口与监控调度。
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import datetime
+import gzip
 import hmac
 from http import cookies as http_cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,9 +35,10 @@ import threading
 import time
 from typing import Any
 from urllib import parse as urllib_parse
+import zlib
 
-from core import event_bus, sync_schema
-from server import security as server_security
+from core import ai_text, event_bus, market_view, sync_schema
+from server import security as server_security, web_static
 import watcher
 import sentinel
 import screener
@@ -59,6 +63,19 @@ class RingLogHandler(logging.Handler):
     def snapshot(self) -> list[dict[str, str]]:
         with self._lock:
             return list(self._lines)
+
+
+def _with_blocks(doc: dict[str, Any], text_key: str = "content") -> dict[str, Any]:
+    """给 AI 文档附上排版用的分块；原文保持不变，便于复制与兼容旧客户端。"""
+    out = dict(doc)
+    if out.get(text_key):
+        out["blocks"] = ai_text.parse_ai_blocks(out[text_key])
+    return out
+
+
+def _fingerprint(*parts: Any) -> str:
+    """内容指纹：前端据此判断某块数据是否需要重新拉取。"""
+    return f"{zlib.crc32(repr(parts).encode('utf-8')):08x}"
 
 
 class MonitorManager:
@@ -299,6 +316,10 @@ class MonitorManager:
         with self._lock:
             self._sessions.pop(token, None)
 
+    def get_recent_posts(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(p) for p in self.recent_posts]
+
     def get_public_status(self) -> dict[str, Any]:
         with self._lock:
             now = time.time()
@@ -395,6 +416,15 @@ class MonitorManager:
             }
 
     def update_config(self, payload: dict[str, Any]) -> tuple[bool, str]:
+        with self._lock:
+            backup = json.loads(json.dumps(self.cfg))
+            ok, msg = self._update_config_locked(payload)
+            if not ok:
+                # 任何一项校验失败都整体回滚，避免「提示保存失败、实际已改了一半」
+                self.cfg = backup
+            return ok, msg
+
+    def _update_config_locked(self, payload: dict[str, Any]) -> tuple[bool, str]:
         with self._lock:
             cur_poll = dict(self.cfg.get("polling", {}))
             try:
@@ -646,7 +676,7 @@ class MonitorManager:
             if self.is_running:
                 return True, "监控已在运行中"
             if not watcher.is_cookie_configured(str(self.cfg.get("nga_cookie", ""))):
-                return False, "尚未填写有效的 NGA UID 和 CID，请先在“账号配置”页保存。"
+                return False, "尚未填写有效的 NGA UID 和 CID，请先在「设置 → 监控账号」保存。"
             prev_thread = self._thread
         if prev_thread is not None and prev_thread.is_alive() and prev_thread is not threading.current_thread():
             self._stop_event.set()
@@ -758,7 +788,7 @@ class MonitorManager:
         url = f"https://bbs.nga.cn/read.php?tid={tid}&authorid={author_id}"
         channels = watcher.send_notifications(title, body, url, notify_cfg, self.logger)
         if not channels:
-            return False, "未启用任何手机推送渠道，请先在“手机推送”页填写 Bark/飞书/钉钉/企微/PushPlus/Server酱 并保存。"
+            return False, "未启用任何手机推送渠道，请先在「设置 → 推送渠道」填写 Bark/飞书/钉钉/企微/PushPlus/Server酱 并保存。"
         return True, f"已向以下渠道发送测试消息：{', '.join(channels)}"
 
     def get_crowd_payload(self) -> dict[str, Any]:
@@ -783,7 +813,7 @@ class MonitorManager:
                 "primary_author_id": primary_id,
                 "enabled": bool(crowd_cfg.get("enabled", True)),
                 "ai_enabled": bool(ai_cfg.get("enabled") and str(ai_cfg.get("api_key", "")).strip()),
-                "ai_summary": dict(self.latest_ai_summary),
+                "ai_summary": _with_blocks(self.latest_ai_summary),
             }
 
     def run_ai_crowd_summary(self, push: bool = False) -> tuple[bool, str, dict[str, Any]]:
@@ -794,7 +824,7 @@ class MonitorManager:
                 cfg_snap = json.loads(json.dumps(self.cfg))
                 ai_cfg = cfg_snap.get("ai") or {}
                 if not str(ai_cfg.get("api_key", "")).strip():
-                    return False, "请先在「账号与监控策略 → AI 情绪与干货总结」填入 API Key 并保存。", {}
+                    return False, "请先在「设置 → AI 接口」填入 API Key 并保存。", {}
                 crowd_snap = list(self.crowd_posts)
                 primary_snap = list(self.recent_posts)
                 sentinel_snap = dict(self.sentinel_snapshot)
@@ -806,7 +836,7 @@ class MonitorManager:
                         crowd_snap = list(self.crowd_posts)
 
             if not crowd_snap:
-                return False, "暂无全楼发言缓存，请先点“立即刷新全楼”。", {}
+                return False, "暂无全楼发言缓存，请先在「全楼」页点「刷新」。", {}
 
             if not sentinel_snap:
                 try:
@@ -928,11 +958,92 @@ class MonitorManager:
             return {
                 "config": self.get_sentinel_config(),
                 "snapshot": dict(self.sentinel_snapshot),
-                "ai_summary": dict(self.latest_ai_summary),
-                "nightly_review": dict(self.latest_nightly_review),
+                "key_levels": market_view.build_key_levels(self.sentinel_snapshot),
+                "position_gauge": market_view.build_position_gauge(self.sentinel_snapshot),
+                "ai_summary": _with_blocks(self.latest_ai_summary),
+                "nightly_review": _with_blocks(self.latest_nightly_review),
                 "screener": dict(self.latest_screen),
                 "screener_config": self.get_screener_config(),
             }
+
+    def get_revs(self) -> dict[str, str]:
+        """各数据块的内容指纹：前端只在指纹变化时才拉取对应的大包。"""
+        with self._lock:
+            snap = self.sentinel_snapshot or {}
+            ai_at = self.latest_ai_summary.get("generated_at")
+            return {
+                "posts": _fingerprint(
+                    [
+                        (p.get("pid"), p.get("timestamp"), p.get("is_edited"), p.get("is_preview"), len(str(p.get("body_text") or "")))
+                        for p in self.recent_posts
+                    ]
+                ),
+                "crowd": _fingerprint(
+                    [(p.get("pid"), p.get("score")) for p in self.crowd_posts],
+                    self.crowd_summary.get("updated_at"),
+                    ai_at,
+                    self.cfg.get("crowd") or {},
+                ),
+                "sentinel": _fingerprint(
+                    snap.get("updated_at"),
+                    len(snap.get("alerts_today") or []),
+                    snap.get("position"),
+                    snap.get("targets"),
+                    ai_at,
+                    self.latest_nightly_review.get("generated_at"),
+                    self.latest_screen.get("generated_at"),
+                    self.get_sentinel_config(),
+                    self.get_screener_config(),
+                ),
+                "config": _fingerprint(self.get_editable_config()),
+            }
+
+    def get_pulse(self) -> dict[str, Any]:
+        """网页轮询用的轻量心跳：运行状态、顶部行情条与各数据块指纹。
+
+        避免每隔几秒重复下载并重绘整页。
+        """
+        with self._lock:
+            newest = next((p for p in self.recent_posts if not p.get("is_preview")), {})
+            return {
+                "ok": True,
+                "status": self.get_public_status(),
+                "revs": self.get_revs(),
+                "latest_post": {"pid": int(newest.get("pid") or 0), "timestamp": int(newest.get("timestamp") or 0)},
+                "ticker": self._build_ticker_locked(),
+            }
+
+    def _build_ticker_locked(self) -> dict[str, Any]:
+        snap = self.sentinel_snapshot or {}
+        sym = snap.get("symbol") or {}
+        idx = snap.get("index") or {}
+        gauge = snap.get("gauge") or {}
+        mv = snap.get("market_volume") or {}
+        reg = snap.get("regime") or {}
+
+        def _quote(q: dict[str, Any], short: bool = False) -> dict[str, Any] | None:
+            if not q.get("price"):
+                return None
+            code = str(q.get("code") or "")
+            row = {
+                "name": str(q.get("name") or q.get("short_code") or code),
+                "price": q.get("price"),
+                "digits": market_view.price_digits(code),
+                "chg_pct": q.get("chg_pct"),
+            }
+            if short and q.get("short_code"):
+                row["short"] = str(q["short_code"])  # 窄屏用代码代替长名字
+            return row
+
+        return {
+            "updated_at": str(snap.get("updated_at") or ""),
+            "symbol": _quote(sym, short=True),
+            "index": _quote(idx),
+            "gauge": _quote(gauge),
+            "volume": {"total_yi": mv.get("total_amount_yi"), "delta_pct": mv.get("delta_pct")} if mv.get("total_amount_yi") else None,
+            "regime": {"state": reg.get("effective_state"), "label": reg.get("state_label")} if reg.get("effective_state") else None,
+            "alert": market_view.build_level_alert(snap),
+        }
 
     def _apply_sentinel_fields(self, sent_in: dict[str, Any]) -> tuple[bool, str]:
         cur = self.cfg.setdefault("sentinel", sentinel.default_sentinel_config())
@@ -1288,10 +1399,18 @@ class MonitorManager:
             scr = dict(self.latest_screen)
             nightly = dict(self.latest_nightly_review)
             cur_rev = int(s_cfg.get("sync_revision", 0) or 0)
+            snap = dict(self.sentinel_snapshot)
         return {
             "ok": True,
             "state_revision": cur_rev,
             "brief": brief,
+            "market": {
+                "key_levels": market_view.build_key_levels(snap),
+                "position_gauge": market_view.build_position_gauge(snap),
+                "alert": market_view.build_level_alert(snap),
+                "position": dict(snap.get("position") or {}),
+                "quotes": [q for q in (snap.get("index"), snap.get("kc50"), snap.get("gauge"), *(snap.get("weights") or [])) if q],
+            },
             "events": events,
             "alang_posts": posts,
             "crowd_posts": crowd_out,
@@ -1315,8 +1434,10 @@ class MonitorManager:
             return False, "无效的哨兵配置请求体。", {}
         with self._lock:
             before_dig = sync_schema.canonical_digest(sync_schema.sentinel_cfg_to_sync_state(self.get_sentinel_config()))
+            backup = json.loads(json.dumps(self.cfg))
             ok, err = self._apply_sentinel_fields(payload)
             if not ok:
+                self.cfg = backup
                 return False, err, {}
             after_dig = sync_schema.canonical_digest(sync_schema.sentinel_cfg_to_sync_state(self.get_sentinel_config()))
             if after_dig != before_dig:
@@ -1338,7 +1459,7 @@ class MonitorManager:
                 cfg_snap = json.loads(json.dumps(self.cfg))
                 ai_cfg = cfg_snap.get("ai") or {}
                 if not str(ai_cfg.get("api_key", "")).strip():
-                    return False, "请先在「账号与监控策略 → AI 情绪与干货总结」填入 API Key 并保存。", {}
+                    return False, "请先在「设置 → AI 接口」填入 API Key 并保存。", {}
                 state_work = json.loads(json.dumps(self.state))
                 snap_cur = dict(self.sentinel_snapshot)
                 recent_posts_path = self.logs_dir / "recent_posts.jsonl"
@@ -1382,7 +1503,7 @@ class MonitorManager:
             cfg_snap = json.loads(json.dumps(self.cfg))
             ai_cfg = cfg_snap.get("ai") or {}
             if not str(ai_cfg.get("api_key", "")).strip():
-                return False, "请先在「账号与监控策略 → AI 情绪与干货总结」填入 API Key 并保存。", {}
+                return False, "请先在「设置 → AI 接口」填入 API Key 并保存。", {}
             state_work = json.loads(json.dumps(self.state))
             snap_cur = dict(self.sentinel_snapshot)
             crowd_snap = list(self.crowd_posts)[:40]
@@ -1419,7 +1540,7 @@ class MonitorManager:
         )
         if reply is None:
             return False, "AI 参谋暂时未响应，请检查 API Key / 模型名或稍后重试。", {}
-        return True, f"AI 参谋已回复（{reply['model']}）", reply
+        return True, f"AI 参谋已回复（{reply['model']}）", _with_blocks(reply, "answer")
 
     def run_screener_now(self, push: bool = False, date_str: str = "") -> tuple[bool, str, dict[str, Any]]:
         if not self._screener_lock.acquire(blocking=False):
@@ -1651,1596 +1772,10 @@ class MonitorManager:
             self._wake_event.wait(timeout=sleep_sec)
 
 
-HTML_PAGE = r"""<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>NGA -阿狼- 高频监控后台</title>
-<style>
-  :root {
-    --bg: #0f172a;
-    --card: #1e293b;
-    --card-2: #0b1220;
-    --border: #334155;
-    --text: #f1f5f9;
-    --muted: #94a3b8;
-    --green: #10b981;
-    --blue: #3b82f6;
-    --red: #ef4444;
-    --amber: #f59e0b;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
-    background: var(--bg);
-    color: var(--text);
-    line-height: 1.5;
-  }
-  .wrap { max-width: 980px; margin: 0 auto; padding: 16px; }
-  .card {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 16px;
-    margin-bottom: 14px;
-  }
-  .topbar {
-    display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
-  }
-  .brand { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
-  .pill {
-    font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px;
-    background: #334155; color: #e2e8f0;
-  }
-  .pill.trading { background: #065f46; color: #a7f3d0; }
-  .pill.burst { background: #92400e; color: #fde68a; }
-  .pill.off_hours { background: #1e3a8a; color: #bfdbfe; }
-  .pill.paused { background: #9a3412; color: #fed7aa; }
-  .meta-row { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; color: var(--muted); margin-top: 8px; }
-  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-  button {
-    border: 1px solid var(--border);
-    background: #334155;
-    color: var(--text);
-    padding: 8px 14px;
-    border-radius: 8px;
-    font-size: 13px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-  button:hover { filter: brightness(1.12); }
-  button.primary { background: var(--green); border-color: var(--green); color: #022c22; }
-  button.danger { background: var(--red); border-color: var(--red); color: #fff; }
-  button.blue { background: var(--blue); border-color: var(--blue); color: #fff; }
-  .tabs { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
-  .tab-btn { background: transparent; border: 1px solid var(--border); color: var(--muted); }
-  .tab-btn.active { background: var(--blue); border-color: var(--blue); color: #fff; }
-  .panel { display: none; }
-  .panel.active { display: block; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
-  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
-  input[type="text"], input[type="password"], input[type="number"] {
-    width: 100%;
-    padding: 9px 11px;
-    border-radius: 8px;
-    border: 1px solid var(--border);
-    background: var(--card-2);
-    color: var(--text);
-    font-size: 14px;
-  }
-  .inline-input { display: flex; gap: 6px; }
-  .check-row { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 12px; font-size: 14px; }
-  .check-row label { display: flex; align-items: center; gap: 6px; color: var(--text); font-size: 14px; margin: 0; cursor: pointer; }
-  .post {
-    background: var(--card-2);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 12px 14px;
-    margin-bottom: 10px;
-  }
-  .post-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 13px; }
-  .badge { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 5px; }
-  .badge.market { background: #dc2626; color: #fff; }
-  .badge.chat { background: #475569; color: #e2e8f0; }
-  .badge.urgent { background: #d97706; color: #fff; }
-  .badge.edited { background: #7c3aed; color: #fff; }
-  .badge.watch { background: #2563eb; color: #fff; }
-  .badge.hot { background: #b45309; color: #fef3c7; }
-  .crowd-summary {
-    background: var(--card-2);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 12px 14px;
-    margin-bottom: 12px;
-  }
-  .chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; align-items: center; }
-  .chip {
-    font-size: 12px; padding: 3px 9px; border-radius: 999px;
-    background: #1e293b; border: 1px solid var(--border); color: #cbd5e1;
-    cursor: pointer; user-select: none;
-  }
-  .chip:hover { border-color: var(--blue); color: #fff; }
-  .chip.watch-chip { background: rgba(37, 99, 235, 0.18); border-color: #3b82f6; color: #bfdbfe; }
-  .sent-bar {
-    display: flex; height: 7px; border-radius: 999px; overflow: hidden;
-    background: #334155; margin-top: 6px; max-width: 340px;
-  }
-  .sent-bull { background: #ef4444; }
-  .sent-bear { background: #10b981; }
-  .ai-card {
-    background: linear-gradient(135deg, rgba(59, 130, 246, 0.12), rgba(16, 185, 129, 0.08));
-    border: 1px solid rgba(59, 130, 246, 0.42);
-    border-radius: 10px;
-    padding: 12px 14px;
-    margin-bottom: 12px;
-    display: none;
-  }
-  .ai-body { white-space: pre-wrap; font-size: 13px; color: #e2e8f0; margin-top: 6px; line-height: 1.6; }
-  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-top: 10px; }
-  .kpi-box { background: var(--card-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
-  .kpi-label { font-size: 11px; color: var(--muted); }
-  .kpi-val { font-size: 17px; font-weight: 700; margin-top: 2px; }
-  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
-  .up-color { color: #f87171; }
-  .dn-color { color: #34d399; }
-  .range-wrap { background: var(--card-2); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; margin-top: 12px; }
-  .range-track { position: relative; height: 10px; border-radius: 999px; background: #334155; margin: 14px 0 10px; }
-  .range-zone { position: absolute; top: 0; bottom: 0; border-radius: 999px; background: rgba(59, 130, 246, 0.35); border: 1px solid rgba(59, 130, 246, 0.7); }
-  .range-dot { position: absolute; top: -5px; width: 14px; height: 20px; border-radius: 4px; background: #f59e0b; border: 2px solid #fff; transform: translateX(-50%); }
-  .range-labels { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; color: #cbd5e1; justify-content: space-between; }
-  .alert-item { background: var(--card-2); border-left: 3px solid var(--amber); border-radius: 6px; padding: 8px 10px; margin-bottom: 8px; font-size: 13px; }
-  .btn-xs { padding: 3px 9px; font-size: 12px; border-radius: 6px; margin-left: auto; }
-  .sec-title { margin: 16px 0 8px; padding-top: 12px; border-top: 1px solid var(--border); font-size: 14px; color: #cbd5e1; font-weight: 700; }
-  .quote-pill {
-    margin-top: 8px;
-    padding: 5px 9px;
-    border-radius: 6px;
-    background: rgba(16, 185, 129, 0.10);
-    border: 1px solid rgba(16, 185, 129, 0.25);
-    color: #a7f3d0;
-    font-size: 12px;
-  }
-  .img-grid { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
-  .img-grid img {
-    max-width: 240px; max-height: 180px; border-radius: 8px;
-    border: 1px solid var(--border); object-fit: cover;
-  }
-  .quote {
-    border-left: 3px solid var(--blue);
-    background: rgba(59, 130, 246, 0.08);
-    padding: 6px 10px;
-    margin: 6px 0 8px;
-    border-radius: 0 6px 6px 0;
-    color: #cbd5e1;
-    font-size: 13px;
-    white-space: pre-wrap;
-  }
-  .body { white-space: pre-wrap; font-size: 14px; color: #f8fafc; }
-  .post-foot { margin-top: 8px; font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; }
-  a { color: #60a5fa; text-decoration: none; }
-  a:hover { text-decoration: underline; }
-  .log-box {
-    background: #020617;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 10px;
-    height: 420px;
-    overflow-y: auto;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: 12px;
-    white-space: pre-wrap;
-  }
-  .log-WARNING { color: #fbbf24; }
-  .log-ERROR { color: #f87171; }
-  .toast {
-    position: fixed; right: 16px; bottom: 16px;
-    background: #0f172a; border: 1px solid var(--blue); color: #fff;
-    padding: 10px 14px; border-radius: 8px; font-size: 13px;
-    box-shadow: 0 8px 24px rgba(0,0,0,0.45); display: none; z-index: 999;
-  }
-  .login-box { max-width: 380px; margin: 12vh auto; }
-  .hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
-  .err-banner {
-    background: rgba(239, 68, 68, 0.14); border: 1px solid #ef4444;
-    color: #fecaca; padding: 10px 12px; border-radius: 8px; font-size: 13px; margin-top: 10px; display: none;
-  }
-</style>
-</head>
-<body>
-<div class="wrap">
-  <!-- 登录界面 -->
-  <div id="loginView" class="card login-box" style="display:none;">
-    <h2 style="margin-top:0;">NGA -阿狼- 监控后台登录</h2>
-    <p class="hint">保护你的 NGA Cookie 与手机推送令牌，请输入后台访问密码。</p>
-    <label for="loginPw">访问密码</label>
-    <input id="loginPw" type="password" placeholder="输入 config.json 中的后台密码" onkeydown="if(event.key==='Enter') doLogin()" />
-    <div style="margin-top:12px;">
-      <button class="blue" style="width:100%;" onclick="doLogin()">登录后台</button>
-    </div>
-    <div id="loginErr" class="err-banner"></div>
-  </div>
-
-  <!-- 主管理后台 -->
-  <div id="appView" style="display:none;">
-    <div class="card">
-      <div class="topbar">
-        <div class="brand">
-          <span>NGA -阿狼- 高频监控</span>
-          <span id="statusPill" class="pill">加载中...</span>
-        </div>
-        <button onclick="doLogout()">退出登录</button>
-      </div>
-      <div class="meta-row">
-        <span id="metaCountdown">下次检查：--</span>
-        <span id="metaBaseline">当前基线 pid：--</span>
-        <span id="metaLastCheck">上次检查：--</span>
-        <span id="metaServerTime">北京时间：--</span>
-      </div>
-      <div id="errBanner" class="err-banner"></div>
-      <div class="actions">
-        <button id="btnToggle" class="primary" onclick="toggleMonitor()">▶ 启动高频监控</button>
-        <button onclick="checkNow()">⚡ 立即检查一次</button>
-        <button onclick="previewLatest()">👀 查看最新 5 条</button>
-        <button onclick="testNotify()">🔔 测试手机推送</button>
-        <button onclick="window.open('/api/archive/download', '_blank')">📥 下载 Markdown 存档</button>
-      </div>
-    </div>
-
-    <div class="tabs">
-      <button class="tab-btn active" onclick="switchTab('feed', this)">阿狼发言流</button>
-      <button class="tab-btn" onclick="switchTab('crowd', this)">👀 全楼观察</button>
-      <button class="tab-btn" onclick="switchTab('sentinel', this)">📈 盘面哨兵</button>
-      <button class="tab-btn" onclick="switchTab('account', this)">账号与监控策略</button>
-      <button class="tab-btn" onclick="switchTab('push', this)">手机推送渠道</button>
-      <button class="tab-btn" onclick="switchTab('logs', this)">实时运行日志</button>
-    </div>
-
-    <!-- Tab 1: 发言流 -->
-    <div id="panel-feed" class="panel active card">
-      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; flex-wrap:wrap; gap:8px;">
-        <div style="display:flex; gap:8px;">
-          <button id="fltAll" class="blue" onclick="setFilter('all')">全部发言</button>
-          <button id="fltMarket" onclick="setFilter('market')">只看 [盘面]</button>
-        </div>
-        <span class="hint">页面每 8 秒自动同步一次最新状态与发言</span>
-      </div>
-      <div id="feedList"><p class="hint">暂无捕获记录，点击上方“查看最新 5 条”可立即预览验证。</p></div>
-    </div>
-
-    <!-- Tab 1.5: 全楼观察 -->
-    <div id="panel-crowd" class="panel card">
-      <div id="crowdSummaryBox" class="crowd-summary">
-        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-          <div>
-            <strong>全楼情绪与热议温度</strong>
-            <span id="crowdMeta" class="hint" style="margin-left:8px;">加载中...</span>
-          </div>
-          <div style="display:flex; gap:6px; flex-wrap:wrap;">
-            <button onclick="runAiSummary(false)">🤖 AI 解读全楼</button>
-            <button onclick="runAiSummary(true)">📤 AI 总结推手机</button>
-            <button class="blue" onclick="refreshCrowdNow()">🔄 立即刷新全楼</button>
-          </div>
-        </div>
-        <div id="crowdSentRow" class="hint" style="margin-top:6px;">暂无统计，点击右侧“立即刷新全楼”即可抓取最新楼友讨论。</div>
-        <div class="sent-bar"><div id="sentBullBar" class="sent-bull" style="width:50%;"></div><div id="sentBearBar" class="sent-bear" style="width:50%;"></div></div>
-        <div id="crowdTopics" class="chip-row"></div>
-        <div id="crowdWatchBar" class="chip-row"></div>
-      </div>
-
-      <div id="aiSummaryCard" class="ai-card">
-        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-          <strong>🤖 AI 全楼盘面与情绪解读</strong>
-          <span id="aiSummaryMeta" class="hint" style="margin:0;"></span>
-        </div>
-        <div id="aiSummaryBody" class="ai-body"></div>
-      </div>
-
-      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; flex-wrap:wrap; gap:8px;">
-        <div style="display:flex; gap:6px; flex-wrap:wrap;">
-          <button id="cfltAll" class="blue" onclick="setCrowdFilter('all')">全部楼友</button>
-          <button id="cfltHot" onclick="setCrowdFilter('hot')">🔥 高赞</button>
-          <button id="cfltWatch" onclick="setCrowdFilter('watch')">👀 副观察名单</button>
-          <button id="cfltLong" onclick="setCrowdFilter('long')">📝 长文/带图干货</button>
-        </div>
-        <input id="crowdSearch" type="text" placeholder="按关键词/昵称筛选，如 170、化工、安集..." style="max-width:260px; padding:6px 10px; font-size:13px;" oninput="renderCrowd()" />
-      </div>
-      <div id="crowdList"><p class="hint">暂无全楼缓存，后台每 90 秒自动抓取或点击上方“立即刷新全楼”。</p></div>
-    </div>
-
-    <!-- Tab 1.8: 盘面哨兵 -->
-    <div id="panel-sentinel" class="panel card">
-      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-        <div>
-          <strong>📈 盘面策略哨兵（均线 / BOLL / 3700 / 大光风向标）</strong>
-          <span id="sentUpdated" class="hint" style="margin-left:8px;">等待首次扫描</span>
-        </div>
-        <div style="display:flex; gap:6px; flex-wrap:wrap;">
-          <button class="blue" onclick="refreshSentinelNow()">🔄 立即扫描盘面</button>
-          <button onclick="runAiSummary(false)">🤖 AI 融合参谋</button>
-          <button onclick="runAiSummary(true)">📤 融合参谋推手机</button>
-          <button class="primary" onclick="runNightlyReview(false)">🌙 生成今晚复盘剧本</button>
-          <button onclick="runNightlyReview(true)">📤 复盘推手机</button>
-          <button onclick="runScreenerNow(false)">🎯 跑双跌停筛选</button>
-          <button onclick="runScreenerNow(true)">📤 筛选推手机</button>
-        </div>
-      </div>
-
-      <div id="sentEcoBar" class="hint" style="margin-top:8px;"></div>
-      <div id="sentKpis" class="kpi-grid">
-        <div class="kpi-box"><div class="kpi-label">主标的</div><div class="kpi-val">--</div></div>
-      </div>
-
-      <div class="range-wrap">
-        <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; font-size:13px;">
-          <strong>箱体 & BOLL 位置标尺</strong>
-          <span id="sentRangeHint" class="hint" style="margin:0;">--</span>
-        </div>
-        <div class="range-track">
-          <div id="sentRangeBox" class="range-zone" style="left:15%; width:70%;"></div>
-          <div id="sentRangeDot" class="range-dot" style="left:50%;"></div>
-        </div>
-        <div id="sentTechLabels" class="range-labels"></div>
-      </div>
-
-      <div id="sentGauges" class="kpi-grid"></div>
-      <div id="sentStrategyGrid" class="kpi-grid" style="margin-top:10px;"></div>
-
-      <div class="ai-card" style="margin-top:12px;">
-        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-          <strong>💬 随时问盘面 AI 参谋（实时行情 + 5日阿狼 + 当前持仓）</strong>
-          <span id="sentAskMeta" class="hint" style="margin:0;"></span>
-        </div>
-        <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap;">
-          <input id="sentAskInput" type="text" placeholder="输入问题，例如：现在半导体算圣诞树吗，588170 和太辰光怎么操作？" style="flex:1; min-width:220px;" onkeydown="if(event.key==='Enter')askSentinelAi()" />
-          <button class="primary" onclick="askSentinelAi()">🚀 发送提问</button>
-        </div>
-        <div style="display:flex; gap:6px; margin-top:8px; flex-wrap:wrap;">
-          <button type="button" onclick="quickAskAi('现在算真突破还是圣诞树？')">📌 真突破还是圣诞树？</button>
-          <button type="button" onclick="quickAskAi('588170与太辰光现在该怎么动？')">📊 持仓怎么动？</button>
-          <button type="button" onclick="quickAskAi('结合阿狼最新发言点评当前盘面与风向标')">🐺 结合阿狼最新点评</button>
-        </div>
-        <div id="sentAskResp" class="ai-body" style="margin-top:8px;"></div>
-      </div>
-
-      <div id="sentAiCard" class="ai-card" style="margin-top:12px;">
-        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-          <strong>🤖 最新 AI 盘面+帖子融合参谋</strong>
-          <span id="sentAiMeta" class="hint" style="margin:0;"></span>
-        </div>
-        <div id="sentAiBody" class="ai-body"></div>
-      </div>
-
-      <div id="sentNightlyCard" class="ai-card" style="margin-top:12px; border-color:#818cf8; background:#0f172a;">
-        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-          <strong>🌙 盘后深度复盘 & 明日条件单剧本</strong>
-          <span id="sentNightlyMeta" class="hint" style="margin:0;"></span>
-        </div>
-        <div id="sentNightlyBody" class="ai-body"></div>
-      </div>
-
-      <div id="sentScreenerCard" class="ai-card" style="margin-top:12px; border-color:#34d399; background:#0f172a;">
-        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-          <strong>🎯 缩量双跌停 · 六条焚决（边缘打野模块·固定小仓 / 含近7日龙虎榜）</strong>
-          <span id="sentScreenerMeta" class="hint" style="margin:0;"></span>
-        </div>
-        <div id="sentScreenerBody" class="ai-body"></div>
-      </div>
-
-      <div class="sec-title">🔔 今日已触发盘面信号</div>
-      <div id="sentAlerts"><p class="hint">今日暂无触发记录（仅交易时段 09:32–14:58 自动检测并推送，同规则不重复刷屏）。</p></div>
-
-      <div class="sec-title">⚙️ 个人持仓与哨兵阈值（修改后立即生效）</div>
-      <div class="grid">
-        <div>
-          <label>主标的代码（如 sh588170）</label>
-          <input id="sCfgSymbol" type="text" placeholder="sh588170" />
-        </div>
-        <div>
-          <label>当前底仓份数</label>
-          <input id="sCfgShares" type="number" />
-        </div>
-        <div>
-          <label>摊薄成本价</label>
-          <input id="sCfgCost" type="number" step="0.0001" />
-        </div>
-        <div>
-          <label>可用现金（元）</label>
-          <input id="sCfgCash" type="number" step="0.01" />
-        </div>
-        <div>
-          <label>箱体下沿（低吸观察）</label>
-          <input id="sCfgBoxLow" type="number" step="0.001" />
-        </div>
-        <div>
-          <label>箱体上沿（高抛做T）</label>
-          <input id="sCfgBoxHigh" type="number" step="0.001" />
-        </div>
-        <div>
-          <label>破位止损红线</label>
-          <input id="sCfgStop" type="number" step="0.001" />
-        </div>
-        <div>
-          <label>上证 B 反确认线（默认 3700）</label>
-          <input id="sCfgBLevel" type="number" step="1" />
-        </div>
-        <div>
-          <label>上证下方防线（默认 3600）</label>
-          <input id="sCfgIdxSup" type="number" step="1" />
-        </div>
-        <div>
-          <label>风向标缩量线（亿，默认 135）</label>
-          <input id="sCfgGaugeShrink" type="number" step="1" />
-        </div>
-        <div>
-          <label>风向标回落警报（%，默认 3.0）</label>
-          <input id="sCfgGaugePb" type="number" step="0.1" />
-        </div>
-        <div>
-          <label>5 分钟急拉/急杀阈值（%，默认 1.5）</label>
-          <input id="sCfgSurge" type="number" step="0.1" />
-        </div>
-        <div>
-          <label>交易时段扫描间隔（秒，最低 20）</label>
-          <input id="sCfgInt" type="number" />
-        </div>
-        <div>
-          <label>每晚自动复盘时间（北京时间 HH:MM）</label>
-          <input id="sCfgNightlyTime" type="text" placeholder="20:30" />
-        </div>
-        <div>
-          <label>复盘回溯阿狼发言天数（天）</label>
-          <input id="sCfgNightlyDays" type="number" min="1" max="14" />
-        </div>
-        <div>
-          <label>晚间复盘模型（留空默认沿用 deepseek-flash）</label>
-          <input id="sCfgNightlyModel" type="text" placeholder="留空默认沿用 deepseek-flash" />
-        </div>
-        <div>
-          <label>双跌停筛选时间（工作日 HH:MM）</label>
-          <input id="sCfgScreenTime" type="text" placeholder="20:05" />
-        </div>
-      </div>
-      <div style="margin-top:10px;">
-        <label>辅助持仓（每行一条：代码,名称,股数,成本价，例如 sz300570,太辰光,100,131.2925）</label>
-        <textarea id="sCfgExtra" rows="2" placeholder="sz300570,太辰光,100,131.2925"></textarea>
-      </div>
-      <div style="margin-top:10px;">
-        <label>当前核心大局观与前提（含失效条件，同时注入盘中与晚间复盘 Prompt）</label>
-        <textarea id="sCfgPremises" rows="4" placeholder="例如：放量做半导体、缩量做题材；外围大跌且海外链未出大红K时狗队护科创50..."></textarea>
-      </div>
-      <div class="check-row">
-        <label><input id="sCfgEnabled" type="checkbox" /> 开启盘面策略哨兵</label>
-        <label><input id="sCfgFade" type="checkbox" /> 检测急跌后“放转缩”</label>
-        <label><input id="sCfgMa55" type="checkbox" /> 开启 15m/60m MA20·55·233 提醒</label>
-        <label><input id="sCfgTWindow" type="checkbox" /> 开启黄白线做T禁买红线/低开缺口卖点</label>
-        <label><input id="sCfgProfitGuard" type="checkbox" /> 开启盈利单 5 日线利润保护</label>
-        <label><input id="sCfgDive" type="checkbox" /> 开启“防跳水·权重背离”预警</label>
-        <label><input id="sCfgAiAlert" type="checkbox" /> 触发盘面告警自动附带 AI 研判</label>
-        <label><input id="sCfgPush" type="checkbox" /> 盘中信号推手机</label>
-        <label><input id="sCfgNightlyEnabled" type="checkbox" /> 工作日每晚自动复盘</label>
-        <label><input id="sCfgNightlyPush" type="checkbox" /> 晚间复盘完成推手机</label>
-        <label><input id="sCfgScreenEnabled" type="checkbox" /> 开启每日双跌停筛选</label>
-        <label><input id="sCfgScreenPush" type="checkbox" /> 双跌停筛选推手机</label>
-      </div>
-      <div class="actions">
-        <button class="primary" onclick="saveSentinelConfig()">💾 保存哨兵参数</button>
-      </div>
-    </div>
-
-    <!-- Tab 2: 账号与监控设置 -->
-    <div id="panel-account" class="panel card">
-      <div class="grid">
-        <div>
-          <label>NGA 账号 UID（ngaPassportUid）</label>
-          <input id="cfgUid" type="text" placeholder="例如：12345678" />
-        </div>
-        <div>
-          <label>NGA 登录 CID（ngaPassportCid）</label>
-          <div class="inline-input">
-            <input id="cfgCid" type="password" placeholder="粘贴你的 ngaPassportCid" />
-            <button type="button" onclick="toggleSecret('cfgCid')">显隐</button>
-          </div>
-        </div>
-        <div>
-          <label>目标帖子 TID</label>
-          <input id="cfgTid" type="number" />
-        </div>
-        <div>
-          <label>目标作者 UID（阿狼为 150058）</label>
-          <input id="cfgAuthor" type="number" />
-        </div>
-        <div>
-          <label>交易时段最小间隔（秒，最低 10）</label>
-          <input id="cfgTradeMin" type="number" />
-        </div>
-        <div>
-          <label>交易时段最大间隔（秒）</label>
-          <input id="cfgTradeMax" type="number" />
-        </div>
-        <div>
-          <label>连发爆发期最小间隔（秒，最低 8）</label>
-          <input id="cfgBurstMin" type="number" />
-        </div>
-        <div>
-          <label>连发爆发期最大间隔（秒）</label>
-          <input id="cfgBurstMax" type="number" />
-        </div>
-        <div>
-          <label>爆发期持续时长（秒，0 表示关闭）</label>
-          <input id="cfgBurstDur" type="number" />
-        </div>
-        <div>
-          <label>非交易时段最小间隔（秒）</label>
-          <input id="cfgOffMin" type="number" />
-        </div>
-        <div>
-          <label>非交易时段最大间隔（秒）</label>
-          <input id="cfgOffMax" type="number" />
-        </div>
-        <div>
-          <label>附加行情代码（逗号分隔，如 sh000688,sh588170）</label>
-          <input id="cfgQuoteCodes" type="text" placeholder="sh000688,sh588170" />
-        </div>
-        <div>
-          <label>积压合并推送阈值（条，0=关闭合并）</label>
-          <input id="cfgBatchMerge" type="number" />
-        </div>
-        <div>
-          <label>连续抓取失败告警阈值（次）</label>
-          <input id="cfgErrAlert" type="number" />
-        </div>
-        <div>
-          <label>换新帖巡检间隔（交易时段分钟）</label>
-          <input id="cfgThreadInt" type="number" />
-        </div>
-        <div>
-          <label>重点强提醒关键词（命中则 Bark 穿透专注模式，逗号分隔）</label>
-          <input id="cfgUrgentKws" type="text" placeholder="加仓,减仓,清仓,止损,二买,170,588170,半导体,放量,跳水" />
-        </div>
-        <div>
-          <label>修改后台登录密码（留空则不修改，至少 6 位）</label>
-          <input id="cfgNewPw" type="password" placeholder="不修改请留空" />
-        </div>
-      </div>
-
-      <div class="check-row">
-        <label><input id="cfgMuteChat" type="checkbox" /> 静音 [闲聊/追剧] 推送（仍自动写入存档）</label>
-        <label><input id="cfgAutoStart" type="checkbox" /> VPS 重启后自动开启监控</label>
-        <label><input id="cfgAttachQuote" type="checkbox" /> 盘面推送附带实时行情与两市成交额</label>
-        <label><input id="cfgDetectEdits" type="checkbox" /> 检测原楼二次编辑补充</label>
-        <label><input id="cfgCheckThread" type="checkbox" /> 低频检测作者新开主题帖</label>
-      </div>
-
-      <div class="sec-title">👀 全楼观察与防刷屏推送设置</div>
-      <div class="grid">
-        <div>
-          <label>全楼观察轮询间隔（交易时段秒，最低 30）</label>
-          <input id="cfgCrowdInt" type="number" />
-        </div>
-        <div>
-          <label>每次抓取末页数（1~3 页，默认 2 页约 25~40 楼）</label>
-          <input id="cfgCrowdPages" type="number" />
-        </div>
-        <div>
-          <label>全楼高赞推送阈值（赞数 ≥ N 才推手机，默认 12）</label>
-          <input id="cfgCrowdHot" type="number" />
-        </div>
-        <div>
-          <label>高赞推手机最小字数（无图短句低于此字数不推，防段子刷屏）</label>
-          <input id="cfgCrowdMinChars" type="number" />
-        </div>
-        <div>
-          <label>副观察作者 UID 列表（逗号分隔，也可在全楼页一键关注）</label>
-          <input id="cfgCrowdWatch" type="text" placeholder="如：67373702,60764898" />
-        </div>
-        <div>
-          <label>定时观察简报时间点（交易日 HH:MM，逗号分隔）</label>
-          <input id="cfgCrowdDigestTimes" type="text" placeholder="10:30,11:32,14:40,15:08" />
-        </div>
-      </div>
-      <div class="check-row">
-        <label><input id="cfgCrowdEnabled" type="checkbox" /> 开启全楼观察采集</label>
-        <label><input id="cfgCrowdPushWatch" type="checkbox" /> 副观察名单楼友发言推手机</label>
-        <label><input id="cfgCrowdPushHot" type="checkbox" /> 全楼高赞神评自动推手机</label>
-        <label><input id="cfgCrowdReqMarket" type="checkbox" /> 高赞仅推盘面干货（过滤纯吐槽/闲聊，网页仍保留）</label>
-        <label><input id="cfgCrowdDigest" type="checkbox" /> 交易日定时发送全楼情绪与热词简报</label>
-      </div>
-
-      <div class="sec-title">🤖 AI 情绪与干货总结（OpenAI 兼容接口，留空则继续使用免费规则）</div>
-      <div class="grid">
-        <div>
-          <label>API Base URL（如 https://api.deepseek.com/v1）</label>
-          <input id="cfgAiBaseUrl" type="text" placeholder="https://api.deepseek.com/v1" />
-        </div>
-        <div>
-          <label>API Key（仅保存在本地 config.json）</label>
-          <div class="inline-input">
-            <input id="cfgAiKey" type="password" placeholder="sk-..." />
-            <button type="button" onclick="toggleSecret('cfgAiKey')">显隐</button>
-          </div>
-        </div>
-        <div>
-          <label>模型名称（Model）</label>
-          <input id="cfgAiModel" type="text" placeholder="deepseek-chat / gemini-2.5-flash" />
-        </div>
-        <div>
-          <label>自定义补充提示词（选填，例如重点关注某些股票）</label>
-          <input id="cfgAiPrompt" type="text" placeholder="例如：重点留意 588170 与中际旭创量能讨论" />
-        </div>
-      </div>
-      <div class="check-row">
-        <label><input id="cfgAiEnabled" type="checkbox" /> 启用 AI 解读（定时简报自动用 AI 替代规则词典）</label>
-        <label><input id="cfgAiDigest" type="checkbox" /> 定时简报时自动调用 AI（失败时无缝降级规则简报）</label>
-      </div>
-
-      <div class="actions">
-        <button class="primary" onclick="saveConfig()">💾 保存配置</button>
-      </div>
-      <p class="hint">
-        获取方法：浏览器登录 bbs.nga.cn → 按 F12 → Application（应用）→ Cookies → https://bbs.nga.cn → 复制 ngaPassportUid 与 ngaPassportCid。
-      </p>
-    </div>
-
-    <!-- Tab 3: 手机推送 -->
-    <div id="panel-push" class="panel card">
-      <p class="hint" style="margin-top:0;">填哪个渠道就推哪个，留空自动关闭。推荐 <strong>Bark + Server酱·Max</strong> 双通道（自动识别 Max <code>scx-...</code>、Server酱³ <code>sctp...</code> 与 Turbo <code>SCT...</code>），也兼容飞书 / 钉钉 / 企业微信 / PushPlus。</p>
-      <div class="grid">
-        <div>
-          <label>iPhone Bark URL（推荐）</label>
-          <input id="cfgBark" type="text" placeholder="https://api.day.app/你的Key" />
-        </div>
-        <div>
-          <label>Bark 重点信号铃声（选填，如 bell / minuet，留空默认）</label>
-          <input id="cfgBarkSound" type="text" placeholder="留空使用系统默认，重点消息自动穿透专注模式" />
-        </div>
-        <div>
-          <label>Server酱·Max / SC3 / Turbo SendKey（或推送 URL）</label>
-          <input id="cfgServerchan" type="text" placeholder="填入 scx-uid-token（Max）/ sctp... / SCT... 或完整 URL" />
-        </div>
-        <div>
-          <label>微信 PushPlus Token（选填）</label>
-          <input id="cfgPushplus" type="text" placeholder="粘贴 pushplus.plus 获取的 token" />
-        </div>
-        <div>
-          <label>飞书自定义群机器人 Webhook（选填）</label>
-          <input id="cfgFeishu" type="text" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
-        </div>
-        <div>
-          <label>钉钉群机器人 Webhook（选填，安全关键词填：阿狼）</label>
-          <input id="cfgDingtalk" type="text" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..." />
-        </div>
-        <div>
-          <label>企业微信群机器人 Webhook（选填）</label>
-          <input id="cfgWecom" type="text" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." />
-        </div>
-      </div>
-      <div class="actions">
-        <button class="primary" onclick="saveConfig()">💾 保存推送设置</button>
-        <button class="blue" onclick="saveAndTestNotify()">💾 保存并发送测试推送</button>
-      </div>
-    </div>
-
-    <!-- Tab 4: 日志 -->
-    <div id="panel-logs" class="panel card">
-      <div id="logBox" class="log-box"></div>
-    </div>
-  </div>
-</div>
-<div id="toast" class="toast"></div>
-
-<script>
-let currentFilter = 'all';
-let currentTab = 'feed';
-let crowdFilter = 'all';
-let crowdData = { posts: [], summary: {}, watch_authors: [], watch_author_names: {}, high_score_threshold: 8, primary_author_id: 150058 };
-let sentinelData = { config: {}, snapshot: {}, ai_summary: {} };
-let isRunning = false;
-let pollTimer = null;
-let loadedWindowsToast = false;
-
-function toast(msg) {
-  const el = document.getElementById('toast');
-  el.textContent = msg;
-  el.style.display = 'block';
-  clearTimeout(window._toastTimer);
-  window._toastTimer = setTimeout(() => { el.style.display = 'none'; }, 3200);
-}
-
-function esc(s) {
-  return String(s || '')
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-}
-
-function safeHttpUrl(u) {
-  const s = String(u || '').trim();
-  return /^https?:\/\//i.test(s) ? s : '';
-}
-
-function toggleSecret(id) {
-  const el = document.getElementById(id);
-  el.type = el.type === 'password' ? 'text' : 'password';
-}
-
-function switchTab(name, btn) {
-  currentTab = name;
-  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
-  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-  document.getElementById('panel-' + name).classList.add('active');
-  btn.classList.add('active');
-  if (name === 'crowd') loadCrowd();
-  if (name === 'sentinel') loadSentinel();
-}
-
-function setCrowdFilter(f) {
-  crowdFilter = f;
-  ['All', 'Hot', 'Watch', 'Long'].forEach(k => {
-    const id = 'cflt' + k;
-    const el = document.getElementById(id);
-    if (el) el.className = (k.toLowerCase() === f) ? 'blue' : '';
-  });
-  renderCrowd();
-}
-
-function setFilter(f) {
-  currentFilter = f;
-  document.getElementById('fltAll').className = f === 'all' ? 'blue' : '';
-  document.getElementById('fltMarket').className = f === 'market' ? 'blue' : '';
-  refreshAll();
-}
-
-async function api(path, method = 'GET', body = null) {
-  const opts = { method, headers: {} };
-  if (body !== null) {
-    opts.headers['Content-Type'] = 'application/json';
-    opts.body = JSON.stringify(body);
-  }
-  const resp = await fetch(path, opts);
-  const data = await resp.json().catch(() => ({ ok: false, message: '响应解析失败' }));
-  if (resp.status === 401) {
-    showLogin();
-    throw new Error('AUTH_REQUIRED');
-  }
-  return data;
-}
-
-function showLogin() {
-  clearInterval(pollTimer);
-  document.getElementById('appView').style.display = 'none';
-  document.getElementById('loginView').style.display = 'block';
-}
-
-function showApp() {
-  document.getElementById('loginView').style.display = 'none';
-  document.getElementById('appView').style.display = 'block';
-  loadConfig();
-  refreshAll();
-  clearInterval(pollTimer);
-  pollTimer = setInterval(refreshAll, 8000);
-}
-
-async function doLogin() {
-  const pw = document.getElementById('loginPw').value;
-  const errEl = document.getElementById('loginErr');
-  errEl.style.display = 'none';
-  const res = await api('/api/login', 'POST', { password: pw });
-  if (res.ok) {
-    document.getElementById('loginPw').value = '';
-    showApp();
-  } else {
-    errEl.textContent = res.message || '登录失败';
-    errEl.style.display = 'block';
-  }
-}
-
-async function doLogout() {
-  await api('/api/logout', 'POST');
-  showLogin();
-}
-
-async function loadConfig() {
-  try {
-    const res = await api('/api/config');
-    if (!res.ok) return;
-    const c = res.config;
-    document.getElementById('cfgUid').value = c.nga_uid || '';
-    document.getElementById('cfgCid').value = c.nga_cid || '';
-    document.getElementById('cfgTid').value = c.tid;
-    document.getElementById('cfgAuthor').value = c.author_id;
-    document.getElementById('cfgTradeMin').value = c.polling.trading_interval_min_sec;
-    document.getElementById('cfgTradeMax').value = c.polling.trading_interval_max_sec;
-    document.getElementById('cfgBurstMin').value = c.polling.burst_interval_min_sec;
-    document.getElementById('cfgBurstMax').value = c.polling.burst_interval_max_sec;
-    document.getElementById('cfgBurstDur').value = c.polling.burst_duration_sec;
-    document.getElementById('cfgOffMin').value = c.polling.off_hours_interval_min_sec;
-    document.getElementById('cfgOffMax').value = c.polling.off_hours_interval_max_sec;
-    document.getElementById('cfgMuteChat').checked = !!c.mute_chat_push;
-    document.getElementById('cfgAutoStart').checked = !!c.web.auto_start;
-    document.getElementById('cfgUrgentKws').value = (c.urgent_keywords || []).join(',');
-    const f = c.features || {};
-    document.getElementById('cfgAttachQuote').checked = f.attach_market_quote !== false;
-    document.getElementById('cfgDetectEdits').checked = f.detect_edits !== false;
-    document.getElementById('cfgCheckThread').checked = f.check_new_thread !== false;
-    document.getElementById('cfgQuoteCodes').value = (f.market_quote_codes || ['sh000688', 'sh588170']).join(',');
-    document.getElementById('cfgBatchMerge').value = f.batch_merge_threshold ?? 3;
-    document.getElementById('cfgErrAlert').value = f.error_alert_threshold ?? 3;
-    document.getElementById('cfgThreadInt').value = f.new_thread_interval_min ?? 30;
-    const cr = c.crowd || {};
-    document.getElementById('cfgCrowdEnabled').checked = cr.enabled !== false;
-    document.getElementById('cfgCrowdInt').value = cr.poll_interval_sec ?? 90;
-    document.getElementById('cfgCrowdPages').value = cr.fetch_pages ?? 2;
-    document.getElementById('cfgCrowdHot').value = cr.high_score_threshold ?? 18;
-    document.getElementById('cfgCrowdMinChars').value = cr.high_score_min_chars ?? 45;
-    document.getElementById('cfgCrowdWatch').value = (cr.watch_authors || []).join(',');
-    document.getElementById('cfgCrowdDigestTimes').value = (cr.digest_times || ['09:50', '11:32', '14:10', '15:08']).join(',');
-    document.getElementById('cfgCrowdPushWatch').checked = cr.push_watch_authors !== false;
-    document.getElementById('cfgCrowdPushHot').checked = cr.push_high_score !== false;
-    document.getElementById('cfgCrowdReqMarket').checked = cr.high_score_require_market !== false;
-    document.getElementById('cfgCrowdDigest').checked = cr.digest_enabled !== false;
-    const ai = c.ai || {};
-    document.getElementById('cfgAiEnabled').checked = !!ai.enabled;
-    document.getElementById('cfgAiDigest').checked = ai.use_in_digest !== false;
-    document.getElementById('cfgAiBaseUrl').value = ai.base_url || 'https://api.deepseek.com/v1';
-    document.getElementById('cfgAiKey').value = ai.api_key || '';
-    document.getElementById('cfgAiModel').value = ai.model || 'deepseek-chat';
-    document.getElementById('cfgAiPrompt').value = ai.custom_prompt || '';
-    loadedWindowsToast = !!c.notify.windows_toast;
-    document.getElementById('cfgBark').value = c.notify.bark_url || '';
-    document.getElementById('cfgBarkSound').value = c.notify.bark_urgent_sound || '';
-    document.getElementById('cfgFeishu').value = c.notify.feishu_webhook || '';
-    document.getElementById('cfgDingtalk').value = c.notify.dingtalk_webhook || '';
-    document.getElementById('cfgWecom').value = c.notify.wecom_webhook || '';
-    document.getElementById('cfgPushplus').value = c.notify.pushplus_token || '';
-    document.getElementById('cfgServerchan').value = c.notify.serverchan_sendkey || '';
-  } catch (e) {}
-}
-
-function collectConfigPayload() {
-  return {
-    nga_uid: document.getElementById('cfgUid').value.trim(),
-    nga_cid: document.getElementById('cfgCid').value.trim(),
-    tid: Number(document.getElementById('cfgTid').value),
-    author_id: Number(document.getElementById('cfgAuthor').value),
-    mute_chat_push: document.getElementById('cfgMuteChat').checked,
-    urgent_keywords: document.getElementById('cfgUrgentKws').value.trim(),
-    polling: {
-      trading_interval_min_sec: Number(document.getElementById('cfgTradeMin').value),
-      trading_interval_max_sec: Number(document.getElementById('cfgTradeMax').value),
-      burst_interval_min_sec: Number(document.getElementById('cfgBurstMin').value),
-      burst_interval_max_sec: Number(document.getElementById('cfgBurstMax').value),
-      burst_duration_sec: Number(document.getElementById('cfgBurstDur').value),
-      off_hours_interval_min_sec: Number(document.getElementById('cfgOffMin').value),
-      off_hours_interval_max_sec: Number(document.getElementById('cfgOffMax').value),
-    },
-    notify: {
-      windows_toast: loadedWindowsToast,
-      bark_url: document.getElementById('cfgBark').value.trim(),
-      bark_urgent_sound: document.getElementById('cfgBarkSound').value.trim(),
-      feishu_webhook: document.getElementById('cfgFeishu').value.trim(),
-      dingtalk_webhook: document.getElementById('cfgDingtalk').value.trim(),
-      wecom_webhook: document.getElementById('cfgWecom').value.trim(),
-      pushplus_token: document.getElementById('cfgPushplus').value.trim(),
-      serverchan_sendkey: document.getElementById('cfgServerchan').value.trim(),
-    },
-    features: {
-      attach_market_quote: document.getElementById('cfgAttachQuote').checked,
-      market_quote_codes: document.getElementById('cfgQuoteCodes').value.trim(),
-      detect_edits: document.getElementById('cfgDetectEdits').checked,
-      check_new_thread: document.getElementById('cfgCheckThread').checked,
-      new_thread_interval_min: Number(document.getElementById('cfgThreadInt').value),
-      batch_merge_threshold: Number(document.getElementById('cfgBatchMerge').value),
-      error_alert_threshold: Number(document.getElementById('cfgErrAlert').value),
-    },
-    crowd: {
-      enabled: document.getElementById('cfgCrowdEnabled').checked,
-      poll_interval_sec: Number(document.getElementById('cfgCrowdInt').value),
-      fetch_pages: Number(document.getElementById('cfgCrowdPages').value),
-      high_score_threshold: Number(document.getElementById('cfgCrowdHot').value),
-      high_score_min_chars: Number(document.getElementById('cfgCrowdMinChars').value),
-      watch_authors: document.getElementById('cfgCrowdWatch').value.trim(),
-      digest_times: document.getElementById('cfgCrowdDigestTimes').value.trim(),
-      push_watch_authors: document.getElementById('cfgCrowdPushWatch').checked,
-      push_high_score: document.getElementById('cfgCrowdPushHot').checked,
-      high_score_require_market: document.getElementById('cfgCrowdReqMarket').checked,
-      digest_enabled: document.getElementById('cfgCrowdDigest').checked,
-    },
-    ai: {
-      enabled: document.getElementById('cfgAiEnabled').checked,
-      use_in_digest: document.getElementById('cfgAiDigest').checked,
-      base_url: document.getElementById('cfgAiBaseUrl').value.trim(),
-      api_key: document.getElementById('cfgAiKey').value.trim(),
-      model: document.getElementById('cfgAiModel').value.trim(),
-      custom_prompt: document.getElementById('cfgAiPrompt').value.trim(),
-    },
-    web: {
-      auto_start: document.getElementById('cfgAutoStart').checked,
-      new_password: document.getElementById('cfgNewPw').value.trim(),
-    },
-  };
-}
-
-async function saveConfig() {
-  const res = await api('/api/config', 'POST', collectConfigPayload());
-  toast(res.message || (res.ok ? '已保存' : '保存失败'));
-  if (res.ok) {
-    document.getElementById('cfgNewPw').value = '';
-    refreshAll();
-  }
-  return res.ok;
-}
-
-async function saveAndTestNotify() {
-  const ok = await saveConfig();
-  if (ok) await testNotify();
-}
-
-async function toggleMonitor() {
-  const res = await api(isRunning ? '/api/stop' : '/api/start', 'POST');
-  toast(res.message);
-  refreshAll();
-}
-
-async function checkNow() {
-  toast('正在向 NGA 检查新发言...');
-  const res = await api('/api/check-now', 'POST');
-  toast(res.message);
-  refreshAll();
-}
-
-async function previewLatest() {
-  toast('正在拉取最新发言...');
-  const res = await api('/api/preview', 'POST');
-  toast(res.message);
-  refreshAll();
-}
-
-async function testNotify() {
-  const res = await api('/api/test-notify', 'POST');
-  toast(res.message);
-  refreshAll();
-}
-
-async function loadCrowd() {
-  try {
-    const res = await api('/api/crowd');
-    if (res.ok && res.crowd) {
-      crowdData = res.crowd;
-      renderCrowd();
-    }
-  } catch (e) {}
-}
-
-async function refreshCrowdNow() {
-  toast('正在抓取全楼最新回复与赞数...');
-  const res = await api('/api/crowd/refresh', 'POST');
-  toast(res.message || (res.ok ? '全楼已刷新' : '刷新失败'));
-  if (res.ok && res.crowd) {
-    crowdData = res.crowd;
-    renderCrowd();
-  }
-}
-
-async function runAiSummary(push) {
-  toast(push ? '正在生成 AI 融合参谋并推手机...' : '正在调用 AI 分析全楼与当前盘面...');
-  const res = await api('/api/crowd/ai-summary', 'POST', { push: !!push });
-  toast(res.message || (res.ok ? 'AI 解读完成' : 'AI 调用失败'));
-  if (res.ok && res.crowd) {
-    crowdData = res.crowd;
-    renderCrowd();
-    if (currentTab === 'sentinel') loadSentinel();
-  }
-}
-
-async function loadSentinel(fillForm = true) {
-  try {
-    const res = await api('/api/sentinel');
-    if (res.ok && res.sentinel) {
-      sentinelData = res.sentinel;
-      renderSentinel(fillForm);
-    }
-  } catch (e) {}
-}
-
-async function refreshSentinelNow() {
-  toast('正在扫描实时盘面与计算均线/BOLL...');
-  const res = await api('/api/sentinel/refresh', 'POST');
-  toast(res.message || (res.ok ? '盘面已刷新' : '扫描失败'));
-  if (res.ok && res.sentinel) {
-    sentinelData = res.sentinel;
-    renderSentinel(true);
-  }
-}
-
-async function runNightlyReview(push) {
-  toast(push ? '正在调用 AI 生成今晚复盘剧本并推手机...' : '正在调用 AI 生成今晚复盘与明日条件单剧本...');
-  const res = await api('/api/sentinel/nightly-review', 'POST', { push: !!push });
-  toast(res.message || (res.ok ? '复盘剧本已生成' : '生成失败'));
-  if (res.ok && res.sentinel) {
-    sentinelData = res.sentinel;
-    renderSentinel(false);
-  }
-}
-
-async function runScreenerNow(push) {
-  toast(push ? '正在全市场扫描缩量双跌停并推手机...' : '正在全市场扫描缩量双跌停六条焚决...');
-  const res = await api('/api/sentinel/screener', 'POST', { push: !!push });
-  toast(res.message || (res.ok ? '筛选完成' : '筛选失败'));
-  if (res.ok && res.sentinel) {
-    sentinelData = res.sentinel;
-    renderSentinel(false);
-  }
-}
-
-function quickAskAi(q) {
-  document.getElementById('sentAskInput').value = q;
-  askSentinelAi();
-}
-
-async function askSentinelAi() {
-  const inp = document.getElementById('sentAskInput');
-  const q = inp.value.trim();
-  if (!q) { toast('请先输入问题'); return; }
-  document.getElementById('sentAskMeta').textContent = 'AI 思考分析中...';
-  const res = await api('/api/sentinel/ask', 'POST', { question: q });
-  toast(res.message || (res.ok ? 'AI 已回复' : '请求失败'));
-  if (res.ok && res.reply) {
-    document.getElementById('sentAskMeta').textContent = `${res.reply.model || ''} | ${res.reply.asked_at || ''}`;
-    document.getElementById('sentAskResp').textContent = res.reply.answer || '';
-    loadSentinel(false);
-  } else {
-    document.getElementById('sentAskMeta').textContent = '';
-  }
-}
-
-async function saveSentinelConfig() {
-  const payload = {
-    enabled: document.getElementById('sCfgEnabled').checked,
-    enable_volume_fade: document.getElementById('sCfgFade').checked,
-    enable_ma55_alerts: document.getElementById('sCfgMa55').checked,
-    enable_t_window_alerts: document.getElementById('sCfgTWindow').checked,
-    enable_profit_guard_alert: document.getElementById('sCfgProfitGuard').checked,
-    enable_dive_warning: document.getElementById('sCfgDive').checked,
-    enable_ai_alert_brief: document.getElementById('sCfgAiAlert').checked,
-    push_alerts: document.getElementById('sCfgPush').checked,
-    nightly_review_enabled: document.getElementById('sCfgNightlyEnabled').checked,
-    nightly_review_push: document.getElementById('sCfgNightlyPush').checked,
-    screener_enabled: document.getElementById('sCfgScreenEnabled').checked,
-    screener_push: document.getElementById('sCfgScreenPush').checked,
-    screener_time: document.getElementById('sCfgScreenTime').value.trim(),
-    symbol: document.getElementById('sCfgSymbol').value.trim(),
-    position_shares: Number(document.getElementById('sCfgShares').value),
-    cost_price: Number(document.getElementById('sCfgCost').value),
-    cash_available: Number(document.getElementById('sCfgCash').value),
-    box_low: Number(document.getElementById('sCfgBoxLow').value),
-    box_high: Number(document.getElementById('sCfgBoxHigh').value),
-    stop_loss: Number(document.getElementById('sCfgStop').value),
-    b_confirm_level: Number(document.getElementById('sCfgBLevel').value),
-    index_support: Number(document.getElementById('sCfgIdxSup').value),
-    gauge_shrink_yi: Number(document.getElementById('sCfgGaugeShrink').value),
-    gauge_pullback_pct: Number(document.getElementById('sCfgGaugePb').value),
-    surge_pct_5m: Number(document.getElementById('sCfgSurge').value),
-    poll_interval_sec: Number(document.getElementById('sCfgInt').value),
-    nightly_review_time: document.getElementById('sCfgNightlyTime').value.trim(),
-    nightly_review_days: Number(document.getElementById('sCfgNightlyDays').value),
-    nightly_review_model: document.getElementById('sCfgNightlyModel').value.trim(),
-    extra_holdings: document.getElementById('sCfgExtra').value,
-    core_premises: document.getElementById('sCfgPremises').value,
-  };
-  const res = await api('/api/sentinel/config', 'POST', payload);
-  toast(res.message || (res.ok ? '已保存' : '保存失败'));
-  if (res.ok && res.sentinel) {
-    sentinelData = res.sentinel;
-    renderSentinel(true);
-  }
-}
-
-function renderSentinel(fillForm = false) {
-  const sc = sentinelData.config || {};
-  const scc = sentinelData.screener_config || {};
-  const snap = sentinelData.snapshot || {};
-  const aiSum = sentinelData.ai_summary || {};
-  const nightly = sentinelData.nightly_review || {};
-  const scr = sentinelData.screener || {};
-  if (fillForm) {
-    document.getElementById('sCfgEnabled').checked = sc.enabled !== false;
-    document.getElementById('sCfgFade').checked = sc.enable_volume_fade !== false;
-    document.getElementById('sCfgMa55').checked = sc.enable_ma55_alerts !== false;
-    document.getElementById('sCfgTWindow').checked = sc.enable_t_window_alerts !== false;
-    document.getElementById('sCfgProfitGuard').checked = sc.enable_profit_guard_alert !== false;
-    document.getElementById('sCfgDive').checked = sc.enable_dive_warning !== false;
-    document.getElementById('sCfgAiAlert').checked = sc.enable_ai_alert_brief !== false;
-    document.getElementById('sCfgPush').checked = sc.push_alerts !== false;
-    document.getElementById('sCfgNightlyEnabled').checked = sc.nightly_review_enabled !== false;
-    document.getElementById('sCfgNightlyPush').checked = sc.nightly_review_push !== false;
-    document.getElementById('sCfgScreenEnabled').checked = scc.enabled !== false;
-    document.getElementById('sCfgScreenPush').checked = scc.push !== false;
-    document.getElementById('sCfgScreenTime').value = scc.run_time || '20:05';
-    document.getElementById('sCfgSymbol').value = sc.symbol || 'sh588170';
-    document.getElementById('sCfgShares').value = sc.position_shares ?? 105100;
-    document.getElementById('sCfgCost').value = sc.cost_price ?? 0.8015;
-    document.getElementById('sCfgCash').value = sc.cash_available ?? 22256.70;
-    document.getElementById('sCfgBoxLow').value = sc.box_low ?? 0.766;
-    document.getElementById('sCfgBoxHigh').value = sc.box_high ?? 0.831;
-    document.getElementById('sCfgStop').value = sc.stop_loss ?? 0.753;
-    document.getElementById('sCfgBLevel').value = sc.b_confirm_level ?? 3700;
-    document.getElementById('sCfgIdxSup').value = sc.index_support ?? 3600;
-    document.getElementById('sCfgGaugeShrink').value = sc.gauge_shrink_yi ?? 135;
-    document.getElementById('sCfgGaugePb').value = sc.gauge_pullback_pct ?? 3.0;
-    document.getElementById('sCfgSurge').value = sc.surge_pct_5m ?? 1.5;
-    document.getElementById('sCfgInt').value = sc.poll_interval_sec ?? 60;
-    document.getElementById('sCfgNightlyTime').value = sc.nightly_review_time || '20:30';
-    document.getElementById('sCfgNightlyDays').value = sc.nightly_review_days ?? 5;
-    document.getElementById('sCfgNightlyModel').value = sc.nightly_review_model || '';
-    const extrasCfg = Array.isArray(sc.extra_holdings) ? sc.extra_holdings : [];
-    document.getElementById('sCfgExtra').value = extrasCfg
-      .map(x => `${x.code || ''},${x.name || ''},${x.shares || 0},${x.cost_price ?? 0}`)
-      .join('\n');
-    document.getElementById('sCfgPremises').value = sc.core_premises || '';
-  }
-
-  document.getElementById('sentUpdated').textContent = snap.updated_at ? `更新 ${snap.updated_at}` : '等待首次扫描';
-  const mv = snap.market_volume || {};
-  const ecoS = (scr && scr.sentiment) ? scr.sentiment : {};
-  const ecoBits = [];
-  if (mv.total_amount_yi) {
-    let s = `两市成交 ${Number(mv.total_amount_yi).toFixed(0)}亿`;
-    if (mv.delta_pct !== null && mv.delta_pct !== undefined) s += ` (较昨${Number(mv.delta_pct) >= 0 ? '+' : ''}${Number(mv.delta_pct).toFixed(1)}%)`;
-    if (mv.est_full_yi) s += ` 预估${Number(mv.est_full_yi).toFixed(0)}亿`;
-    if (mv.vol_trend_label) s += ` [${mv.vol_trend_label}]`;
-    ecoBits.push(s);
-  }
-  if (ecoS.summary) ecoBits.push(ecoS.summary);
-  document.getElementById('sentEcoBar').textContent = ecoBits.join('  |  ');
-  const sym = snap.symbol || {};
-  const tech = snap.technicals || {};
-  const pos = snap.position || {};
-  const tgt = snap.targets || {};
-  const idx = snap.index || {};
-  const kc = snap.kc50 || {};
-  const gauge = snap.gauge || {};
-  const weights = snap.weights || [];
-
-  const price = Number(sym.price || 0);
-  const chg = Number(sym.chg_pct || 0);
-  const chgCls = chg > 0 ? 'up-color' : (chg < 0 ? 'dn-color' : '');
-  const pnl = Number(pos.pnl || 0);
-  const pnlCls = pnl > 0 ? 'up-color' : (pnl < 0 ? 'dn-color' : '');
-
-  const extras = snap.extra_holdings || [];
-  const extraKpiHtml = extras.map(eh => {
-    const ep = Number(eh.price || 0);
-    const ec = Number(eh.chg_pct || 0);
-    const epnl = Number(eh.pnl || 0);
-    const ecCls = ec > 0 ? 'up-color' : (ec < 0 ? 'dn-color' : '');
-    const epnlCls = epnl > 0 ? 'up-color' : (epnl < 0 ? 'dn-color' : '');
-    return `
-      <div class="kpi-box">
-        <div class="kpi-label">辅仓：${esc(eh.name || eh.short_code || eh.code)} (${esc(eh.short_code || eh.code)})</div>
-        <div class="kpi-val ${ecCls}">${ep > 0 ? ep.toFixed(2) : '--'} <span style="font-size:13px;">(${ec >= 0 ? '+' : ''}${ec.toFixed(2)}%)</span></div>
-        <div class="kpi-sub">${Number(eh.shares || 0)}股 成本${Number(eh.cost_price || 0).toFixed(2)} | <span class="${epnlCls}">${epnl >= 0 ? '+' : ''}${epnl.toFixed(1)}元</span></div>
-      </div>
-    `;
-  }).join('');
-
-  document.getElementById('sentKpis').innerHTML = price > 0 ? `
-    <div class="kpi-box">
-      <div class="kpi-label">${esc(sym.name || sc.symbol_name || '主标的')} (${esc(sym.short_code || '')})</div>
-      <div class="kpi-val ${chgCls}">${price.toFixed(3)} <span style="font-size:13px;">(${chg >= 0 ? '+' : ''}${chg.toFixed(2)}%)</span></div>
-      <div class="kpi-sub">日内 ${Number(sym.low || 0).toFixed(3)} ~ ${Number(sym.high || 0).toFixed(3)}</div>
-    </div>
-    <div class="kpi-box">
-      <div class="kpi-label">成交额 / 预估全天</div>
-      <div class="kpi-val">${Number(sym.amount_yi || 0).toFixed(1)} 亿</div>
-      <div class="kpi-sub">预估 ${Number(sym.est_amount_yi || 0).toFixed(1)} 亿 | 换手 ${Number(sym.turnover || 0).toFixed(2)}%</div>
-    </div>
-    <div class="kpi-box">
-      <div class="kpi-label">主仓与总仓位</div>
-      <div class="kpi-val">${Number(pos.shares || 0)} 份</div>
-      <div class="kpi-sub">成本 ${Number(pos.cost_price || 0).toFixed(4)} | 现金 ${Number(pos.cash || 0).toFixed(0)} 元 (总仓位 ${Number(pos.pos_pct || 0).toFixed(1)}%)</div>
-    </div>
-    <div class="kpi-box">
-      <div class="kpi-label">实时持仓盈亏</div>
-      <div class="kpi-val ${pnlCls}">${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} 元</div>
-      <div class="kpi-sub">主仓 ${Number(pos.pnl_pct || 0) >= 0 ? '+' : ''}${Number(pos.pnl_pct || 0).toFixed(2)}%${extras.length ? ` | 含辅仓 ${Number(pos.total_pnl ?? pnl) >= 0 ? '+' : ''}${Number(pos.total_pnl ?? pnl).toFixed(1)}元` : ''}</div>
-    </div>
-    ${extraKpiHtml}
-  ` : '<div class="kpi-box"><div class="kpi-label">暂无行情</div><div class="kpi-sub">点击右上角“立即扫描盘面”</div></div>';
-
-  const stop = Number(tgt.stop_loss || sc.stop_loss || 0.753);
-  const bLow = Number(tgt.box_low || sc.box_low || 0.766);
-  const bHigh = Number(tgt.box_high || sc.box_high || 0.831);
-  const bollUp = Number(tech.boll_upper || 0);
-  const bollLo = Number(tech.boll_lower || 0);
-  const loAnchor = Math.min(stop || 999, bLow || 999, bollLo > 0 ? bollLo : 999);
-  const hiAnchor = Math.max(bHigh || 0, bollUp || 0);
-  const minBar = loAnchor < 900 ? loAnchor * 0.99 : 0.72;
-  const maxBar = hiAnchor > 0 ? hiAnchor * 1.01 : 0.88;
-  const span = Math.max(0.01, maxBar - minBar);
-  const pctOf = v => Math.max(0, Math.min(100, ((v - minBar) / span) * 100));
-  if (price > 0) {
-    const zLeft = pctOf(bLow);
-    const zRight = pctOf(bHigh);
-    document.getElementById('sentRangeBox').style.left = zLeft.toFixed(1) + '%';
-    document.getElementById('sentRangeBox').style.width = Math.max(4, zRight - zLeft).toFixed(1) + '%';
-    document.getElementById('sentRangeDot').style.left = pctOf(price).toFixed(1) + '%';
-    const bPos = tech.boll_pos_pct !== null && tech.boll_pos_pct !== undefined ? `${tech.boll_pos_pct}%` : '--';
-    document.getElementById('sentRangeHint').textContent = `BOLL 位置 ${bPos} | 箱体 ${bLow.toFixed(3)} ~ ${bHigh.toFixed(3)}`;
-    const m15Sym = (snap.ma55 && snap.ma55.symbol && snap.ma55.symbol.m15) ? snap.ma55.symbol.m15 : {};
-    const m60Sym = (snap.ma55 && snap.ma55.symbol && snap.ma55.symbol.m60) ? snap.ma55.symbol.m60 : {};
-    let m55Txt = '';
-    if (Number(m15Sym.ma55 || 0) > 0) {
-      const m20s = Number(m15Sym.ma20 || 0) > 0 ? `20=${Number(m15Sym.ma20).toFixed(3)} / ` : '';
-      const vr = (m15Sym.vol_ratio !== null && m15Sym.vol_ratio !== undefined) ? ` 量${m15Sym.vol_ratio}x` : '';
-      const sig = m15Sym.signal_label ? ` [${esc(m15Sym.signal_label)}]` : '';
-      const m233s = Number(m15Sym.ma233 || 0) > 0 ? ` / 233=${Number(m15Sym.ma233).toFixed(3)}` : '';
-      m55Txt = `<span>兰斯洛t 15m：${m20s}55=${Number(m15Sym.ma55).toFixed(3)}${vr}${sig}${m233s}` +
-        (Number(m60Sym.ma55 || 0) > 0 ? ` | 60m55=${Number(m60Sym.ma55).toFixed(3)}` : '') + `</span>`;
-    }
-    const ma144Txt = Number(tech.ma144 || 0) > 0 ? ` / MA144 ${Number(tech.ma144).toFixed(3)}` : '';
-    document.getElementById('sentTechLabels').innerHTML =
-      `<span>止损 ${stop.toFixed(3)}</span>` +
-      `<span>MA5 ${Number(tech.ma5 || 0).toFixed(3)} / MA13 ${Number(tech.ma13 || 0).toFixed(3)} / MA60 ${Number(tech.ma60 || 0).toFixed(3)}${ma144Txt}</span>` +
-      m55Txt +
-      `<span>BOLL ${bollLo.toFixed(3)} / ${Number(tech.boll_mid || 0).toFixed(3)} / ${bollUp.toFixed(3)}</span>`;
-  }
-
-  const m15Idx = (snap.ma55 && snap.ma55.index && snap.ma55.index.m15) ? snap.ma55.index.m15 : {};
-  const m60Idx = (snap.ma55 && snap.ma55.index && snap.ma55.index.m60) ? snap.ma55.index.m60 : {};
-  const idx55Sub = Number(m15Idx.ma55 || 0) > 0
-    ? ` | 15m55 ${Number(m15Idx.ma55).toFixed(2)}` + (Number(m60Idx.ma55 || 0) > 0 ? ` / 60m55 ${Number(m60Idx.ma55).toFixed(2)}` : '')
-    : '';
-  const idxChg = Number(idx.chg_pct || 0);
-  const gChg = Number(gauge.chg_pct || 0);
-  const wHtml = weights.map(w => {
-    const wc = Number(w.chg_pct || 0);
-    return `<span class="${wc > 0 ? 'up-color' : (wc < 0 ? 'dn-color' : '')}">${esc(w.name)} ${wc >= 0 ? '+' : ''}${wc.toFixed(2)}%</span>`;
-  }).join(' · ');
-  document.getElementById('sentGauges').innerHTML = idx.price ? `
-    <div class="kpi-box">
-      <div class="kpi-label">上证指数 (${Number(tgt.b_confirm_level || 3700).toFixed(0)} 确认)</div>
-      <div class="kpi-val ${idxChg > 0 ? 'up-color' : (idxChg < 0 ? 'dn-color' : '')}">${Number(idx.price).toFixed(2)} (${idxChg >= 0 ? '+' : ''}${idxChg.toFixed(2)}%)</div>
-      <div class="kpi-sub">站稳 3700：${idx.consec_above_days || 0} / 3 天 | 科创50 ${Number(kc.chg_pct || 0) >= 0 ? '+' : ''}${Number(kc.chg_pct || 0).toFixed(2)}%${idx55Sub}</div>
-    </div>
-    <div class="kpi-box">
-      <div class="kpi-label">风向标：${esc(gauge.name || sc.gauge_name || '中际旭创')}</div>
-      <div class="kpi-val ${gChg > 0 ? 'up-color' : (gChg < 0 ? 'dn-color' : '')}">${Number(gauge.price || 0).toFixed(2)} (${gChg >= 0 ? '+' : ''}${gChg.toFixed(2)}%)</div>
-      <div class="kpi-sub">预估 ${Number(gauge.est_amount_yi || 0).toFixed(1)} 亿 | 日高回撤 ${Number(gauge.pullback_from_high_pct || 0).toFixed(2)}%</div>
-    </div>
-    <div class="kpi-box">
-      <div class="kpi-label">半导体核心权重</div>
-      <div class="kpi-sub" style="margin-top:6px; font-size:13px; color:#e2e8f0;">${wHtml || '--'}</div>
-    </div>
-  ` : '';
-
-  const reg = snap.regime || {};
-  const swp = snap.swing_protection || {};
-  const tSig = snap.intraday_t || {};
-  const stratEl = document.getElementById('sentStrategyGrid');
-  if (stratEl) {
-    const cards = [];
-    if (reg.effective_state) {
-      const stCls = reg.effective_state === 'UPTREND' ? 'up-color' : (reg.effective_state === 'RISK' ? 'dn-color' : '');
-      const ma144Info = reg.ma144 ? `上证 MA144=${Number(reg.ma144).toFixed(1)} (${Number(reg.ma144_dist_pct || 0) >= 0 ? '+' : ''}${Number(reg.ma144_dist_pct || 0).toFixed(2)}%)` : 'MA144 样本不足';
-      cards.push(`
-        <div class="kpi-box">
-          <div class="kpi-label">🐺 阿狼主体系 · 三层权限链</div>
-          <div class="kpi-val ${stCls}">${esc(reg.effective_state)} · ${esc(reg.state_label || '')}</div>
-          <div class="kpi-sub">仓位上限：${esc(reg.position_cap || '')}<br/>阶段：${esc(reg.stage || '')} | ${esc(ma144Info)}</div>
-        </div>
-      `);
-    }
-    if (tSig.window_label) {
-      const rls = Array.isArray(tSig.forbid_redlines) ? tSig.forbid_redlines : [];
-      const als = Array.isArray(tSig.allow_signals) ? tSig.allow_signals : [];
-      const tCls = rls.length || tSig.low_open_gap_fail_sell ? 'dn-color' : (als.length ? 'up-color' : '');
-      const extraWarn = [
-        rls.length ? `禁买：${rls.map(r => r.label).join('、')}` : '',
-        als.length ? `信号：${als.map(a => a.label).join('、')}` : '',
-        tSig.low_open_gap_fail_sell ? '⚠️低开3×15m未过缺口卖点' : '',
-        tSig.chase_5pct_redline ? '⚠️+5%禁追红线' : '',
-      ].filter(Boolean).join(' | ');
-      cards.push(`
-        <div class="kpi-box">
-          <div class="kpi-label">⚡ 阿狼 15m 做T盘口 · ${esc(tSig.window_label)}</div>
-          <div class="kpi-val ${tCls}" style="font-size:15px;">${esc(tSig.t_permission || '--')}</div>
-          <div class="kpi-sub">${esc(tSig.yellow_white_label || '')}<br/>${esc(tSig.gap_note || '')}${extraWarn ? '<br/>' + esc(extraWarn) : ''}</div>
-        </div>
-      `);
-    }
-    if (swp.f382) {
-      const rub = swp.rubbing_line || {};
-      const rubTxt = rub.triggered ? `<br/>揉搓线：${esc(rub.detail || rub.label)}` : '';
-      const guardTxt = swp.ma5_profit_breached ? ' | ⚠️盈利跌破MA5' : '';
-      cards.push(`
-        <div class="kpi-box">
-          <div class="kpi-label">📐 斐波那契 / 13日止损 / 揉搓线</div>
-          <div class="kpi-val" style="font-size:15px;">0.382=${Number(swp.f382).toFixed(3)} · 0.618=${Number(swp.f618 || 0).toFixed(3)}</div>
-          <div class="kpi-sub">${esc(swp.fib_zone || '')}${guardTxt}<br/>13日破底止损 ${Number(swp.stop_13d_price || 0).toFixed(3)} | 日/周通道 ${Number(swp.day_channel_stop || 0).toFixed(3)}/${Number(swp.week_channel_stop || 0).toFixed(3)}${rubTxt}</div>
-        </div>
-      `);
-    }
-    stratEl.innerHTML = cards.join('');
-  }
-
-  const sAiCard = document.getElementById('sentAiCard');
-  if (aiSum && aiSum.content) {
-    sAiCard.style.display = 'block';
-    document.getElementById('sentAiMeta').textContent = `${aiSum.slot || ''} | ${aiSum.model || ''} | ${aiSum.generated_at || ''}`;
-    document.getElementById('sentAiBody').textContent = aiSum.content;
-  } else {
-    sAiCard.style.display = 'none';
-  }
-
-  const sNightlyCard = document.getElementById('sentNightlyCard');
-  if (nightly && nightly.content) {
-    sNightlyCard.style.display = 'block';
-    document.getElementById('sentNightlyMeta').textContent =
-      `${nightly.date || ''} | ${nightly.model || ''} | 阿狼近${nightly.days || 5}日 ${nightly.alang_count || 0}条 | ${nightly.generated_at || ''}`;
-    document.getElementById('sentNightlyBody').textContent = nightly.content;
-  } else {
-    sNightlyCard.style.display = 'block';
-    document.getElementById('sentNightlyMeta').textContent = `自动计划：工作日 ${sc.nightly_review_time || '20:30'}`;
-    document.getElementById('sentNightlyBody').textContent = '暂无晚间复盘剧本，点击右上角“🌙 生成今晚复盘剧本”可立即生成。';
-  }
-
-  const sScrMeta = document.getElementById('sentScreenerMeta');
-  const sScrBody = document.getElementById('sentScreenerBody');
-  if (scr && scr.report_text) {
-    sScrMeta.textContent = `${scr.date || ''} | 跌停池 ${scr.pool_total || 0}只 | 入围 ${(scr.candidates || []).length}只 | ${scr.generated_at || ''}`;
-    sScrBody.textContent = scr.report_text;
-  } else {
-    sScrMeta.textContent = `自动计划：工作日 ${scc.run_time || '20:05'}`;
-    sScrBody.textContent = '暂无筛选结果，点击右上角“🎯 跑双跌停筛选”可立即扫全市场跌停池。';
-  }
-
-  const alEl = document.getElementById('sentAlerts');
-  const alerts = snap.alerts_today || [];
-  alEl.innerHTML = alerts.length
-    ? alerts.slice().reverse().map(a => `<div class="alert-item"><strong>${esc(a.time || '')} ${esc(a.title || '')}</strong><div class="hint" style="white-space:pre-wrap;">${esc(a.body || '')}</div></div>`).join('')
-    : '<p class="hint">今日暂无触发记录（仅交易时段 09:32–14:58 自动检测并推送，同规则不重复刷屏）。</p>';
-}
-
-async function toggleWatchAuthor(uid, name) {
-  const res = await api('/api/crowd/watch-author', 'POST', { author_id: uid, author_name: name });
-  toast(res.message || (res.ok ? '已更新副观察名单' : '操作失败'));
-  if (res.ok && res.crowd) {
-    crowdData = res.crowd;
-    renderCrowd();
-    loadConfig();
-  }
-}
-
-function applyTopicSearch(topic) {
-  const kw = String(topic || '').split('/')[0];
-  document.getElementById('crowdSearch').value = kw;
-  renderCrowd();
-}
-
-function renderCrowd() {
-  const s = crowdData.summary || {};
-  const sent = s.sentiment || {};
-  const hotTh = Math.max(2, Number(crowdData.high_score_threshold || 8));
-  document.getElementById('crowdMeta').textContent =
-    s.total_count ? `近 ${s.total_count} 条楼友发言 / ${s.unique_authors || 0} 人 | 更新 ${s.updated_at || '--'}` : '尚未抓取';
-  if (s.total_count) {
-    document.getElementById('crowdSentRow').textContent =
-      `情绪温度：${sent.label || '观望'}（红/乐观 ${sent.bull_pct ?? 50}% vs 绿/谨慎 ${sent.bear_pct ?? 50}%）`;
-    document.getElementById('sentBullBar').style.width = `${sent.bull_pct ?? 50}%`;
-    document.getElementById('sentBearBar').style.width = `${sent.bear_pct ?? 50}%`;
-  }
-
-  const topicsEl = document.getElementById('crowdTopics');
-  const topics = s.hot_topics || [];
-  topicsEl.innerHTML = topics.length
-    ? '<span class="hint" style="margin:0;">热议焦点：</span>' + topics.map(t =>
-        `<span class="chip" data-topic="${esc(t.topic)}">${esc(t.topic)} (${t.count})</span>`
-      ).join('')
-    : '';
-
-  const watchBar = document.getElementById('crowdWatchBar');
-  const wList = crowdData.watch_authors || [];
-  const wNames = crowdData.watch_author_names || {};
-  watchBar.innerHTML = wList.length
-    ? '<span class="hint" style="margin:0;">副观察名单：</span>' + wList.map(uid => {
-        const nm = wNames[String(uid)] || ('UID ' + uid);
-        return `<span class="chip watch-chip" data-watch-uid="${Number(uid)}" data-watch-name="${esc(nm)}" title="点击取消关注">👀 ${esc(nm)} ×</span>`;
-      }).join('')
-    : '<span class="hint" style="margin:0;">副观察名单为空：在下方任意楼友卡片点“＋关注此人”即可盯住高手发言。</span>';
-
-  const aiCard = document.getElementById('aiSummaryCard');
-  const aiSum = crowdData.ai_summary || {};
-  if (aiSum && aiSum.content) {
-    aiCard.style.display = 'block';
-    document.getElementById('aiSummaryMeta').textContent =
-      `${aiSum.slot || '解读'} | ${aiSum.model || ''} | ${aiSum.generated_at || ''}`;
-    document.getElementById('aiSummaryBody').textContent = aiSum.content;
-  } else {
-    aiCard.style.display = 'none';
-  }
-
-  const kw = (document.getElementById('crowdSearch').value || '').trim().toLowerCase();
-  const watchSet = new Set(wList.map(Number));
-  let list = (crowdData.posts || []).slice();
-  if (crowdFilter === 'hot') {
-    list = list.filter(p => Number(p.score || 0) >= Math.min(3, hotTh)).sort((a, b) => Number(b.score || 0) - Number(a.score || 0));
-  } else if (crowdFilter === 'watch') {
-    list = list.filter(p => watchSet.has(Number(p.author_id)));
-  } else if (crowdFilter === 'long') {
-    list = list.filter(p => String(p.body_text || '').length >= 45 || (Array.isArray(p.image_urls) && p.image_urls.length > 0));
-  }
-  if (kw) {
-    list = list.filter(p =>
-      (`${p.author_name || ''} ${p.quote_text || ''} ${p.body_text || ''}`).toLowerCase().includes(kw)
-    );
-  }
-
-  const box = document.getElementById('crowdList');
-  if (!list.length) {
-    box.innerHTML = '<p class="hint">当前筛选条件下暂无全楼发言，可切换筛选或点击“立即刷新全楼”。</p>';
-    return;
-  }
-
-  box.innerHTML = list.map(p => {
-    const aid = Number(p.author_id || 0);
-    const isPrimary = aid === Number(crowdData.primary_author_id || 150058);
-    const isWatched = watchSet.has(aid);
-    const sc = Number(p.score || 0);
-    const roleBadge = isPrimary
-      ? '<span class="badge market">主关注</span>'
-      : (isWatched ? '<span class="badge watch">副观察</span>' : '<span class="badge chat">楼友</span>');
-    const scoreBadge = sc > 0 ? `<span class="badge hot">👍 ${sc}</span>` : '';
-    const watchBtn = isPrimary
-      ? ''
-      : `<button class="btn-xs ${isWatched ? 'blue' : ''}" data-watch-uid="${aid}" data-watch-name="${esc(p.author_name || '')}">${isWatched ? '✓ 已关注' : '＋关注此人'}</button>`;
-    const quoteHtml = p.quote_text
-      ? `<div class="quote">回复 [${esc(p.quote_author || '楼友')}]：${esc(p.quote_text)}</div>`
-      : '';
-    const imgs = (Array.isArray(p.image_urls) ? p.image_urls : []).map(safeHttpUrl).filter(Boolean);
-    const imgHtml = imgs.length
-      ? `<div class="img-grid">${imgs.map(u => `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer"><img src="${esc(u)}" loading="lazy" referrerpolicy="no-referrer" alt="附件图" /></a>`).join('')}</div>`
-      : '';
-    return `
-      <div class="post">
-        <div class="post-head">
-          ${roleBadge}
-          ${scoreBadge}
-          <strong>${esc(p.author_name)} #${esc(p.lou)}</strong>
-          <span style="color:#94a3b8;">${esc(p.post_date)}</span>
-          ${watchBtn}
-        </div>
-        ${quoteHtml}
-        <div class="body">${esc(p.body_text)}</div>
-        ${imgHtml}
-        <div class="post-foot">
-          <span>UID ${esc(aid)} | pid=${esc(p.pid)}</span>
-          <a href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">直达 NGA 原楼 &gt;&gt;</a>
-        </div>
-      </div>`;
-  }).join('');
-}
-
-function renderPosts(posts) {
-  const box = document.getElementById('feedList');
-  const filtered = currentFilter === 'market' ? posts.filter(p => p.category === '盘面') : posts;
-  if (!filtered.length) {
-    box.innerHTML = '<p class="hint">当前筛选下暂无发言，可点击“查看最新 5 条”预览或等待新楼层。</p>';
-    return;
-  }
-  box.innerHTML = filtered.map(p => {
-    const badgeCls = p.category === '盘面' ? 'market' : 'chat';
-    const tagText = p.is_preview ? `预览·${p.category}` : p.category;
-    const extraBadges =
-      (p.is_edited ? '<span class="badge edited">补充编辑</span>' : '') +
-      (p.is_urgent ? '<span class="badge urgent">重点</span>' : '');
-    const quoteHtml = p.quote_text
-      ? `<div class="quote">回复 [${esc(p.quote_author || '楼友')}]：${esc(p.quote_text)}</div>`
-      : '';
-    const imgs = Array.isArray(p.image_urls) ? p.image_urls : [];
-    const imgHtml = imgs.length
-      ? `<div class="img-grid">${imgs.map(u => `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer"><img src="${esc(u)}" loading="lazy" referrerpolicy="no-referrer" alt="附件图" /></a>`).join('')}</div>`
-      : '';
-    const mktHtml = p.market_snapshot
-      ? `<div class="quote-pill">当时行情：${esc(p.market_snapshot)}</div>`
-      : '';
-    return `
-      <div class="post">
-        <div class="post-head">
-          <span class="badge ${badgeCls}">${esc(tagText)}</span>
-          ${extraBadges}
-          <strong>${esc(p.author_name)} #${esc(p.lou)}</strong>
-          <span style="color:#94a3b8;">${esc(p.post_date)}</span>
-        </div>
-        ${quoteHtml}
-        <div class="body">${esc(p.body_text)}</div>
-        ${imgHtml}
-        ${mktHtml}
-        <div class="post-foot">
-          <span>pid=${esc(p.pid)}</span>
-          <a href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">直达 NGA 原楼 &gt;&gt;</a>
-        </div>
-      </div>`;
-  }).join('');
-}
-
-async function refreshAll() {
-  try {
-    const res = await api('/api/dashboard');
-    if (!res.ok) return;
-    const st = res.status;
-    isRunning = !!st.is_running;
-    const pill = document.getElementById('statusPill');
-    pill.textContent = '● ' + st.status_text;
-    pill.className = 'pill ' + st.status_mode;
-
-    const btn = document.getElementById('btnToggle');
-    if (isRunning) {
-      btn.textContent = '■ 停止监控';
-      btn.className = 'danger';
-    } else {
-      btn.textContent = '▶ 启动高频监控';
-      btn.className = 'primary';
-    }
-
-    document.getElementById('metaCountdown').textContent =
-      '下次检查：' + (st.next_check_sec !== null ? `${st.next_check_sec} 秒后` : '--');
-    document.getElementById('metaBaseline').textContent =
-      '当前基线 pid：' + (st.last_pid > 0 ? st.last_pid : '首次运行自动建立');
-    document.getElementById('metaLastCheck').textContent =
-      '上次检查：' + (st.last_checked ? st.last_checked.slice(11, 19) : '--');
-    document.getElementById('metaServerTime').textContent = '北京时间：' + st.server_time;
-
-    const errEl = document.getElementById('errBanner');
-    if (st.last_error) {
-      errEl.textContent = '最近异常：' + st.last_error;
-      errEl.style.display = 'block';
-    } else {
-      errEl.style.display = 'none';
-    }
-
-    renderPosts(res.posts || []);
-    if (currentTab === 'crowd') loadCrowd();
-    if (currentTab === 'sentinel') loadSentinel(false);
-
-    const logBox = document.getElementById('logBox');
-    logBox.innerHTML = (res.logs || []).map(l =>
-      `<div class="log-${esc(l.level)}">${esc(l.text)}</div>`
-    ).join('');
-    logBox.scrollTop = logBox.scrollHeight;
-  } catch (e) {}
-}
-
-document.addEventListener('click', (ev) => {
-  const topicEl = ev.target.closest('[data-topic]');
-  if (topicEl) {
-    applyTopicSearch(topicEl.dataset.topic || '');
-    return;
-  }
-  const watchEl = ev.target.closest('[data-watch-uid]');
-  if (watchEl) {
-    toggleWatchAuthor(Number(watchEl.dataset.watchUid || 0), watchEl.dataset.watchName || '');
-  }
-});
-
-(async function init() {
-  try {
-    const res = await api('/api/session');
-    if (res.authenticated) showApp();
-    else showLogin();
-  } catch (e) {
-    showLogin();
-  }
-})();
-</script>
-</body>
-</html>
-"""
-
-
 _SYNC_TOKEN_GET_PATHS = frozenset({"/api/sync/poll", "/api/sync/state", "/api/sync/hub"})
 _SYNC_TOKEN_POST_PATHS = frozenset({
     "/api/sync/state",
+    "/api/crowd/refresh",
     "/api/sentinel/ask",
     "/api/sentinel/screener",
     "/api/sentinel/nightly-review",
@@ -3332,16 +1867,35 @@ def make_handler(manager: MonitorManager) -> type[BaseHTTPRequestHandler]:
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
             if is_html:
+                # 页面不含任何内联脚本与内联样式，论坛内容即使混入标签也无法执行
                 self.send_header(
                     "Content-Security-Policy",
-                    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
-                    "img-src 'self' https: http: data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
+                    "default-src 'self'; script-src 'self'; style-src 'self'; "
+                    "img-src 'self' https: http: data:; connect-src 'self'; object-src 'none'; "
+                    "frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
                 )
 
-        def _send_json(self, status_code: int, payload: dict[str, Any], set_cookie: str | None = None) -> None:
+        def _accepts_gzip(self) -> bool:
+            return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+
+        def _send_json(
+            self,
+            status_code: int,
+            payload: dict[str, Any],
+            set_cookie: str | None = None,
+            *,
+            compress: bool = False,
+        ) -> None:
             data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            packed = compress and len(data) > 1024 and self._accepts_gzip()
+            if packed:
+                data = gzip.compress(data, compresslevel=5)
             self.send_response(status_code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            if compress:
+                self.send_header("Vary", "Accept-Encoding")
+            if packed:
+                self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self._send_security_headers()
@@ -3349,6 +1903,43 @@ def make_handler(manager: MonitorManager) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Set-Cookie", set_cookie)
             self.end_headers()
             self.wfile.write(data)
+
+        def _send_asset(self, asset: web_static.Asset, *, is_html: bool = False) -> None:
+            etag = f'W/"{asset.digest}"'
+            if etag in (self.headers.get("If-None-Match") or ""):
+                self.send_response(304)
+                body = b""
+            else:
+                packed = bool(asset.gzipped) and self._accepts_gzip()
+                body = asset.gzipped if packed else asset.body
+                self.send_response(200)
+                self.send_header("Content-Type", asset.content_type)
+                self.send_header("Content-Length", str(len(body)))
+                if packed:
+                    self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache" if is_html else "public, max-age=31536000, immutable")
+            self._send_security_headers(is_html=is_html)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _serve_static(self, path: str) -> None:
+            try:
+                bundle = web_static.get_bundle()
+            except (OSError, ValueError) as exc:
+                # 网页资源缺失不应影响监控本身，只提示重新部署
+                manager.logger.error("网页资源载入失败：%s", exc)
+                self._send_json(500, {"ok": False, "message": "网页资源缺失，请重新部署 server/static 目录。"})
+                return
+            if path == "/":
+                self._send_asset(bundle.index, is_html=True)
+                return
+            asset = bundle.files.get(path)
+            if asset is None:
+                self._send_json(404, {"ok": False, "message": "资源不存在"})
+                return
+            self._send_asset(asset)
 
         def _read_json_body(self) -> tuple[bool, dict[str, Any]]:
             raw_len = (self.headers.get("Content-Length") or "0").strip()
@@ -3371,14 +1962,8 @@ def make_handler(manager: MonitorManager) -> type[BaseHTTPRequestHandler]:
             parsed = urllib_parse.urlparse(self.path)
             path = parsed.path
 
-            if path == "/":
-                data = HTML_PAGE.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(data)))
-                self._send_security_headers(is_html=True)
-                self.end_headers()
-                self.wfile.write(data)
+            if path == "/" or path.startswith(web_static.URL_PREFIX):
+                self._serve_static(path)
                 return
 
             if path == "/api/health":
@@ -3398,30 +1983,40 @@ def make_handler(manager: MonitorManager) -> type[BaseHTTPRequestHandler]:
                 self._send_json(403, {"ok": False, "message": "协同 API Token 仅限访问同步接口"})
                 return
 
+            if path == "/api/pulse":
+                self._send_json(200, manager.get_pulse())
+                return
+
+            if path in ("/api/posts", "/api/config", "/api/crowd", "/api/sentinel"):
+                # 先取指纹再取内容：两步之间若有更新，前端最多多拉一次，不会漏
+                name = path.rsplit("/", 1)[-1]
+                body: dict[str, Any] = {"ok": True, "rev": manager.get_revs()[name]}
+                if name == "posts":
+                    body["posts"] = manager.get_recent_posts()
+                elif name == "crowd":
+                    body["crowd"] = manager.get_crowd_payload()
+                elif name == "sentinel":
+                    body["sentinel"] = manager.get_sentinel_payload()
+                else:
+                    body["config"] = manager.get_editable_config()
+                self._send_json(200, body, compress=name != "config")
+                return
+
+            if path == "/api/logs":
+                self._send_json(200, {"ok": True, "logs": manager.log_buffer.snapshot()}, compress=True)
+                return
+
             if path == "/api/dashboard":
-                with manager._lock:
-                    posts_snap = list(manager.recent_posts)
                 self._send_json(
                     200,
                     {
                         "ok": True,
                         "status": manager.get_public_status(),
-                        "posts": posts_snap,
+                        "posts": manager.get_recent_posts(),
                         "logs": manager.log_buffer.snapshot()[-120:],
                     },
+                    compress=True,
                 )
-                return
-
-            if path == "/api/config":
-                self._send_json(200, {"ok": True, "config": manager.get_editable_config()})
-                return
-
-            if path == "/api/crowd":
-                self._send_json(200, {"ok": True, "crowd": manager.get_crowd_payload()})
-                return
-
-            if path == "/api/sentinel":
-                self._send_json(200, {"ok": True, "sentinel": manager.get_sentinel_payload()})
                 return
 
             if path == "/api/sync/poll":
@@ -3446,7 +2041,7 @@ def make_handler(manager: MonitorManager) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/sync/hub":
-                self._send_json(200, manager.get_sync_hub())
+                self._send_json(200, manager.get_sync_hub(), compress=True)
                 return
 
             if path == "/api/archive/download":
@@ -3552,32 +2147,32 @@ def make_handler(manager: MonitorManager) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/crowd/refresh":
                 ok, msg, crowd = manager.refresh_crowd_now()
-                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "crowd": crowd})
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "crowd": crowd}, compress=True)
                 return
 
             if path == "/api/crowd/watch-author":
                 ok, msg, crowd = manager.toggle_watch_author(body.get("author_id"), str(body.get("author_name", "")))
-                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "crowd": crowd})
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "crowd": crowd}, compress=True)
                 return
 
             if path == "/api/crowd/ai-summary":
                 ok, msg, crowd = manager.run_ai_crowd_summary(push=bool(body.get("push", False)))
-                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "crowd": crowd})
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "crowd": crowd}, compress=True)
                 return
 
             if path == "/api/sentinel/refresh":
                 ok, msg, sent_payload = manager.refresh_sentinel_now()
-                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "sentinel": sent_payload})
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "sentinel": sent_payload}, compress=True)
                 return
 
             if path == "/api/sentinel/config":
                 ok, msg, sent_payload = manager.update_sentinel_config(body)
-                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "sentinel": sent_payload})
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "sentinel": sent_payload}, compress=True)
                 return
 
             if path == "/api/sentinel/nightly-review":
                 ok, msg, sent_payload = manager.run_nightly_review_now(push=bool(body.get("push", False)))
-                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "sentinel": sent_payload})
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "sentinel": sent_payload}, compress=True)
                 return
 
             if path == "/api/sentinel/ask":
@@ -3590,7 +2185,7 @@ def make_handler(manager: MonitorManager) -> type[BaseHTTPRequestHandler]:
                     push=bool(body.get("push", False)),
                     date_str=str(body.get("date", "")),
                 )
-                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "sentinel": sent_payload})
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "sentinel": sent_payload}, compress=True)
                 return
 
             if path == "/api/sync/state":

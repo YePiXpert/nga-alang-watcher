@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#16181d">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="阿狼监控">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <meta name="format-detection" content="telephone=no">
+  <title>NGA 阿狼监控</title>
+  <link rel="icon" href="{{static:icon.svg}}" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="{{static:icon-180.png}}">
+  <link rel="manifest" href="{{static:app.webmanifest}}">
+  <script src="{{static:js/theme.js}}"></script>
+  <link rel="stylesheet" href="{{static:app.css}}">
+  <script defer src="{{static:js/core.js}}"></script>
+  <script defer src="{{static:js/posts.js}}"></script>
+  <script defer src="{{static:js/market.js}}"></script>
+  <script defer src="{{static:js/crowd.js}}"></script>
+  <script defer src="{{static:js/settings.js}}"></script>
+  <script defer src="{{static:js/main.js}}"></script>
+</head>
+<body>
+  <noscript><p class="empty">这个后台需要启用 JavaScript 才能使用。</p></noscript>
+
+  <main id="login" class="login" hidden>
+    <form id="loginForm" novalidate>
+      <h1>NGA 阿狼监控</h1>
+      <p id="loginNote">请输入后台访问密码。</p>
+      <input type="text" name="username" value="admin" autocomplete="username" hidden>
+      <div>
+        <label class="sr-only" for="loginPw">访问密码</label>
+        <input id="loginPw" type="password" name="password" autocomplete="current-password" placeholder="访问密码" aria-describedby="loginErr" required>
+      </div>
+      <button id="loginBtn" class="btn btn-primary" type="submit"><span class="btn-label">登录</span></button>
+      <p id="loginErr" class="error" role="alert" hidden></p>
+    </form>
+  </main>
+
+  <div id="app" hidden>
+    <header class="topbar">
+      <div class="topbar-in">
+        <span class="brand">阿狼监控</span>
+        <nav class="nav" aria-label="主导航">
+          <a href="#/posts" data-nav="posts"><svg class="icon" data-icon="posts" aria-hidden="true"></svg>发言<i class="badge" id="postsBadge" hidden><span class="sr-only">有新发言</span></i></a>
+          <a href="#/market" data-nav="market"><svg class="icon" data-icon="market" aria-hidden="true"></svg>盘面</a>
+          <a href="#/crowd" data-nav="crowd"><svg class="icon" data-icon="crowd" aria-hidden="true"></svg>全楼</a>
+          <a href="#/settings" data-nav="settings"><svg class="icon" data-icon="settings" aria-hidden="true"></svg>设置</a>
+        </nav>
+        <button id="statusBtn" class="status" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="statusPop">
+          <i class="dot" id="statusDot"></i><span id="statusText">正在连接</span><span id="statusCount" class="num"></span>
+        </button>
+      </div>
+      <div id="ticker" class="ticker" aria-label="行情摘要"></div>
+    </header>
+
+    <main id="main" class="main" tabindex="-1">
+      <div id="banner" class="banner" role="status" hidden></div>
+      <div id="loading" class="empty">正在载入…</div>
+
+      <section data-view="posts" aria-labelledby="hPosts" hidden>
+        <h1 id="hPosts" class="sr-only">阿狼发言</h1>
+        <div class="cols">
+          <div>
+            <div class="toolbar">
+              <div class="seg" id="postFilter" role="group" aria-label="筛选发言">
+                <button type="button" data-value="all" aria-pressed="true">全部</button>
+                <button type="button" data-value="market" aria-pressed="false">盘面</button>
+                <button type="button" data-value="urgent" aria-pressed="false">重点</button>
+                <button type="button" data-value="image" aria-pressed="false">带图</button>
+              </div>
+              <label class="search"><svg class="icon icon-s" data-icon="search" aria-hidden="true"></svg><span class="sr-only">搜索发言</span><input id="postSearch" type="search" placeholder="搜索发言与引用" enterkeyhint="search" autocomplete="off"></label>
+            </div>
+            <div id="postList" class="feed"></div>
+            <div id="postEmpty" class="empty" hidden></div>
+          </div>
+          <aside class="side" aria-label="发言存档">
+            <div class="dates-block"><h2>按日期</h2><div id="postDates" class="dates"></div></div>
+            <div>
+              <h2>存档</h2>
+              <div class="actions">
+                <a class="btn" href="/api/archive/download" download><svg class="icon icon-s" data-icon="download" aria-hidden="true"></svg>下载全部发言</a>
+                <button id="previewBtn" class="btn" type="button"><span class="btn-label">拉取最新 5 条</span></button>
+              </div>
+            </div>
+          </aside>
+        </div>
+        <button id="postFresh" class="btn btn-primary fresh" type="button" hidden></button>
+      </section>
+
+      <section data-view="market" aria-labelledby="hMarket" hidden>
+        <h1 id="hMarket" class="sr-only">盘面</h1>
+        <div class="market-bar">
+          <div class="seg market-tabs" id="marketTabs" role="group" aria-label="盘面内容">
+            <button type="button" data-value="levels" aria-pressed="true">价位</button>
+            <button type="button" data-value="market" aria-pressed="false">市场</button>
+            <button type="button" data-value="signals" aria-pressed="false">信号</button>
+            <button type="button" data-value="ai" aria-pressed="false">研判</button>
+          </div>
+          <p id="snapNote" class="note"></p>
+          <button id="scanBtn" class="btn" type="button"><svg class="icon icon-s" data-icon="refresh" aria-hidden="true"></svg><span class="btn-label">重新扫描</span></button>
+        </div>
+        <div id="marketGrid" class="market" data-tab="levels">
+          <div id="hero" class="panel hero wide" data-part="levels"></div>
+          <div class="stack">
+            <section class="panel" data-part="levels" aria-labelledby="hLevels">
+              <div class="head"><h2 id="hLevels">关键价位</h2><button id="levelsToggle" class="btn btn-quiet" type="button" aria-pressed="false"></button></div>
+              <ol id="ladder" class="ladder"></ol>
+            </section>
+            <section class="panel intraday" data-part="market" aria-labelledby="hIntraday">
+              <div class="head"><h2 id="hIntraday">15 分钟做 T</h2><span id="windowNote" class="note"></span></div>
+              <dl id="intraday" class="kv"></dl>
+            </section>
+            <section class="panel" data-part="ai" aria-labelledby="hAsk">
+              <div class="head"><h2 id="hAsk">问 AI</h2><span class="note">会结合实时行情、你的持仓与阿狼近几日发言</span></div>
+              <form id="askForm" class="ask">
+                <label class="sr-only" for="askInput">问题</label>
+                <input id="askInput" type="text" maxlength="300" placeholder="输入问题" autocomplete="off" enterkeyhint="send">
+                <button id="askBtn" class="btn btn-primary" type="submit"><span class="btn-label">提问</span></button>
+              </form>
+              <div id="askQuick" class="chips"></div>
+              <div id="askLog" class="qa" aria-live="polite"></div>
+            </section>
+          </div>
+          <div class="stack">
+            <section class="panel" data-part="signals" aria-labelledby="hSignals">
+              <div class="head"><h2 id="hSignals">今日信号</h2><div id="signalFilter" class="chips" role="group" aria-label="筛选信号"></div></div>
+              <div id="signals" class="signals"></div>
+            </section>
+            <section class="panel" data-part="market" aria-labelledby="hQuotes">
+              <div class="head"><h2 id="hQuotes">市场</h2><span id="volumeNote" class="note"></span></div>
+              <ul id="quotes" class="quotes"></ul>
+            </section>
+          </div>
+          <section class="panel wide" data-part="ai" aria-labelledby="hDocs">
+            <h2 id="hDocs" class="sr-only">AI 研判与筛选</h2>
+            <div class="doc-bar">
+              <div class="seg" id="docTabs" role="group" aria-label="研判类型">
+                <button type="button" data-value="nightly" aria-pressed="true">晚间复盘</button>
+                <button type="button" data-value="digest" aria-pressed="false">盘中解读</button>
+                <button type="button" data-value="screener" aria-pressed="false">双跌停</button>
+              </div>
+              <div class="actions" id="docActions"></div>
+            </div>
+            <p id="docMeta" class="note"></p>
+            <div id="docBody"></div>
+          </section>
+        </div>
+      </section>
+
+      <section data-view="crowd" aria-labelledby="hCrowd" hidden>
+        <h1 id="hCrowd" class="sr-only">全楼观察</h1>
+        <div class="cols side-first">
+          <div>
+            <div class="toolbar">
+              <div class="seg" id="crowdFilter" role="group" aria-label="筛选楼友发言">
+                <button type="button" data-value="all" aria-pressed="true">全部</button>
+                <button type="button" data-value="hot" aria-pressed="false">高赞</button>
+                <button type="button" data-value="watch" aria-pressed="false">关注</button>
+                <button type="button" data-value="long" aria-pressed="false">长文带图</button>
+              </div>
+              <label class="search"><svg class="icon icon-s" data-icon="search" aria-hidden="true"></svg><span class="sr-only">搜索楼友发言</span><input id="crowdSearch" type="search" placeholder="搜索关键词或昵称" enterkeyhint="search" autocomplete="off"></label>
+              <button id="crowdRefresh" class="btn" type="button"><svg class="icon icon-s" data-icon="refresh" aria-hidden="true"></svg><span class="btn-label">刷新</span></button>
+            </div>
+            <div id="crowdList" class="feed"></div>
+            <div id="crowdEmpty" class="empty" hidden></div>
+          </div>
+          <aside class="side" aria-label="全楼概况">
+            <div id="crowdMood" class="mood"></div>
+            <div class="topics"><h2>在聊什么</h2><div id="crowdTopics" class="chips"></div></div>
+            <details id="crowdDigest" class="fold" hidden><summary><h2>AI 解读</h2><span id="digestNote" class="note"></span><svg class="icon icon-s" data-icon="down" aria-hidden="true"></svg></summary><div id="digestBody"></div></details>
+            <details class="fold"><summary><h2>关注名单</h2><span id="watchNote" class="note"></span><svg class="icon icon-s" data-icon="down" aria-hidden="true"></svg></summary><ul id="crowdWatch" class="watching"></ul></details>
+          </aside>
+        </div>
+      </section>
+
+      <section data-view="settings" aria-labelledby="hSettings" hidden>
+        <h1 id="hSettings" class="sr-only">设置</h1>
+        <div class="settings">
+          <nav id="setNav" class="set-nav" aria-label="设置分类"></nav>
+          <div>
+            <form id="setForm" autocomplete="off" novalidate></form>
+            <div id="saveBar" class="savebar" hidden>
+              <span id="saveNote" role="status"></span>
+              <div class="actions">
+                <button id="discardBtn" class="btn" type="button">放弃修改</button>
+                <button id="saveBtn" class="btn btn-primary" type="button"><span class="btn-label">保存</span></button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <div id="scrim" class="scrim" hidden></div>
+    <div id="statusPop" class="pop" role="dialog" aria-label="监控状态" hidden></div>
+  </div>
+
+  <dialog id="lightbox" class="lightbox" aria-label="图片预览"></dialog>
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+</body>
+</html>

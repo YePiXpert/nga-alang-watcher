@@ -38,10 +38,10 @@ curl -fsSL https://raw.githubusercontent.com/YePiXpert/nga-alang-watcher/main/de
    - 若开启 `firewalld`：`sudo firewall-cmd --permanent --add-port=8765/tcp && sudo firewall-cmd --reload`。
 2. 手机或电脑浏览器打开：`http://你的VPS公网IP:8765`，输入安装完成时打印的密码即可登录。
 3. 首次验收顺序：
-   - 先点 **「👀 查看最新 5 条」**（或在 SSH 运行 `nga-watcher test`），确认 VPS 机房 IP 可正常访问 NGA 无 403/校验；
-   - 切到 **「手机推送渠道」** 填入 **Bark URL** 与 **Server酱·Max SendKey**（支持 `scx-<uid>-<token>`、Server酱³ `sctp...` 与 Turbo `SCT...`），点 **「💾 保存并发送测试推送」**；
-   - （可选）在 **「账号与监控策略」** 页可按需微调重点强提醒词、全楼高赞干货过滤阈值（默认 `12` 赞 / `35` 字，防段子刷屏），以及填写 OpenAI 兼容 `Base URL / API Key / Model` 开启盘中/收盘 AI 全楼解读简报（留空默认走免费规则）；
-   - 点 **「▶ 启动高频监控」**（配置好 Cookie 后服务重启也会自动拉起）。
+   - 先在 **「发言」** 页点 **「拉取最新 5 条」**（或在 SSH 运行 `nga-watcher test`），确认 VPS 机房 IP 可正常访问 NGA 无 403/校验；
+   - 到 **「设置 → 推送渠道」** 填入 **Bark URL** 与 **Server酱·Max SendKey**（支持 `scx-<uid>-<token>`、Server酱³ `sctp...` 与 Turbo `SCT...`），点 **「发送测试推送」**（会先自动保存）；
+   - （可选）在 **「设置」** 里按需微调：重点关键词在 **推送渠道**，全楼高赞过滤阈值（默认 `12` 赞 / `35` 字，防段子刷屏）在 **全楼与简报**，在 **AI 接口** 填写 OpenAI 兼容的接口地址、API Key 与模型名称可开启盘中/收盘 AI 全楼解读简报（留空默认走免费规则）；
+   - 点 **「启动监控」**（配置好 Cookie 后服务重启也会自动拉起）。
 
 > **重要提醒**：切到 VPS 后请关闭本地电脑桌面版监控（或关掉本地版的 Bark/Server酱），避免同一条发言手机重复推送两遍。
 

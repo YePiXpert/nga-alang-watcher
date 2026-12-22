@@ -377,6 +377,13 @@ _STATE_META = {
     "ADJUST": ("震荡调整", "50%~60%（控仓减少操作，不左右横跳）"),
     "RISK": ("高危防守", "≤30%或空仓（停止新开BASE，不做下跌浪）"),
 }
+# 与上方文字口径一致的数值上限，供界面画仓位对照；主升趋势不设上限
+_STATE_CAP_PCT = {"UPTREND": 100, "ADJUST": 60, "RISK": 30}
+
+
+def position_cap_pct(state: Any) -> Optional[int]:
+    """权限状态对应的总仓位上限（%）；未知状态返回 None。"""
+    return _STATE_CAP_PCT.get(str(state or ""))
 
 
 def _classify_layer_state(
@@ -520,6 +527,7 @@ def evaluate_market_regime(
         "effective_state": effective_state,
         "state_label": state_label,
         "position_cap": position_cap,
+        "position_cap_pct": position_cap_pct(effective_state),
         "stage": idx_layer["stage"],
         "symbol_stage": sym_layer.get("stage", ""),
         "ma144": idx_layer["ma144"],

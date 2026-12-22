@@ -1,0 +1,13 @@
+{
+  "name": "NGA 阿狼监控",
+  "short_name": "阿狼监控",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#16181d",
+  "theme_color": "#16181d",
+  "icons": [
+    { "src": "{{static:icon.svg}}", "sizes": "any", "type": "image/svg+xml" },
+    { "src": "{{static:icon-512.png}}", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

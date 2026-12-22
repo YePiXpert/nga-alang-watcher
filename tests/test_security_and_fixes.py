@@ -456,8 +456,8 @@ class TestWebUiSecurityFixes(unittest.TestCase):
         self.assertIn("Content-Security-Policy", hdrs)
         self.assertEqual(hdrs.get("X-Frame-Options"), "DENY")
         self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
-        self.assertNotIn("onclick=\"toggleWatchAuthor", body["raw"])
-        self.assertIn("data-watch-uid", body["raw"])
+        self.assertNotIn("unsafe-inline", hdrs["Content-Security-Policy"])
+        self.assertNotIn("onclick", body["raw"])
 
         # 2. 登录并获取 api_token
         code, _, _ = self._call("/api/login", "POST", {"password": "secret123"})
