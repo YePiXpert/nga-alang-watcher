@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import socket
 import ssl
+import zlib
 from typing import Any, Optional
 from urllib import error as urllib_error
 from urllib import parse as urllib_parse
@@ -14,6 +16,7 @@ _BROWSER_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 _ORIG_URLOPEN = urllib_request.urlopen
+_MAX_BODY_BYTES = 32 * 1024 * 1024
 
 
 class CloudApiError(RuntimeError):
@@ -38,8 +41,35 @@ class _SafeCloudRedirectHandler(urllib_request.HTTPRedirectHandler):
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is not None and (old_p.netloc or "").lower() != (new_p.netloc or "").lower():
             for hdr in ("X-API-Token", "Authorization", "Cookie"):
-                new_req.remove_header(hdr)
+                # Request 按 str.capitalize() 存头名，不转换就删不掉 X-API-Token
+                new_req.remove_header(hdr.capitalize())
         return new_req
+
+
+def _read_text(resp: Any) -> str:
+    """读取响应正文，服务器压缩过的自动解开。"""
+    raw = resp.read()
+    headers = getattr(resp, "headers", None)
+    if headers is not None and str(headers.get("Content-Encoding") or "").strip().lower() == "gzip":
+        raw = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw, _MAX_BODY_BYTES)
+    return raw.decode("utf-8", errors="replace")
+
+
+def _plain_reason(exc: Any) -> str:
+    """把底层网络异常说成人话；认不出的保留原文。"""
+    reason = getattr(exc, "reason", None) or exc
+    for kinds, text in (
+        ((TimeoutError, socket.timeout), "等待超时，服务器没有及时回应"),
+        (ConnectionRefusedError, "服务器拒绝连接，检查端口，或服务是否在运行"),
+        (ConnectionError, "连接中断"),
+        (socket.gaierror, "找不到这个地址，检查域名或本机网络"),
+        (ssl.SSLCertVerificationError, "服务器证书校验不通过"),
+        (ssl.SSLError, "加密连接失败，检查地址开头是 http 还是 https"),
+        (json.JSONDecodeError, "返回的不是监控后台的数据，检查地址"),
+    ):
+        if isinstance(reason, kinds):
+            return text
+    return str(reason)
 
 
 def _build_tls_context() -> ssl.SSLContext:
@@ -86,6 +116,8 @@ class CloudClient:
             urllib_request.HTTPSHandler(context=_build_tls_context()),
             _SafeCloudRedirectHandler(),
             urllib_request.HTTPDefaultErrorHandler(),
+            # 缺少它时 401（令牌失效）与 409（版本冲突）会被当成成功
+            urllib_request.HTTPErrorProcessor(),
         ):
             opener.add_handler(handler)
         return opener.open(req, timeout=timeout)
@@ -108,6 +140,7 @@ class CloudClient:
         headers: dict[str, str] = {
             "User-Agent": _BROWSER_UA,
             "Accept": "application/json",
+            "Accept-Encoding": "gzip",
             "Connection": "close",
         }
         if auth and self.token:
@@ -120,24 +153,21 @@ class CloudClient:
         req = urllib_request.Request(url, data=data, headers=headers, method=method)
         try:
             with self._open(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
+                raw = _read_text(resp)
             obj = json.loads(raw)
             return obj if isinstance(obj, dict) else {"ok": True}
         except CloudApiError:
             raise
         except urllib_error.HTTPError as exc:
-            raw_err = ""
             try:
-                raw_err = exc.read().decode("utf-8", errors="replace")
-                err_obj = json.loads(raw_err)
+                err_obj = json.loads(_read_text(exc))
             except Exception:
                 err_obj = {}
-            msg = str(err_obj.get("message") or f"HTTP {exc.code}") if isinstance(err_obj, dict) else f"HTTP {exc.code}"
-            raise CloudApiError(msg, status=exc.code, payload=err_obj if isinstance(err_obj, dict) else {}) from exc
-        except urllib_error.URLError as exc:
-            raise CloudApiError(f"连接失败：{exc.reason}") from exc
+            err_obj = err_obj if isinstance(err_obj, dict) else {}
+            plain = "服务器出错" if exc.code >= 500 else "请求没有成功，检查地址"
+            raise CloudApiError(str(err_obj.get("message") or f"{plain}（{exc.code}）"), status=exc.code, payload=err_obj) from exc
         except Exception as exc:
-            raise CloudApiError(str(exc)) from exc
+            raise CloudApiError(f"连接失败：{_plain_reason(exc)}") from exc
 
     def health(self, timeout: float = 5.0) -> bool:
         res = self._request("/api/health", timeout=timeout, auth=False)

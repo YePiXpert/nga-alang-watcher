@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 import socket
 from typing import Any, Sequence
@@ -147,7 +148,8 @@ class _SafeRedirectHandler(urllib_request.HTTPRedirectHandler):
             new_host = (urllib_parse.urlparse(newurl).hostname or "").lower()
             if old_host != new_host:
                 for hdr in ("Authorization", "X-API-Token", "Cookie"):
-                    new_req.remove_header(hdr)
+                    # Request 按 str.capitalize() 存头名，不转换就删不掉 X-API-Token
+                    new_req.remove_header(hdr.capitalize())
         return new_req
 
 
@@ -184,9 +186,26 @@ def safe_urlopen(
             allow_private=allow_private,
         ),
         urllib_request.HTTPDefaultErrorHandler(),
+        # 缺少它时 4xx/5xx 会被当成正常响应返回，上面的重定向检查也不会触发
+        urllib_request.HTTPErrorProcessor(),
     ):
         opener.add_handler(handler)
     return opener.open(req, timeout=timeout)
+
+
+def _json_error_message(body: str) -> str:
+    """从常见的 JSON 错误体中取出说明文字（error.message / message / msg / errmsg）。"""
+    try:
+        obj = json.loads(body)
+    except ValueError:
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+    err = obj.get("error")
+    for value in (err.get("message") if isinstance(err, dict) else err, obj.get("message"), obj.get("msg"), obj.get("errmsg")):
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
 
 
 def extract_http_error_detail(exc: Exception) -> str:
@@ -194,8 +213,9 @@ def extract_http_error_detail(exc: Exception) -> str:
     if isinstance(exc, urllib_error.HTTPError):
         body = ""
         try:
-            raw = exc.read(512)
+            raw = exc.read(4096)
             body = raw.decode("utf-8", errors="replace").strip()
+            body = _json_error_message(body) or body
         except Exception:
             body = ""
         detail = f"HTTP {exc.code}: {body[:220]}" if body else f"HTTP {exc.code}: {exc.reason}"
