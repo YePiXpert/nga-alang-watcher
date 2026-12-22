@@ -1053,30 +1053,62 @@ def parse_kline_payload(code: str, payload: dict) -> List[KBar]:
     return bars
 
 
-def fetch_daily_kline_rows(
-    code: str,
-    count: int = 80,
-    timeout: float = 6.0,
-    fq: Optional[str] = None,
-    opener: Any = None,
-) -> list[list[Any]]:
-    """拉取腾讯日 K 原始行列表（ifzq.gtimg.cn 主源 + proxy.finance.qq.com 备源）。
+def _has_price_split_jump(rows: list[list[Any]], threshold: float = 0.22) -> bool:
+    """检测日 K 序列中是否存在超出常规涨跌幅限制的份额拆分/合并跳变（如 1拆2 / 1拆3）。"""
+    prev_c = 0.0
+    for r in rows or []:
+        if not isinstance(r, (list, tuple)) or len(r) < 3:
+            continue
+        o = _safe_float(str(r[1]))
+        c = _safe_float(str(r[2]))
+        if c <= 0:
+            continue
+        if prev_c > 0 and (
+            (o > 0 and abs(o / prev_c - 1.0) > threshold)
+            or abs(c / prev_c - 1.0) > threshold
+        ):
+            return True
+        prev_c = c
+    return False
 
-    fq=None 时：ETF/指数自动采用不复权（保留 3 位小数精度），普通股票采用 qfq。
-    """
-    norm = normalize_code_loose(code)
-    if not norm:
-        return []
-    n = max(15, min(240, int(count)))
-    if fq is None:
-        fq_mode = "" if (is_etf_or_fund(norm) or norm in INDEX_LABEL_MAP) else "qfq"
-    else:
-        fq_mode = str(fq).strip().lower()
+
+def _merge_etf_qfq_with_raw_precision(
+    qfq_rows: list[list[Any]],
+    raw_rows: list[list[Any]],
+) -> list[list[Any]]:
+    """用不复权 3 位小数行回填前复权中最新未除权日被截成 2 位小数的 OHLC，兼顾拆股连续性与 3 位精度。"""
+    raw_by_date: dict[str, list[Any]] = {}
+    for r in raw_rows or []:
+        if isinstance(r, (list, tuple)) and len(r) >= 5:
+            raw_by_date[str(r[0]).strip()[:10]] = list(r)
+    merged: list[list[Any]] = []
+    for r in qfq_rows or []:
+        if not isinstance(r, (list, tuple)) or len(r) < 5:
+            continue
+        row = list(r)
+        d = str(row[0]).strip()[:10]
+        raw_r = raw_by_date.get(d)
+        if raw_r is not None:
+            qc = _safe_float(str(row[2]))
+            rc = _safe_float(str(raw_r[2]))
+            # 仅当日期相同且收盘价一致（处于最新一次拆股之后，误差 <= 1.5%）时回填 3 位小数原始价格
+            if rc > 0 and qc > 0 and abs(rc - qc) / rc <= 0.015:
+                row = list(raw_r)
+        merged.append(row)
+    return merged
+
+
+def _fetch_daily_kline_rows_once(
+    norm: str,
+    n: int,
+    fq_mode: str,
+    timeout: float,
+    open_fn: Any,
+) -> list[list[Any]]:
     urls = (
         f"https://ifzq.gtimg.cn/appstock/app/fqkline/get?param={norm},day,,,{n},{fq_mode}",
         f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?_var=&param={norm},day,,,{n},{fq_mode}",
     )
-    open_fn = opener or urllib_request.urlopen
     last_exc: Optional[Exception] = None
     any_ok = False
     for url in urls:
@@ -1104,11 +1136,45 @@ def fetch_daily_kline_rows(
     return []
 
 
+def fetch_daily_kline_rows(
+    code: str,
+    count: int = 80,
+    timeout: float = 6.0,
+    fq: Optional[str] = None,
+    opener: Any = None,
+) -> list[list[Any]]:
+    """拉取腾讯日 K 原始行列表（ifzq.gtimg.cn 主源 + proxy.finance.qq.com 备源）。
+
+    fq=None 时：
+    - 指数走不复权；普通股票走 qfq；
+    - ETF 先拉不复权保留 3 位小数精度，若窗口内检测到拆股/合并跳变（>22%），
+      自动切前复权 qfq 并用不复权回填最新未除权区间 3 位小数，彻底避免 MA144/斐波那契失真。
+    """
+    norm = normalize_code_loose(code)
+    if not norm:
+        return []
+    n = max(15, min(240, int(count)))
+    open_fn = opener or urllib_request.urlopen
+    if fq is None:
+        fq_mode = "" if (is_etf_or_fund(norm) or norm in INDEX_LABEL_MAP) else "qfq"
+    else:
+        fq_mode = str(fq).strip().lower()
+
+    rows = _fetch_daily_kline_rows_once(norm, n, fq_mode, timeout, open_fn)
+    if fq is None and is_etf_or_fund(norm) and _has_price_split_jump(rows):
+        try:
+            qfq_rows = _fetch_daily_kline_rows_once(norm, n, "qfq", timeout, open_fn)
+            if qfq_rows:
+                return _merge_etf_qfq_with_raw_precision(qfq_rows, rows)
+        except Exception:
+            pass
+    return rows
+
+
 def fetch_kline_daily(code: str, count: int = 60, timeout: float = 4.0) -> List[KBar]:
-    """抓最近 count 个交易日的日 KBar 列表（ifzq 主源 + proxy 备源）。"""
+    """抓最近 count 个交易日的日 KBar 列表（ifzq 主源 + proxy 备源，自动兼容 ETF 拆股前复权）。"""
     norm = normalize_a_share_code(code)
-    fq = "" if (is_etf_or_fund(norm) or norm in INDEX_LABEL_MAP) else "qfq"
-    rows = fetch_daily_kline_rows(norm, count=count, timeout=timeout, fq=fq)
+    rows = fetch_daily_kline_rows(norm, count=count, timeout=timeout, fq=None)
     return parse_kline_payload(norm, {"data": {norm: {"day": rows}}})
 
 

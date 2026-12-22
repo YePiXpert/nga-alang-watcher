@@ -107,6 +107,46 @@ class TestCoreMarketData(unittest.TestCase):
         tr = market_data.compute_stock_volume_trend(idata)
         self.assertIn(tr.kind, ("expand", "expand_up"))
 
+    def test_etf_split_auto_switches_to_qfq_and_preserves_3dec_latest_bar(self) -> None:
+        class _Resp:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+
+            def read(self) -> bytes:
+                return self._payload
+
+            def __enter__(self) -> "_Resp":
+                return self
+
+            def __exit__(self, exc_type, exc, tb) -> None:
+                return None
+
+        # 模拟 588170 1拆3：不复权出现 3.579 -> 1.192 跳变，前复权历史平滑但当日被截断为 2 位小数 0.75
+        raw_split_rows = [
+            ["2026-07-03", "3.500", "3.579", "3.600", "3.480", "100000"],
+            ["2026-07-06", "1.212", "1.192", "1.220", "1.180", "300000"],
+            ["2026-12-22", "0.798", "0.754", "0.809", "0.754", "500000"],
+        ]
+        qfq_rows = [
+            ["2026-07-03", "1.167", "1.193", "1.200", "1.160", "100000"],
+            ["2026-07-06", "1.212", "1.192", "1.220", "1.180", "300000"],
+            ["2026-12-22", "0.80", "0.75", "0.81", "0.75", "500000"],
+        ]
+        calls: list[str] = []
+
+        def fake_opener(req, timeout=6.0):
+            calls.append(req.full_url)
+            if ",qfq" in req.full_url:
+                return _Resp(json.dumps({"code": 0, "data": {"sh588170": {"qfqday": qfq_rows}}}).encode("utf-8"))
+            return _Resp(json.dumps({"code": 0, "data": {"sh588170": {"day": raw_split_rows}}}).encode("utf-8"))
+
+        rows = market_data.fetch_daily_kline_rows("sh588170", count=160, opener=fake_opener)
+        self.assertEqual(len(calls), 2)
+        self.assertIn(",qfq", calls[1])
+        # 拆股前历史使用 qfq（1.193 而非 3.579），最新日保留不复权 3 位小数（0.754 而非 0.75）
+        self.assertEqual(rows[0][2], "1.193")
+        self.assertEqual(rows[-1][2], "0.754")
+
 
 if __name__ == "__main__":
     unittest.main()
