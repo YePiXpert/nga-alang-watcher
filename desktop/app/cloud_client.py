@@ -217,3 +217,11 @@ class CloudClient:
             payload={"push": bool(push)},
             timeout=timeout,
         )
+
+    def refresh_crowd(self, timeout: float = 25.0) -> dict[str, Any]:
+        return self._request(
+            "/api/crowd/refresh",
+            method="POST",
+            payload={},
+            timeout=timeout,
+        )

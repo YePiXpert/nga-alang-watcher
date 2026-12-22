@@ -245,6 +245,8 @@ class _CloudWorker(QObject):
                     res = cli.trigger_screener(push=bool((payload or {}).get("push", False)), timeout=90.0)
                 elif kind == "nightly":
                     res = cli.trigger_nightly_review(push=bool((payload or {}).get("push", False)), timeout=210.0)
+                elif kind == "crowd_refresh":
+                    res = cli.refresh_crowd(timeout=25.0)
                 else:
                     res = {}
                 if not self._closing:
@@ -1540,7 +1542,7 @@ class FloaterApp(QObject):
         self._add(m, "批量改成本…", self.open_batch)
         self._add(m, "从同花顺同步持仓…", self.open_sync)
         m.addSeparator()
-        self._add(m, "云端工作台（消息/复盘/选股）…", lambda: self.open_cloud_hub("events"))
+        self._add(m, "云端大脑（阿狼/全楼/复盘）…", lambda: self.open_cloud_hub("events"))
         self._add(m, "立即双向同步", self.sync_cloud_now, enabled=bool(s.cloud_enabled and s.cloud_token))
         self._add(m, "打开网页后台", self.open_cloud_web, enabled=bool(s.cloud_url))
         m.addSeparator()
@@ -1824,7 +1826,7 @@ class FloaterApp(QObject):
                 # 空列表 [] 表示全部静音，严格判定成员关系
                 if cat not in cats:
                     continue
-                tab_map = {"alang": "alang", "screener": "screener", "nightly": "nightly"}
+                tab_map = {"alang": "alang", "crowd": "crowd", "screener": "screener", "nightly": "nightly"}
                 target_tab = tab_map.get(cat, "events")
                 title = (s.alert_disguise_title or str(ev.get("title") or "云端提醒")) if self.palette.stealth else str(ev.get("title") or "云端提醒")
                 raw_body = str(ev.get("body") or "").strip()
@@ -1876,15 +1878,18 @@ class FloaterApp(QObject):
                 if sync_msg:
                     self.toast("云端同步", sync_msg, 4500)
 
+        prev_alang_fp = self._alang_post_fingerprint(self.latest_alang_post())
         if isinstance(data.get("brief"), dict):
             self._cloud_brief = data["brief"]
+        new_alang_fp = self._alang_post_fingerprint(self.latest_alang_post())
+        alang_changed = new_alang_fp != prev_alang_fp
 
         if cfg_dirty:
             self.store.save_config()
 
         if self._cloud_hub is not None:
             self._cloud_hub.set_connection_state(True, int(self.settings.cloud_state_revision or 0))
-            if data.get("events") and self._cloud_hub.isVisible():
+            if (data.get("events") or alang_changed) and self._cloud_hub.isVisible():
                 self.refresh_cloud_hub(force=True)
 
         should_push = False
@@ -1893,9 +1898,9 @@ class FloaterApp(QObject):
             should_push = True
         if self._cloud_dirty:
             should_push = True
-        if not was_online:
+        if not was_online or alang_changed:
             self._render()
-            if remote_rev == 0 and (self.store.holdings or self.store.config.watchlist):
+            if not was_online and remote_rev == 0 and (self.store.holdings or self.store.config.watchlist):
                 should_push = True
         if should_push:
             self.schedule_cloud_push()
@@ -1975,6 +1980,47 @@ class FloaterApp(QObject):
         else:
             self.toast("云端地址未配置", "请先在「设置 → 云端」填写服务地址。", 3500)
 
+    @staticmethod
+    def _alang_post_fingerprint(post: Optional[dict]) -> tuple:
+        if not isinstance(post, dict):
+            return ()
+        return (
+            int(post.get("pid") or 0),
+            int(post.get("lou") or 0),
+            bool(post.get("is_edited", False)),
+            str(post.get("preview") or post.get("body_text") or "")[:80],
+        )
+
+    def latest_alang_post(self) -> Optional[dict]:
+        """返回供主悬浮窗常驻条展示的最新阿狼发言摘要（优先取 15s 轮询的 brief，回退 hub 缓存）。"""
+        s = self.settings
+        if not getattr(s, "cloud_enabled", True) or not getattr(s, "cloud_show_alang_bar", True):
+            return None
+        brief = self._cloud_brief if isinstance(self._cloud_brief, dict) else {}
+        lp = brief.get("latest_alang_post")
+        if not isinstance(lp, dict):
+            hub = self._cloud_hub_cache if isinstance(self._cloud_hub_cache, dict) else {}
+            posts = hub.get("alang_posts") or []
+            lp = posts[0] if posts and isinstance(posts[0], dict) else None
+        if not isinstance(lp, dict):
+            return None
+        body = str(lp.get("body_text") or "").strip()
+        preview = str(lp.get("preview") or "").strip() or " ".join(body.split())[:140]
+        if not preview:
+            return None
+        return {
+            "pid": int(lp.get("pid") or 0),
+            "lou": int(lp.get("lou") or 0),
+            "post_date": str(lp.get("post_date") or ""),
+            "category": str(lp.get("category") or "盘面"),
+            "is_edited": bool(lp.get("is_edited", False)),
+            "quote_author": str(lp.get("quote_author") or ""),
+            "quote_text": str(lp.get("quote_text") or ""),
+            "preview": preview,
+            "body_text": body or preview,
+            "url": str(lp.get("url") or ""),
+        }
+
     def open_cloud_hub(self, tab: str = "events") -> None:
         from app.ui.cloud_hub import CloudHubDialog
 
@@ -2004,10 +2050,15 @@ class FloaterApp(QObject):
     def _on_cloud_hub(self, ok: bool, err: str, hub: dict) -> None:
         if ok and isinstance(hub, dict):
             self.cloud_online = True
+            prev_fp = self._alang_post_fingerprint(self.latest_alang_post())
             self._cloud_hub_cache = hub
+            if isinstance(hub.get("brief"), dict):
+                self._cloud_brief = hub["brief"]
             if self._cloud_hub is not None:
                 self._cloud_hub.set_connection_state(True, int(hub.get("state_revision") or self.settings.cloud_state_revision or 0))
                 self._cloud_hub.update_hub_data(hub)
+            if self._alang_post_fingerprint(self.latest_alang_post()) != prev_fp:
+                self._render()
         elif self._cloud_hub is not None:
             self._cloud_hub.set_connection_state(False, int(self.settings.cloud_state_revision or 0), text=f"○ {err[:24]}")
 
@@ -2028,7 +2079,7 @@ class FloaterApp(QObject):
         cb = self._cloud_action_cbs.pop(req_id, None)
         if cb is not None:
             cb(ok, msg, res)
-        if ok and res and isinstance(res.get("sentinel"), dict):
+        if ok and isinstance(res, dict) and not res.get("reply"):
             self.refresh_cloud_hub(force=True)
 
     def open_settings(self) -> None:

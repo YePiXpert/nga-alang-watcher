@@ -55,13 +55,14 @@ class CloudHubDialog(CardDialog):
     TAB_OPTIONS = (
         ("events", "消息流"),
         ("alang", "阿狼"),
+        ("crowd", "全楼"),
         ("screener", "双跌停"),
         ("nightly", "复盘"),
         ("ask", "问AI"),
     )
 
     def __init__(self, ctl: "FloaterApp", parent: Optional[QWidget] = None) -> None:
-        super().__init__(ctl.palette, "云端大脑", parent=parent, width=468, on_top=ctl.settings.always_on_top)
+        super().__init__(ctl.palette, "云端大脑", parent=parent, width=520, on_top=ctl.settings.always_on_top)
         self.ctl = ctl
         self._hub: Dict[str, Any] = {}
         self._qa_history: List[Dict[str, str]] = []
@@ -107,6 +108,26 @@ class CloudHubDialog(CardDialog):
         # Tab 1: 阿狼
         self.txt_alang = self._make_browser()
         self.stack.addWidget(self.txt_alang)
+
+        # Tab 2: 全楼热议
+        w_crowd = QWidget()
+        lc = QVBoxLayout(w_crowd)
+        lc.setContentsMargins(0, 0, 0, 0)
+        lc.setSpacing(6)
+        crowd_bar = QHBoxLayout()
+        self.lbl_crowd_meta = QLabel("全楼热议同步中...")
+        self.lbl_crowd_meta.setFont(ui_font(11))
+        self.lbl_crowd_meta.setStyleSheet(f"color: {self.pal.t3};")
+        self.btn_run_crowd = QPushButton("刷新全楼")
+        self.btn_run_crowd.setCursor(Qt.PointingHandCursor)
+        self.btn_run_crowd.setFixedHeight(26)
+        self.btn_run_crowd.clicked.connect(self._on_trigger_crowd_refresh)
+        crowd_bar.addWidget(self.lbl_crowd_meta, 1)
+        crowd_bar.addWidget(self.btn_run_crowd)
+        lc.addLayout(crowd_bar)
+        self.txt_crowd = self._make_browser()
+        lc.addWidget(self.txt_crowd, 1)
+        self.stack.addWidget(w_crowd)
 
         # Tab 2: 双跌停
         w_scr = QWidget()
@@ -199,7 +220,7 @@ class CloudHubDialog(CardDialog):
         foot.addWidget(self.btn_web)
         self.body.addLayout(foot)
 
-        self.resize(468 + 44, 540)
+        self.resize(520 + 44, 550)
         self.apply_palette(self.pal)
         self._render_ask()
 
@@ -222,6 +243,7 @@ class CloudHubDialog(CardDialog):
         )
         self.lbl_brief_left.setStyleSheet(f"color:{palette.t1}; border:none; background:transparent;")
         self.lbl_brief_right.setStyleSheet(f"color:{palette.t2}; border:none; background:transparent;")
+        self.lbl_crowd_meta.setStyleSheet(f"color:{palette.t3};")
         self.lbl_scr_meta.setStyleSheet(f"color:{palette.t3};")
         self.lbl_ng_meta.setStyleSheet(f"color:{palette.t3};")
         self.lbl_foot_hint.setStyleSheet(f"color:{palette.t3};")
@@ -229,7 +251,7 @@ class CloudHubDialog(CardDialog):
             f"QTextBrowser{{background:{palette.bg2}; color:{palette.t1}; border:1px solid {palette.line}; "
             f"border-radius:9px; padding:6px;}}"
         )
-        for tb in (self.txt_events, self.txt_alang, self.txt_screener, self.txt_nightly, self.txt_ask):
+        for tb in (self.txt_events, self.txt_alang, self.txt_crowd, self.txt_screener, self.txt_nightly, self.txt_ask):
             tb.setStyleSheet(browser_qss)
         self._render_all()
 
@@ -292,6 +314,11 @@ class CloudHubDialog(CardDialog):
 
         self._render_events(hub.get("events") or [])
         self._render_alang(hub.get("alang_posts") or [])
+        self._render_crowd(
+            hub.get("crowd_posts") or [],
+            hub.get("crowd_summary") or {},
+            hub.get("crowd_ai_summary") or {},
+        )
         self._render_screener(hub.get("screener") or {})
         self._render_nightly(hub.get("nightly_review") or {})
         self._render_ask()
@@ -380,6 +407,13 @@ class CloudHubDialog(CardDialog):
             )
         self._set_html_keep_scroll(self.txt_events, "".join(blocks))
 
+    @staticmethod
+    def _safe_nga_link(url: Any) -> str:
+        u = str(url or "").strip()
+        if u.startswith(("https://bbs.nga.cn/", "https://ngabbs.com/", "https://nga.178.com/")):
+            return f" · <a href='{_esc(u)}' style='color:inherit;text-decoration:none;'>原帖↗</a>"
+        return ""
+
     def _render_alang(self, posts: List[Dict[str, Any]]) -> None:
         if not posts:
             self._set_html_keep_scroll(self.txt_alang, self._card_css() + "<p class='meta'>暂无阿狼发言缓存。</p>")
@@ -389,16 +423,89 @@ class CloudHubDialog(CardDialog):
             lou = _esc(p.get("lou", ""))
             pdate = _esc(str(p.get("post_date") or "")[5:16])
             cat = _esc(p.get("category") or "盘面")
+            edit_tag = " · <span class='ai'>[编辑]</span>" if p.get("is_edited") else ""
+            link_html = self._safe_nga_link(p.get("url"))
             qt = ""
             if p.get("quote_text"):
                 qa = _esc(p.get("quote_author") or "楼友")
                 qt = f"<div class='meta'>回复 {qa}：{_esc(str(p.get('quote_text'))[:80])}</div>"
+            snap_s = str(p.get("market_snapshot") or "").strip()
+            snap_html = f"<div class='meta'>{_esc(snap_s)}</div>" if snap_s else ""
             body = _esc(p.get("body_text") or "").replace("\n", "<br/>")
             blocks.append(
-                f"<div class='card'><div class='meta'>#{lou} · {pdate} · <span class='tag'>[{cat}]</span></div>"
-                f"{qt}<div class='body'>{body}</div></div>"
+                f"<div class='card'><div class='meta'>#{lou} · {pdate} · <span class='tag'>[{cat}]</span>{edit_tag}{link_html}</div>"
+                f"{qt}<div class='body'>{body}</div>{snap_html}</div>"
             )
         self._set_html_keep_scroll(self.txt_alang, "".join(blocks))
+
+    def _render_crowd(
+        self,
+        posts: List[Dict[str, Any]],
+        summary: Dict[str, Any],
+        ai_summary: Dict[str, Any],
+    ) -> None:
+        meta_parts: list[str] = [f"全楼 {len(posts)} 条"]
+        if isinstance(summary, dict):
+            sent_lbl = str(summary.get("sentiment_label") or summary.get("mood_label") or "").strip()
+            if sent_lbl:
+                meta_parts.append(sent_lbl)
+            hi_cnt = int(summary.get("high_score_count") or 0)
+            if hi_cnt > 0:
+                meta_parts.append(f"高赞{hi_cnt}")
+            hot_kw = summary.get("top_keywords") or summary.get("hot_tickers") or []
+            if isinstance(hot_kw, list) and hot_kw:
+                kw_strs = []
+                for item in hot_kw[:3]:
+                    if isinstance(item, (list, tuple)) and item:
+                        kw_strs.append(str(item[0]))
+                    elif isinstance(item, dict) and item.get("word"):
+                        kw_strs.append(str(item["word"]))
+                    elif isinstance(item, str):
+                        kw_strs.append(item)
+                if kw_strs:
+                    meta_parts.append("热词:" + "/".join(kw_strs))
+        self.lbl_crowd_meta.setText(" · ".join(meta_parts) if posts else "暂无全楼缓存，可点右侧刷新全楼")
+
+        blocks = [self._card_css()]
+        if isinstance(ai_summary, dict) and str(ai_summary.get("content") or "").strip():
+            gen_at = _esc(str(ai_summary.get("generated_at") or "")[5:16])
+            model = _esc(ai_summary.get("model") or "")
+            content = _esc(str(ai_summary.get("content") or "").strip()).replace("\n", "<br/>")
+            blocks.append(
+                f"<div class='card'><div class='meta'><span class='tag'>[AI全楼解读]</span> {gen_at} {model}</div>"
+                f"<div class='ai'>{content}</div></div>"
+            )
+
+        if not posts:
+            blocks.append("<p class='meta'>暂无全楼楼友发言缓存，点击右上角「刷新全楼」即可从 VPS 拉取。</p>")
+            self._set_html_keep_scroll(self.txt_crowd, "".join(blocks))
+            return
+
+        role_map = (
+            {"primary": "A", "watch": "W", "crowd": "C"}
+            if self.pal.stealth
+            else {"primary": "主讲", "watch": "关注", "crowd": "楼友"}
+        )
+        for p in posts[:40]:
+            lou = _esc(p.get("lou", ""))
+            pdate = _esc(str(p.get("post_date") or "")[5:16])
+            role = str(p.get("role") or "crowd")
+            role_lbl = role_map.get(role, "楼友")
+            author = _esc(p.get("author_name") or f"UID{p.get('author_id', '')}")
+            score = int(p.get("score") or 0)
+            score_s = f" · 👍{score}" if score > 0 else ""
+            link_html = self._safe_nga_link(p.get("url"))
+            qt = ""
+            if p.get("quote_text"):
+                qa = _esc(p.get("quote_author") or "楼友")
+                qt = f"<div class='meta'>回复 {qa}：{_esc(str(p.get('quote_text'))[:70])}</div>"
+            body = _esc(p.get("body_text") or "").replace("\n", "<br/>")
+            blocks.append(
+                f"<div class='card'><div class='meta'><span class='tag'>[{_esc(role_lbl)}]</span> "
+                f"{author} · #{lou} · {pdate}{score_s}{link_html}</div>"
+                f"{qt}<div class='body'>{body}</div></div>"
+            )
+        self._set_html_keep_scroll(self.txt_crowd, "".join(blocks))
 
     def _render_screener(self, scr: Dict[str, Any]) -> None:
         if not scr or not scr.get("report_text"):
@@ -439,6 +546,17 @@ class CloudHubDialog(CardDialog):
                 f"<div class='body'>{a}</div></div>"
             )
         self.txt_ask.setHtml("".join(blocks))
+
+    def _on_trigger_crowd_refresh(self) -> None:
+        self.btn_run_crowd.setEnabled(False)
+        self.lbl_crowd_meta.setText("正在从 NGA 拉取最新全楼发言...")
+
+        def _done(ok: bool, msg: str, _res: dict) -> None:
+            self.btn_run_crowd.setEnabled(True)
+            if not ok:
+                self.lbl_crowd_meta.setText(msg or "刷新全楼失败")
+
+        self.ctl.run_cloud_action("crowd_refresh", done=_done)
 
     def _on_trigger_screener(self) -> None:
         self.btn_run_scr.setEnabled(False)

@@ -42,6 +42,7 @@ PADX = 12
 HEAD_H = 26
 INDEX_H = 18
 MKT_VOL_H = 18  # 两市量能一行小字
+ALANG_H = 21  # 最新阿狼发言常驻一行摘要
 ROW_H = 23
 SECTION_H = 18  # 合并列表里分隔“持仓”与“自选”的细提示行
 DETAIL_H = 120  # 含分时走势 + 分钟量柱 + 量能均线/持仓双行 + 快捷按钮
@@ -65,6 +66,7 @@ class _Zone:
     action: Callable[[], None]
     cursor: bool = True
     menu_code: str = ""  # 右键弹出这只股票的菜单
+    tooltip: str = ""  # 悬停提示文本（如阿狼完整发言）
 
 
 def muted(pal: Palette, value: Optional[float]) -> QColor:
@@ -119,6 +121,7 @@ class QuietBody(QWidget):
             "hero_spark": ctl._hero_spark() if ctl.settings.quiet_curve else [],
             "items": ctl.index_items(),
             "mv": ctl.market_volume(),
+            "alang_post": ctl.latest_alang_post(),
             "held_rows": held_rows,
             "watch_rows": watch_rows,
         }
@@ -137,6 +140,8 @@ class QuietBody(QWidget):
             fixed += MKT_VOL_H
         if ctl.index_selected:
             fixed += INDEX_DETAIL_H
+        if ctl.latest_alang_post() is not None:
+            fixed += ALANG_H
         held_rows, watch_rows = ctl.unified_rows()
         rows = held_rows + watch_rows
         has_divider = bool(held_rows and watch_rows)
@@ -168,6 +173,9 @@ class QuietBody(QWidget):
         self._hover_pos = QPointF(e.position())
         z = self._zone_at(e.position())
         self.setCursor(Qt.PointingHandCursor if z is not None and z.cursor else Qt.ArrowCursor)
+        tip = z.tooltip if z is not None else ""
+        if tip != self.toolTip():
+            self.setToolTip(tip)
         self.update()
 
     def enterEvent(self, e) -> None:  # type: ignore[override]
@@ -487,6 +495,12 @@ class QuietBody(QWidget):
         p.restore()
         y = bottom
 
+        # 最新阿狼发言一行摘要（点击直达云端大脑「阿狼」页，悬停看全文）
+        alang_post = snap.get("alang_post") if snap is not None else ctl.latest_alang_post()
+        if alang_post is not None:
+            self._paint_alang_row(p, y, alang_post)
+            y += ALANG_H
+
         # 底部：持仓/自选统计、＋自选、仓位、完整面板
         p.setPen(QPen(qc(pal.line), 1.0))
         p.drawLine(QPointF(PADX, y + 2.5), QPointF(CARD_W - PADX, y + 2.5))
@@ -686,6 +700,62 @@ class QuietBody(QWidget):
 
         # 点两市量能行直接展开/收起上证分时+量柱
         self._zones.append(_Zone(QRectF(PADX - 4, y, CARD_W - PADX * 2 + 8, MKT_VOL_H), lambda: ctl.toggle_index("sh000001")))
+
+    def _paint_alang_row(self, p: QPainter, y: float, post: dict) -> None:
+        """精简清单底部常驻一行最新阿狼发言摘要（低调配色 + 悬停全文 + 点击直达）。"""
+        ctl, pal = self.ctl, self.ctl.palette
+        stealth = pal.stealth
+        p.setPen(QPen(qc(pal.line), 1.0))
+        p.drawLine(QPointF(PADX, y + 0.5), QPointF(CARD_W - PADX, y + 0.5))
+
+        row_r = QRectF(4, y + 1.5, CARD_W - 8, ALANG_H - 2.5)
+        if row_r.top() <= self._hover_y < row_r.bottom():
+            p.setPen(Qt.NoPen)
+            p.setBrush(mix(pal.t1, pal.bg, 0.035))
+            p.drawRoundedRect(row_r, 5, 5)
+
+        lou = int(post.get("lou") or 0)
+        pdate = str(post.get("post_date") or "")
+        hhmm = pdate[11:16] if len(pdate) >= 16 else pdate[-5:]
+        preview = str(post.get("preview") or post.get("body_text") or "").strip()
+        prefix = (f"LOG#{lou}" if lou else "LOG") if stealth else (f"阿狼#{lou}" if lou else "阿狼")
+        if post.get("is_edited"):
+            prefix += "*" if stealth else "·编"
+
+        tf = ui_font(10.0, QFont.Medium)
+        bf = ui_font(10.5)
+        nf = num_font(9.5, QFont.Normal)
+        x = float(PADX)
+        pw = QFontMetricsF(tf).horizontalAdvance(prefix)
+        p.setFont(tf)
+        p.setPen(qc(pal.t2) if stealth else mix(pal.accent, pal.t2, 0.72))
+        p.drawText(QRectF(x, y + 1, pw + 2, ALANG_H - 1), Qt.AlignVCenter | Qt.AlignLeft, prefix)
+        x += pw + 6
+
+        tw = QFontMetricsF(nf).horizontalAdvance(hhmm) if hhmm else 0.0
+        if hhmm:
+            p.setFont(nf)
+            p.setPen(qc(pal.t3))
+            p.drawText(QRectF(CARD_W - PADX - tw - 2, y + 1, tw + 2, ALANG_H - 1), Qt.AlignVCenter | Qt.AlignRight, hhmm)
+
+        body_w = max(20.0, CARD_W - PADX - x - (tw + 6 if hhmm else 0.0))
+        p.setFont(bf)
+        p.setPen(qc(pal.t2))
+        elided = QFontMetricsF(bf).elidedText(preview, Qt.ElideRight, body_w)
+        p.drawText(QRectF(x, y + 1, body_w, ALANG_H - 1), Qt.AlignVCenter | Qt.AlignLeft, elided)
+
+        tip_lines = [f"阿狼 #{lou} · {pdate}" + (" [编辑]" if post.get("is_edited") else "")]
+        if post.get("quote_text"):
+            tip_lines.append(f"回复 {post.get('quote_author') or '楼友'}：{str(post['quote_text'])[:80]}")
+        tip_lines.append(str(post.get("body_text") or preview)[:360])
+        tip_lines.append("点击打开云端大脑「阿狼」发言流")
+        self._zones.append(
+            _Zone(
+                QRectF(PADX - 4, y + 1, CARD_W - PADX * 2 + 8, ALANG_H - 1),
+                lambda: ctl.open_cloud_hub("alang"),
+                tooltip="\n".join(tip_lines),
+            )
+        )
 
     def _paint_index_detail(self, p: QPainter, rect: QRectF) -> None:
         """点开的指数：今日分时 + 分钟量柱（能悬停看价量）+ 点位、涨跌、成交额与量比。"""

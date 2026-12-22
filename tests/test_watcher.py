@@ -900,6 +900,65 @@ class TestNgaWatcher(unittest.TestCase):
         self.assertGreater(len(sc_bodies[0].encode("utf-8")), 4000)
         self.assertNotIn("完整剧本请打开 Web 后台查看", sc_bodies[0])
 
+    def test_parse_nga_html_balanced_postcontent_no_tail_leak(self) -> None:
+        """回归测试：postcontent 后紧跟外层 </span> + 附件/脚本/分页栏时绝不向后吞掉页面代码。"""
+        sample_html = (
+            "<html><head><title>测试主帖 NGA玩家社区</title></head><body>"
+            "<script>__PAGE = {0:'/read.php?tid=47288722',1:141,2:141,3:20};"
+            "commonui.userInfo.setAll({\"150058\":{\"uid\":150058,\"username\":\"-阿狼-\"}})</script>"
+            "<table><tr id='post1strow2807'>"
+            "<a href='nuke.php?func=ucp&uid=150058'>-阿狼-</a>"
+            "<a id='pid891633682Anchor'></a>"
+            "<span id='postdate2807'>2026-12-22 15:01</span>"
+            "<span id='postcontentandsubject2807'>"
+            "<span id='postcontent2807' class='postcontent ubbcode'>呐 收盘了 <span class='silver'>注</span> [img]./a.jpg[/img]</span>"
+            "</span><h4 class='silver subtitle postbodysubtitle'>附件</h4><span id='postattach2807'>附件区</span>"
+            "<div id='postsign2807' class='x'></div></td></tr>"
+            "<tr id='post1strow2810'>"
+            "<a href='nuke.php?func=ucp&uid=150058'>-阿狼-</a>"
+            "<a id='pid891634919Anchor'></a>"
+            "<span id='postdate2810'>2026-12-22 15:11</span>"
+            "<span id='postcontentandsubject2810'>"
+            "<span id='postcontent2810' class='postcontent ubbcode'>只做好我最擅长的方向。</span>"
+            "</span>\t<div class='clear'></div><div id='postsign2810'></div></td></tr></table>"
+            "<script>commonui.postArg.proc(2810)</script>"
+            "<span id='pageBtnHere' class='x'></span>"
+            "</body></html>"
+        ).encode("gb18030")
+
+        res = watcher.parse_nga_html(sample_html, tid=47288722, target_author_id=150058)
+        self.assertEqual(len(res.posts), 2)
+        by_lou = {p.lou: p for p in res.posts}
+        self.assertNotIn("postattach", by_lou[2807].body_text)
+        self.assertNotIn("</span>", by_lou[2807].body_text)
+        self.assertIn("呐 收盘了", by_lou[2807].body_text)
+        self.assertEqual(by_lou[2810].body_text, "只做好我最擅长的方向。")
+        self.assertNotIn("pageBtnHere", by_lou[2810].body_text)
+        self.assertNotIn("postArg.proc", by_lou[2810].body_text)
+
+    def test_append_recent_posts_jsonl_dedups_edited_pid(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            jpath = Path(td) / "recent_posts.jsonl"
+            p1 = watcher.NgaPost(
+                tid=47288722, pid=891634919, lou=2810, author_id=150058, author_name="-阿狼-",
+                post_date="2026-12-22 15:11", timestamp=1797923460, raw_content="初版",
+                quote_author="", quote_text="", body_text="初版内容", image_count=0,
+                image_urls=[], category="盘面", url="https://bbs.nga.cn/read.php?tid=47288722&pid=891634919&to=1",
+            )
+            p1_edit = watcher.NgaPost(
+                tid=47288722, pid=891634919, lou=2810, author_id=150058, author_name="-阿狼-",
+                post_date="2026-12-22 15:11", timestamp=1797923460, raw_content="编辑版",
+                quote_author="", quote_text="", body_text="编辑后完整内容", image_count=0,
+                image_urls=[], category="盘面", url="https://bbs.nga.cn/read.php?tid=47288722&pid=891634919&to=1",
+                is_edited=True,
+            )
+            watcher.append_recent_posts_jsonl(jpath, [p1])
+            watcher.append_recent_posts_jsonl(jpath, [p1_edit])
+            loaded = watcher.load_recent_posts_jsonl(jpath, limit=20)
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]["body_text"], "编辑后完整内容")
+            self.assertTrue(loaded[0]["is_edited"])
+
 
 if __name__ == "__main__":
     unittest.main()

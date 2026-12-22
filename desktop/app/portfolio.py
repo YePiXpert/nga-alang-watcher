@@ -119,6 +119,7 @@ class AppSettings:
     cloud_toast_categories: List[str] = field(
         default_factory=lambda: ["sentinel", "volume", "alang", "screener", "nightly"]
     )
+    cloud_show_alang_bar: bool = True
     local_alerts_when_cloud_online: bool = False
     # 旧版（v3 及以前）字段，只在迁移到账本时读取
     today_closed_pnl: float = 0.0
@@ -370,6 +371,7 @@ def load_config(path: Optional[Path] = None) -> AppConfig:
         cloud_box_high=_opt_cfg_float("cloud_box_high"),
         cloud_stop_loss=_opt_cfg_float("cloud_stop_loss"),
         cloud_toast_categories=toast_cats,
+        cloud_show_alang_bar=bool(s_raw.get("cloud_show_alang_bar", True)),
         local_alerts_when_cloud_online=bool(s_raw.get("local_alerts_when_cloud_online", False)),
         today_closed_pnl=float(s_raw.get("today_closed_pnl", 0.0) or 0.0),
         today_closed_pnl_date=str(s_raw.get("today_closed_pnl_date", "")).strip(),

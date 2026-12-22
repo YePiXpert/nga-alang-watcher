@@ -102,6 +102,43 @@ class TestDesktopCloudSync(unittest.TestCase):
             self.assertFalse(changed3)
             self.assertEqual(len(store.ledger.entries), after_len)
 
+    def test_cloud_client_refresh_crowd_and_alang_bar_setting_roundtrip(self) -> None:
+        captured: list[tuple[str, str, dict[str, str]]] = []
+
+        class _Resp:
+            def __init__(self, body: dict) -> None:
+                self._b = json.dumps(body).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._b
+
+            def __enter__(self) -> "_Resp":
+                return self
+
+            def __exit__(self, *a) -> None:
+                return None
+
+        def fake_urlopen(req, timeout=8.0):
+            hdrs = {k.lower(): v for k, v in req.header_items()}
+            captured.append((req.get_method(), req.full_url, hdrs))
+            return _Resp({"ok": True, "message": "全楼已刷新", "posts": []})
+
+        cli = cloud_client.CloudClient("https://server.yep.li", token="tok_xyz")
+        with mock.patch.object(cloud_client.urllib_request, "urlopen", side_effect=fake_urlopen):
+            res = cli.refresh_crowd()
+        self.assertTrue(res["ok"])
+        self.assertEqual(captured[0][0], "POST")
+        self.assertTrue(captured[0][1].endswith("/api/crowd/refresh"))
+        self.assertEqual(captured[0][2].get("x-api-token"), "tok_xyz")
+
+        with tempfile.TemporaryDirectory() as td:
+            store = Store(Path(td))
+            self.assertTrue(store.config.settings.cloud_show_alang_bar)
+            store.config.settings.cloud_show_alang_bar = False
+            store.save_config()
+            store2 = Store(Path(td))
+            self.assertFalse(store2.config.settings.cloud_show_alang_bar)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -456,6 +456,14 @@ def clean_bbcode(text: str) -> tuple[str, int]:
     s = re.sub(r"\[pid=[^\]]*\].*?\[/pid\]", "", s, flags=re.IGNORECASE | re.DOTALL)
     s = re.sub(r"\[/?(?:b|i|u|color|size|align|font|h|list|table|tr|td|code|quote|flash|dice|randomblock)(?:=[^\]]*)?\]", "", s, flags=re.IGNORECASE)
 
+    # 去除 NGA 正文中偶发夹带的内联 HTML 标签（在 html.unescape 前执行，不误伤用户手打的 < > 符号）
+    s = re.sub(
+        r"</?(?:span|font|b|i|u|strong|em|sub|sup|p|div|h[1-6])(?:\s[^>]*)?>",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    )
+
     # HTML 实体解码与空白收敛
     s = html.unescape(s)
     s = re.sub(r"\r\n?", "\n", s)
@@ -746,6 +754,34 @@ def is_cookie_configured(cookie: str) -> bool:
     return "ngaPassportUid=" in c and "ngaPassportCid=" in c
 
 
+def _extract_postcontent_html(block: str, lou: int) -> str:
+    """按同名标签嵌套深度精确提取 postcontent{lou} 内部 HTML，避免嵌套标签截断或吞掉楼层尾部代码。"""
+    open_m = re.search(
+        rf"<(span|p)\s+id=['\"]postcontent{lou}['\"][^>]*>",
+        block,
+        flags=re.IGNORECASE,
+    )
+    if not open_m:
+        return ""
+    tag = open_m.group(1).lower()
+    start = open_m.end()
+    depth = 1
+    first_close_pos: int | None = None
+    tag_re = re.compile(rf"<(/?){tag}(?:\s[^>]*)?>", flags=re.IGNORECASE)
+    for tm in tag_re.finditer(block, pos=start):
+        if tm.group(1):
+            if first_close_pos is None:
+                first_close_pos = tm.start()
+            depth -= 1
+            if depth == 0:
+                return block[start : tm.start()]
+        elif not tm.group(0).rstrip().endswith("/>"):
+            depth += 1
+    if first_close_pos is not None:
+        return block[start:first_close_pos]
+    return ""
+
+
 def parse_nga_html(
     raw_bytes: bytes,
     tid: int,
@@ -835,19 +871,8 @@ def parse_nga_html(
         date_m = re.search(rf"id='postdate{lou}'[^>]*>(.*?)</span>", block, flags=re.IGNORECASE | re.DOTALL)
         post_date = html.unescape(date_m.group(1)).strip() if date_m else ""
 
-        # 提取正文 BBCode（优先匹配到外层正文闭合锚点，兼容正文中嵌套 <span>）
-        content_m = re.search(
-            rf"<(span|p)\s+id='postcontent{lou}'[^>]*>(.*?)</\1>(?=\s*(?:<script|<br\s*/?>\s*<div|</div>|</td>|<div\s+id='postsign|$))",
-            block,
-            flags=re.IGNORECASE | re.DOTALL,
-        )
-        if not content_m:
-            content_m = re.search(
-                rf"<(span|p)\s+id='postcontent{lou}'[^>]*>(.*?)</\1>",
-                block,
-                flags=re.IGNORECASE | re.DOTALL,
-            )
-        raw_content = content_m.group(2) if content_m else ""
+        # 提取正文 BBCode（按同名标签嵌套深度精确闭合，既兼容嵌套 <span> 也不吞掉后续附件/脚本）
+        raw_content = _extract_postcontent_html(block, lou)
 
         # 解析时间戳
         ts = 0
@@ -1739,6 +1764,8 @@ def append_recent_posts_jsonl(jsonl_path: Path, posts: list[NgaPost], max_keep: 
         existing = load_recent_posts_jsonl(jsonl_path, limit=max_keep)
         ordered = list(reversed(existing))
         for p in posts:
+            if p.pid > 0:
+                ordered = [item for item in ordered if int(item.get("pid") or 0) != p.pid]
             ordered.append(
                 {
                     "tid": p.tid,

@@ -595,13 +595,53 @@ class TestWebUiServer(unittest.TestCase):
             self.assertEqual(code, 409)
             self.assertTrue(conf_res.get("conflict"))
 
-        # 6. /api/sync/hub 返回完整聚合面板数据
+        # 6. /api/sync/hub 返回完整聚合面板数据（含阿狼最新发言、全楼讨论及角色标记）
+        p_init = watcher.NgaPost(
+            tid=47288722, pid=9001, lou=2810, author_id=150058, author_name="-阿狼-",
+            post_date="2026-12-22 15:11", timestamp=1797923460, raw_content="初版",
+            quote_author="", quote_text="", body_text="初版正文", image_count=0,
+            image_urls=[], category="盘面", url="https://bbs.nga.cn/read.php?tid=47288722&pid=9001&to=1",
+        )
+        p_edit = watcher.NgaPost(
+            tid=47288722, pid=9001, lou=2810, author_id=150058, author_name="-阿狼-",
+            post_date="2026-12-22 15:11", timestamp=1797923460, raw_content="编辑版",
+            quote_author="", quote_text="", body_text="控好亏损\n只做擅长方向", image_count=0,
+            image_urls=[], category="盘面", url="https://bbs.nga.cn/read.php?tid=47288722&pid=9001&to=1",
+            is_edited=True,
+        )
+        self.manager._record_posts([p_init], is_preview=False)
+        self.manager._record_posts([p_edit], is_preview=False)
+        self.manager.crowd_posts = [
+            {"pid": 9101, "lou": 175254, "author_id": 67274430, "author_name": "楼友A", "post_date": "2026-12-22 20:01", "body_text": "看好半导体", "score": 5},
+            {"pid": 9001, "lou": 2810, "author_id": 150058, "author_name": "-阿狼-", "post_date": "2026-12-22 15:11", "body_text": "控好亏损", "score": 20},
+        ]
+        self.manager.crowd_summary = {"total_posts": 2, "high_score_count": 1}
+        self.manager.latest_ai_summary = {"generated_at": "2026-12-22 20:05", "model": "deepseek", "content": "全楼偏谨慎"}
+
+        code, poll_res2 = tok_req("/api/sync/poll?since_id=0&state_rev=0")
+        self.assertEqual(code, 200)
+        lp = poll_res2["brief"]["latest_alang_post"]
+        self.assertIsNotNone(lp)
+        self.assertEqual(lp["lou"], 2810)
+        self.assertTrue(lp["is_edited"])
+        self.assertEqual(lp["preview"], "控好亏损 只做擅长方向")
+        self.assertEqual(poll_res2["brief"]["crowd_count"], 2)
+
         code, hub_res = tok_req("/api/sync/hub")
         self.assertEqual(code, 200)
         self.assertTrue(hub_res["ok"])
         self.assertIn("events", hub_res)
         self.assertIn("brief", hub_res)
         self.assertIn("sentinel_config", hub_res)
+        # 同 pid 编辑记录只保留最新 1 条，不重复
+        matching_9001 = [p for p in hub_res["alang_posts"] if p.get("pid") == 9001]
+        self.assertEqual(len(matching_9001), 1)
+        self.assertTrue(matching_9001[0]["is_edited"])
+        # 全楼讨论与 AI 解读一并同步给桌面端
+        self.assertEqual(len(hub_res["crowd_posts"]), 2)
+        self.assertEqual(hub_res["crowd_posts"][0]["role"], "crowd")
+        self.assertEqual(hub_res["crowd_posts"][1]["role"], "primary")
+        self.assertEqual(hub_res["crowd_ai_summary"]["content"], "全楼偏谨慎")
 
 
 if __name__ == "__main__":

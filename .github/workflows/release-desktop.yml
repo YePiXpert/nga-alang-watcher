@@ -1,0 +1,108 @@
+name: Build & Release StockFloater (Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "是否发布到 GitHub Releases（勾选则自动发版，不勾选仅产出可下载构建包）"
+        required: false
+        type: boolean
+        default: true
+      release_tag:
+        description: "发版标签名（留空则自动使用 vYYYY.MM.DD-HHMM）"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "desktop/requirements.txt"
+
+      - name: Create desktop build venv & install dependencies
+        run: |
+          python -m venv .venv-desktop
+          .\.venv-desktop\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv-desktop\Scripts\python.exe -m pip install -r desktop/requirements.txt
+
+      - name: Run unit tests
+        run: |
+          .\.venv-desktop\Scripts\python.exe -m unittest discover -s tests -v
+
+      - name: Build single-file StockFloater.exe
+        run: |
+          .\desktop\build_exe.ps1
+
+      - name: Verify executable & compute SHA256
+        run: |
+          $exe = Resolve-Path "desktop\dist\StockFloater.exe"
+          $item = Get-Item $exe
+          if ($item.Length -lt 5MB) {
+            throw "StockFloater.exe 体积异常偏小: $($item.Length) bytes"
+          }
+          $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  StockFloater.exe" | Out-File -FilePath "desktop\dist\SHA256SUMS.txt" -Encoding ascii -NoNewline
+          Write-Host ("Built {0} ({1:N1} MB) SHA256={2}" -f $item.Name, ($item.Length / 1MB), $hash)
+
+      - name: Upload workflow build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StockFloater-windows-x64
+          path: |
+            desktop/dist/StockFloater.exe
+            desktop/dist/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ($env:GITHUB_REF.StartsWith("refs/tags/")) {
+            $tag = $env:GITHUB_REF.Substring("refs/tags/".Length)
+          } else {
+            $tag = "${{ inputs.release_tag }}".Trim()
+            if (-not $tag) {
+              $bj = [System.TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTime]::UtcNow, "China Standard Time")
+              $tag = "v" + $bj.ToString("yyyy.MM.dd-HHmm")
+            }
+          }
+          Write-Host "Publishing GitHub Release: $tag"
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+          if ($exists) {
+            gh release upload $tag "desktop/dist/StockFloater.exe" "desktop/dist/SHA256SUMS.txt" --clobber
+          } else {
+            gh release create $tag "desktop/dist/StockFloater.exe" "desktop/dist/SHA256SUMS.txt" `
+              --target $env:GITHUB_SHA `
+              --title "StockFloater $tag" `
+              --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "GitHub Release 发布失败 (exit $LASTEXITCODE)"
+          }

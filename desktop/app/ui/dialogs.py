@@ -2956,7 +2956,7 @@ class SettingsDialog(_Dialog):
         cat_row.setSpacing(6)
         cur_cats = set(getattr(self.s, "cloud_toast_categories", ["sentinel", "volume", "alang", "screener", "nightly"]) or [])
         self.cloud_cat_btns: Dict[str, QPushButton] = {}
-        for ck, clbl in (("sentinel", "哨兵"), ("volume", "两市量能"), ("alang", "阿狼"), ("screener", "双跌停"), ("nightly", "复盘")):
+        for ck, clbl in (("sentinel", "哨兵"), ("volume", "两市量能"), ("alang", "阿狼"), ("crowd", "全楼"), ("screener", "双跌停"), ("nightly", "复盘")):
             b = QPushButton(clbl)
             b.setObjectName("chip")
             b.setCheckable(True)
@@ -2968,6 +2968,10 @@ class SettingsDialog(_Dialog):
             self.cloud_cat_btns[ck] = b
         cat_row.addStretch(1)
         v2.addLayout(cat_row)
+        self.t_cloud_alang_bar = Toggle("主悬浮窗常驻最新阿狼发言条", self.pal, tip="在精简清单与完整面板底部显示阿狼最新发言摘要，点击直达阿狼发言页")
+        self.t_cloud_alang_bar.setChecked(bool(getattr(self.s, "cloud_show_alang_bar", True)))
+        v2.addSpacing(4)
+        v2.addWidget(self.t_cloud_alang_bar)
         self.t_local_dup = Toggle("云端在线时仍保留本地重复弹窗", self.pal, tip="默认关闭，避免电脑与手机重复弹出两套不同提醒")
         self.t_local_dup.setChecked(bool(getattr(self.s, "local_alerts_when_cloud_online", False)))
         v2.addSpacing(4)
@@ -3152,6 +3156,7 @@ class SettingsDialog(_Dialog):
         old_cloud_url = str(getattr(self.store.config.settings, "cloud_url", "") or "").strip()
         s.cloud_url = new_cloud_url
         s.cloud_token = self._cloud_token
+        s.cloud_show_alang_bar = self.t_cloud_alang_bar.isChecked()
         s.local_alerts_when_cloud_online = self.t_local_dup.isChecked()
         s.cloud_toast_categories = [k for k, b in self.cloud_cat_btns.items() if b.isChecked()]
         # 弹窗开着的时候球可能被拖过、排序和自选可能在面板上改过：这些以现在的为准

@@ -105,7 +105,18 @@ class MonitorManager:
             watcher.save_config(self.config_path, self.cfg)
 
         self.recent_posts: deque[dict[str, Any]] = deque(maxlen=100)
-        for item in reversed(watcher.load_recent_posts_jsonl(self.logs_dir / "recent_posts.jsonl", limit=100)):
+        seen_init_pids: set[int] = set()
+        dedup_init: list[dict[str, Any]] = []
+        for item in watcher.load_recent_posts_jsonl(self.logs_dir / "recent_posts.jsonl", limit=120):
+            pid_val = int(item.get("pid") or 0)
+            if pid_val > 0:
+                if pid_val in seen_init_pids:
+                    continue
+                seen_init_pids.add(pid_val)
+            dedup_init.append(item)
+            if len(dedup_init) >= 100:
+                break
+        for item in reversed(dedup_init):
             self.recent_posts.appendleft(item)
         self.crowd_jsonl_path = self.logs_dir / "crowd_posts.jsonl"
         self.ai_summary_path = self.logs_dir / "latest_ai_summary.json"
@@ -608,18 +619,26 @@ class MonitorManager:
 
     def _record_posts(self, posts: list[watcher.NgaPost], is_preview: bool = False) -> None:
         with self._lock:
-            existing_keys = {
-                (item.get("pid"), item.get("is_preview", False), item.get("is_edited", False), item.get("body_text", ""))
-                for item in self.recent_posts
-            }
             for p in posts:
-                key = (p.pid, is_preview, p.is_edited, p.body_text)
-                if key in existing_keys:
-                    continue
+                if not is_preview and p.pid > 0:
+                    # 原楼编辑或重复入队时按 pid 覆盖旧记录，保持最新内容置顶且不出现重复楼层
+                    kept = [
+                        item for item in self.recent_posts
+                        if not (int(item.get("pid") or 0) == p.pid and not item.get("is_preview", False))
+                    ]
+                    self.recent_posts = deque(kept, maxlen=self.recent_posts.maxlen)
+                else:
+                    if any(
+                        int(item.get("pid") or 0) == p.pid
+                        and bool(item.get("is_preview", False)) == is_preview
+                        and bool(item.get("is_edited", False)) == p.is_edited
+                        and str(item.get("body_text") or "") == p.body_text
+                        for item in self.recent_posts
+                    ):
+                        continue
                 item = asdict(p)
                 item["is_preview"] = is_preview
                 self.recent_posts.appendleft(item)
-                existing_keys.add(key)
 
     def start(self) -> tuple[bool, str]:
         prev_thread: threading.Thread | None = None
@@ -1190,6 +1209,24 @@ class MonitorManager:
             elif chg >= 1.5:
                 light, sig_text = "bull", "偏强运行"
 
+        latest_alang_post: dict[str, Any] | None = None
+        if self.recent_posts:
+            lp = self.recent_posts[0]
+            raw_body = str(lp.get("body_text") or "").strip()
+            preview_line = " ".join(raw_body.split())[:140]
+            latest_alang_post = {
+                "pid": int(lp.get("pid") or 0),
+                "lou": int(lp.get("lou") or 0),
+                "post_date": str(lp.get("post_date") or ""),
+                "category": str(lp.get("category") or "盘面"),
+                "is_edited": bool(lp.get("is_edited", False)),
+                "quote_author": str(lp.get("quote_author") or ""),
+                "quote_text": str(lp.get("quote_text") or "")[:100],
+                "preview": preview_line,
+                "body_text": raw_body[:450],
+                "url": str(lp.get("url") or ""),
+            }
+
         return {
             "symbol_code": str(s_cfg.get("symbol") or "sh588170"),
             "symbol_name": str(sym.get("name") or s_cfg.get("symbol_name") or "588170"),
@@ -1208,6 +1245,8 @@ class MonitorManager:
             "intraday_t": t_sig,
             "swing_protection": swp,
             "ma55_symbol": ma55_sym,
+            "latest_alang_post": latest_alang_post,
+            "crowd_count": len(self.crowd_posts),
             "snapshot_at": str(snap.get("updated_at") or ""),
         }
 
@@ -1235,6 +1274,17 @@ class MonitorManager:
             brief = self._build_sync_brief_locked()
             s_cfg = self.get_sentinel_config()
             posts = [dict(p) for p in self.recent_posts][:25]
+            crowd_cfg = self.cfg.get("crowd") or {}
+            watch_set = {int(x) for x in (crowd_cfg.get("watch_authors") or []) if str(x).isdigit()}
+            primary_id = int(self.cfg.get("author_id", 150058))
+            crowd_out: list[dict[str, Any]] = []
+            for item in self.crowd_posts[:45]:
+                copied = dict(item)
+                aid = int(copied.get("author_id") or 0)
+                copied["role"] = "primary" if aid == primary_id else ("watch" if aid in watch_set else "crowd")
+                crowd_out.append(copied)
+            crowd_summary = dict(self.crowd_summary)
+            crowd_ai_summary = dict(self.latest_ai_summary)
             scr = dict(self.latest_screen)
             nightly = dict(self.latest_nightly_review)
             cur_rev = int(s_cfg.get("sync_revision", 0) or 0)
@@ -1244,6 +1294,9 @@ class MonitorManager:
             "brief": brief,
             "events": events,
             "alang_posts": posts,
+            "crowd_posts": crowd_out,
+            "crowd_summary": crowd_summary,
+            "crowd_ai_summary": crowd_ai_summary,
             "screener": scr,
             "nightly_review": nightly,
             "sentinel_config": {

@@ -400,6 +400,109 @@ class MarketVolBar(QWidget):
         p.end()
 
 
+class AlangPostBar(QWidget):
+    """完整面板底部常驻条：展示最新一条阿狼发言，点击左/中直达「阿狼」，点右侧「全楼 ›」直达「全楼热议」。"""
+
+    HEIGHT = 34
+    clicked = Signal(str)
+
+    def __init__(self, ctl: "FloaterApp", parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.ctl = ctl
+        self._post: Optional[dict] = None
+        self._hover = False
+        self._crowd_rect = QRectF()
+        self.setFixedSize(CARD_W, self.HEIGHT)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def set_post(self, post: Optional[dict]) -> None:
+        self._post = post
+        if not isinstance(post, dict):
+            self.setToolTip("")
+        else:
+            lou = int(post.get("lou") or 0)
+            pdate = str(post.get("post_date") or "")
+            lines = [f"阿狼 #{lou} · {pdate}" + (" [编辑]" if post.get("is_edited") else "")]
+            if post.get("quote_text"):
+                lines.append(f"回复 {post.get('quote_author') or '楼友'}：{str(post['quote_text'])[:80]}")
+            lines.append(str(post.get("body_text") or post.get("preview") or "")[:400])
+            lines.append("点击查看阿狼发言 · 点右侧「全楼」看全楼热议")
+            self.setToolTip("\n".join(lines))
+        self.update()
+
+    def enterEvent(self, e) -> None:  # type: ignore[override]
+        self._hover = True
+        self.update()
+
+    def leaveEvent(self, e) -> None:  # type: ignore[override]
+        self._hover = False
+        self.update()
+
+    def mousePressEvent(self, e) -> None:  # type: ignore[override]
+        e.accept()
+
+    def mouseReleaseEvent(self, e) -> None:  # type: ignore[override]
+        if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):
+            tab = "crowd" if self._crowd_rect.contains(e.position()) else "alang"
+            self.clicked.emit(tab)
+        e.accept()
+
+    def paintEvent(self, e) -> None:  # type: ignore[override]
+        post = self._post
+        if not isinstance(post, dict):
+            return
+        pal = self.ctl.palette
+        stealth = pal.stealth
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        r = QRectF(12, 3, CARD_W - 24, 26)
+        p.setPen(Qt.NoPen)
+        p.setBrush(mix(pal.t1, pal.bg2, 0.05) if self._hover else qc(pal.bg2))
+        p.drawRoundedRect(r, 8, 8)
+
+        lou = int(post.get("lou") or 0)
+        pdate = str(post.get("post_date") or "")
+        hhmm = pdate[11:16] if len(pdate) >= 16 else pdate[-5:]
+        preview = str(post.get("preview") or post.get("body_text") or "").strip()
+        tag = (f"LOG#{lou}" if lou else "LOG") if stealth else (f"阿狼#{lou}" if lou else "阿狼")
+        if post.get("is_edited"):
+            tag += "*" if stealth else "·编"
+
+        tf = ui_font(10.5, QFont.DemiBold)
+        bf = ui_font(11.0)
+        nf = num_font(10.0, QFont.Normal)
+        cf = ui_font(10.5)
+        base = baseline_in(r, bf)
+
+        x = r.left() + 9
+        p.setFont(tf)
+        p.setPen(qc(pal.t2) if stealth else qc(pal.accent))
+        p.drawText(QPointF(x, base), tag)
+        x += QFontMetricsF(tf).horizontalAdvance(tag) + 7
+
+        crowd_txt = "BRD›" if stealth else "全楼›"
+        cw = QFontMetricsF(cf).horizontalAdvance(crowd_txt)
+        crowd_x = r.right() - 8 - cw
+        self._crowd_rect = QRectF(crowd_x - 5, r.top(), cw + 13, r.height())
+        p.setFont(cf)
+        p.setPen(qc(pal.t3) if stealth else mix(pal.accent, pal.t2, 0.65))
+        p.drawText(QPointF(crowd_x, base), crowd_txt)
+
+        right_edge = crowd_x - 6
+        if hhmm:
+            tw = QFontMetricsF(nf).horizontalAdvance(hhmm)
+            p.setFont(nf)
+            p.setPen(qc(pal.t3))
+            p.drawText(QPointF(right_edge - tw, base), hhmm)
+            right_edge -= tw + 6
+
+        body_w = max(20.0, right_edge - x)
+        p.setFont(bf)
+        p.setPen(qc(pal.t1 if not stealth else pal.t2))
+        p.drawText(QPointF(x, base), elide(preview, bf, body_w))
+        p.end()
+
+
 # ====================================================================== 标签栏、列头
 
 
@@ -1055,6 +1158,11 @@ class PanelWindow(QWidget):
         self.empty.setVisible(False)
         col.addWidget(self.empty)
 
+        self.alang_bar = AlangPostBar(ctl, self.card)
+        self.alang_bar.clicked.connect(ctl.open_cloud_hub)
+        self.alang_bar.setVisible(False)
+        col.addWidget(self.alang_bar)
+
         self.fade_edge = FadeEdge(ctl, self.card)
         self.fade_edge.setVisible(False)
         bar = self.scroll.verticalScrollBar()
@@ -1095,6 +1203,7 @@ class PanelWindow(QWidget):
         )
         self.detail.apply_palette()
         self.index_detail.apply_palette()
+        self.alang_bar.update()
         self.update()
 
     def paintEvent(self, e) -> None:  # type: ignore[override]
@@ -1115,6 +1224,10 @@ class PanelWindow(QWidget):
         mv = ctl.market_volume()
         self.market_vol_bar.setVisible(mv is not None)
         self.market_vol_bar.set_data(mv)
+
+        ap = ctl.latest_alang_post()
+        self.alang_bar.setVisible(ap is not None)
+        self.alang_bar.set_post(ap)
 
         if ctl.index_selected:
             if self.index_detail.code != ctl.index_selected or self.index_detail.isHidden():
@@ -1245,6 +1358,8 @@ class PanelWindow(QWidget):
             fixed += self.market_vol_bar.height()
         if not self.index_detail.isHidden():
             fixed += self.index_detail.sizeHint().height()
+        if not self.alang_bar.isHidden():
+            fixed += self.alang_bar.height()
         if not self.scroll.isHidden():
             fixed += self.cols.height()
             content = len(self._rows) * ROW_H + 6
