@@ -1142,15 +1142,23 @@ def compute_daily_technicals_from_rows(
     live_price: Optional[float] = None,
     today_str: str = "",
 ) -> dict[str, Any]:
-    """计算日线 MA5/10/13/20/34/60 与 BOLL(20,2) 技术指标。"""
-    closes: list[tuple[str, float]] = []
+    """计算日线 MA5/10/13/20/34/60/144、BOLL(20,2)、前日高低收与 13 日波段高低点。"""
+    parsed: list[tuple[str, float, float, float, float, float]] = []
     for r in rows or []:
         if not isinstance(r, (list, tuple)) or len(r) < 3:
             continue
         try:
-            closes.append((str(r[0]).strip(), float(r[2])))
+            d = str(r[0]).strip()
+            o = float(r[1]) if len(r) > 1 else float(r[2])
+            c = float(r[2])
+            h = float(r[3]) if len(r) > 3 else max(o, c)
+            lo = float(r[4]) if len(r) > 4 else min(o, c)
+            v = max(0.0, float(r[5])) if len(r) > 5 else 0.0
+            parsed.append((d, o, c, h, lo, v))
         except (TypeError, ValueError):
             continue
+
+    closes: list[tuple[str, float]] = [(d, c) for d, _o, c, _h, _lo, _v in parsed]
 
     if live_price is not None and live_price > 0:
         d_str = today_str.strip()
@@ -1160,10 +1168,14 @@ def compute_daily_technicals_from_rows(
             if now_bj.weekday() < 5 and (now_bj.hour, now_bj.minute) >= (9, 25):
                 d_str = now_bj.strftime("%Y-%m-%d")
         if d_str:
+            lp = float(live_price)
             if closes and closes[-1][0] == d_str:
-                closes[-1] = (d_str, float(live_price))
+                closes[-1] = (d_str, lp)
+                d0, o0, _c0, h0, lo0, v0 = parsed[-1]
+                parsed[-1] = (d0, o0, lp, max(h0, lp) if h0 > 0 else lp, min(lo0, lp) if lo0 > 0 else lp, v0)
             elif not closes or d_str > closes[-1][0]:
-                closes.append((d_str, float(live_price)))
+                closes.append((d_str, lp))
+                parsed.append((d_str, lp, lp, lp, lp, 0.0))
 
     vals = [c for _, c in closes if c > 0]
     out: dict[str, Any] = {
@@ -1174,10 +1186,17 @@ def compute_daily_technicals_from_rows(
         "ma20": None,
         "ma34": None,
         "ma60": None,
+        "ma144": None,
         "boll_upper": None,
         "boll_mid": None,
         "boll_lower": None,
         "boll_pos_pct": None,
+        "prev_high": None,
+        "prev_low": None,
+        "prev_close": None,
+        "low_13d": None,
+        "high_13d": None,
+        "vol_ratio_20d": None,
     }
     if not vals:
         return out
@@ -1185,7 +1204,7 @@ def compute_daily_technicals_from_rows(
     def _ma(n: int) -> Optional[float]:
         return round(sum(vals[-n:]) / n, 4) if len(vals) >= n else None
 
-    for n in (5, 10, 13, 20, 34, 60):
+    for n in (5, 10, 13, 20, 34, 60, 144):
         out[f"ma{n}"] = _ma(n)
 
     if len(vals) >= 20:
@@ -1201,6 +1220,31 @@ def compute_daily_technicals_from_rows(
         cur = vals[-1]
         if upper > lower:
             out["boll_pos_pct"] = round((cur - lower) / (upper - lower) * 100.0, 1)
+
+    # 前一交易日高低收（用于跳空缺口与支撑/压力参考）
+    if len(parsed) >= 2:
+        prev_bar = parsed[-2]
+        if prev_bar[3] > 0:
+            out["prev_high"] = round(prev_bar[3], 4)
+        if prev_bar[4] > 0:
+            out["prev_low"] = round(prev_bar[4], 4)
+        if prev_bar[2] > 0:
+            out["prev_close"] = round(prev_bar[2], 4)
+
+    # 近 13 个交易日波段低点/高点（阿狼 13 日止损保护线基础）
+    recent13 = parsed[-13:]
+    lows13 = [b[4] for b in recent13 if b[4] > 0]
+    highs13 = [b[3] for b in recent13 if b[3] > 0]
+    if lows13:
+        out["low_13d"] = round(min(lows13), 4)
+    if highs13:
+        out["high_13d"] = round(max(highs13), 4)
+
+    vols_pos = [b[5] for b in parsed if b[5] > 0]
+    if len(vols_pos) >= 21:
+        avg20_v = sum(vols_pos[-21:-1]) / 20.0
+        if avg20_v > 0:
+            out["vol_ratio_20d"] = round(vols_pos[-1] / avg20_v, 2)
     return out
 
 
@@ -1218,7 +1262,7 @@ class MinBar:
 
 @dataclass(frozen=True)
 class Ma55Snapshot:
-    """15m / 60m MA55 与量能共振快照。"""
+    """15m / 60m MA20·MA55·MA233 均线结构与量能共振快照（兰斯洛t 多周期通解 + 量价共振）。"""
 
     period: str
     ma55: float
@@ -1230,6 +1274,16 @@ class Ma55Snapshot:
     dist_pct: float = 0.0
     signal: str = ""
     signal_label: str = ""
+    ma20: Optional[float] = None
+    prev_ma20: Optional[float] = None
+    ma233: Optional[float] = None
+    prev_ma233: Optional[float] = None
+    ma20_signal: str = ""
+    ma20_signal_label: str = ""
+    ma233_above_close: Optional[bool] = None
+    dist_ma233_pct: Optional[float] = None
+    ma55_slope: Optional[float] = None
+    ma233_slope: Optional[float] = None
 
 
 def parse_mkline_payload(code: str, period: str, payload: dict) -> List[MinBar]:
@@ -1386,6 +1440,48 @@ def compute_ma55_snapshot(
         signal = "resist_stall"
         signal_label = f"冲{ptag}55滞涨"
 
+    # 补充兰斯洛t 体系的 MA20（试探加仓/首段减仓）与 MA233（上方做T参考位）
+    ma20 = sum(closes[-20:]) / 20.0
+    prev_ma20 = sum(closes[-21:-1]) / 20.0
+    cur_open = valid[-1].open if (len(closes) == len(valid)) else cur_price
+    is_red_bar = cur_price >= cur_open
+    near_ma20 = abs(cur_price - ma20) / ma20 <= 0.004 if ma20 > 0 else False
+    # 检测近 4 根内是否先击穿 MA20 后首根红 K 收回
+    had_recent_break_ma20 = False
+    if len(closes) >= 25:
+        for k in range(2, 6):
+            past_c = closes[-k]
+            past_m20 = sum(closes[-k - 19 : -k + 1]) / 20.0
+            if past_c < past_m20 * 0.999:
+                had_recent_break_ma20 = True
+                break
+    ma20_signal = ""
+    ma20_signal_label = ""
+    if prev_close >= prev_ma20 * 0.999 and cur_price < ma20 * 0.997:
+        ma20_signal = "break_down_ma20"
+        ma20_signal_label = f"跌破{ptag}20"
+    elif is_red_bar and cur_price >= ma20 * 0.998 and (near_ma20 or cur_low <= ma20 * 1.004):
+        if had_recent_break_ma20:
+            ma20_signal = "break_reclaim_ma20"
+            ma20_signal_label = f"击穿收回{ptag}20"
+        else:
+            ma20_signal = "hold_at_ma20"
+            ma20_signal_label = f"回踩承接{ptag}20"
+
+    ma233: Optional[float] = None
+    prev_ma233: Optional[float] = None
+    ma233_above_close: Optional[bool] = None
+    dist_ma233_pct: Optional[float] = None
+    ma233_slope: Optional[float] = None
+    if len(closes) >= 233:
+        ma233 = sum(closes[-233:]) / 233.0
+        ma233_above_close = ma233 > cur_price
+        if cur_price > 0:
+            dist_ma233_pct = (ma233 / cur_price - 1.0) * 100.0
+        if len(closes) >= 234:
+            prev_ma233 = sum(closes[-234:-1]) / 233.0
+            ma233_slope = ma233 - prev_ma233
+
     return Ma55Snapshot(
         period=period,
         ma55=ma55,
@@ -1397,6 +1493,16 @@ def compute_ma55_snapshot(
         dist_pct=(cur_price / ma55 - 1.0) * 100.0,
         signal=signal,
         signal_label=signal_label,
+        ma20=ma20,
+        prev_ma20=prev_ma20,
+        ma233=ma233,
+        prev_ma233=prev_ma233,
+        ma20_signal=ma20_signal,
+        ma20_signal_label=ma20_signal_label,
+        ma233_above_close=ma233_above_close,
+        dist_ma233_pct=dist_ma233_pct,
+        ma55_slope=ma55 - prev_ma55,
+        ma233_slope=ma233_slope,
     )
 
 

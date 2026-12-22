@@ -59,6 +59,12 @@ def infer_event_category(group: str = "", title: str = "", explicit: str = "") -
             "[高抛区]",
             "[止损破位]",
             "[风控红线]",
+            "[牛熊底线",
+            "[做T禁买红线]",
+            "[低开缺口卖点]",
+            "[5日线利润保护]",
+            "[15m233",
+            "[13日止损",
             "[防跳水",
             "[放转缩]",
             "[异动",
@@ -85,7 +91,21 @@ def infer_event_level(level: str = "", title: str = "") -> str:
     if lv == "timesensitive":
         return "urgent"
     t = str(title or "")
-    if any(k in t for k in ("[止损", "[风控红线]", "[防跳水", "[重点", "[高抛区]", "[低吸区]")):
+    if any(
+        k in t
+        for k in (
+            "[止损",
+            "[风控红线]",
+            "[牛熊底线",
+            "[做T禁买红线]",
+            "[低开缺口卖点]",
+            "[5日线利润保护]",
+            "[防跳水",
+            "[重点",
+            "[高抛区]",
+            "[低吸区]",
+        )
+    ):
         return "important"
     return "normal"
 

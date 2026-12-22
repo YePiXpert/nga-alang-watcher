@@ -924,6 +924,8 @@ class MonitorManager:
             "enable_dive_warning",
             "enable_ai_alert_brief",
             "enable_market_volume_alert",
+            "enable_t_window_alerts",
+            "enable_profit_guard_alert",
             "push_alerts",
             "nightly_review_enabled",
             "nightly_review_push",
@@ -1169,11 +1171,18 @@ class MonitorManager:
         box_low = float(s_cfg.get("box_low", 0.766) or 0)
         box_high = float(s_cfg.get("box_high", 0.831) or 0)
 
+        reg = snap.get("regime") or {}
+        t_sig = snap.get("intraday_t") or {}
+        swp = snap.get("swing_protection") or {}
+        ma55_sym = ((snap.get("ma55") or {}).get("symbol") or {}) if isinstance(snap.get("ma55"), dict) else {}
+
         light = "neutral"
         sig_text = "箱体观察"
         if price > 0:
             if stop > 0 and price <= stop:
                 light, sig_text = "danger", f"破防守 {stop:.3f}"
+            elif str(reg.get("effective_state") or "") == "RISK":
+                light, sig_text = "danger", f"RISK·{reg.get('break_kind') or '控仓≤30%'}"
             elif box_high > 0 and price >= box_high * 0.996:
                 light, sig_text = "caution", f"近高抛 {box_high:.3f}"
             elif box_low > 0 and price <= box_low * 1.004:
@@ -1195,6 +1204,10 @@ class MonitorManager:
             "signal_text": sig_text,
             "market_volume": mv,
             "sentiment": sent,
+            "regime": reg,
+            "intraday_t": t_sig,
+            "swing_protection": swp,
+            "ma55_symbol": ma55_sym,
             "snapshot_at": str(snap.get("updated_at") or ""),
         }
 
@@ -1919,6 +1932,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
 
       <div id="sentGauges" class="kpi-grid"></div>
+      <div id="sentStrategyGrid" class="kpi-grid" style="margin-top:10px;"></div>
 
       <div class="ai-card" style="margin-top:12px;">
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
@@ -1955,7 +1969,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
       <div id="sentScreenerCard" class="ai-card" style="margin-top:12px; border-color:#34d399; background:#0f172a;">
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-          <strong>🎯 缩量双跌停 · 六条焚决筛选结果（纯机械验证 / 含近7日龙虎榜）</strong>
+          <strong>🎯 缩量双跌停 · 六条焚决（边缘打野模块·固定小仓 / 含近7日龙虎榜）</strong>
           <span id="sentScreenerMeta" class="hint" style="margin:0;"></span>
         </div>
         <div id="sentScreenerBody" class="ai-body"></div>
@@ -2046,7 +2060,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="check-row">
         <label><input id="sCfgEnabled" type="checkbox" /> 开启盘面策略哨兵</label>
         <label><input id="sCfgFade" type="checkbox" /> 检测急跌后“放转缩”</label>
-        <label><input id="sCfgMa55" type="checkbox" /> 开启 15m/60m 55线量能提醒</label>
+        <label><input id="sCfgMa55" type="checkbox" /> 开启 15m/60m MA20·55·233 提醒</label>
+        <label><input id="sCfgTWindow" type="checkbox" /> 开启黄白线做T禁买红线/低开缺口卖点</label>
+        <label><input id="sCfgProfitGuard" type="checkbox" /> 开启盈利单 5 日线利润保护</label>
         <label><input id="sCfgDive" type="checkbox" /> 开启“防跳水·权重背离”预警</label>
         <label><input id="sCfgAiAlert" type="checkbox" /> 触发盘面告警自动附带 AI 研判</label>
         <label><input id="sCfgPush" type="checkbox" /> 盘中信号推手机</label>
@@ -2630,6 +2646,8 @@ async function saveSentinelConfig() {
     enabled: document.getElementById('sCfgEnabled').checked,
     enable_volume_fade: document.getElementById('sCfgFade').checked,
     enable_ma55_alerts: document.getElementById('sCfgMa55').checked,
+    enable_t_window_alerts: document.getElementById('sCfgTWindow').checked,
+    enable_profit_guard_alert: document.getElementById('sCfgProfitGuard').checked,
     enable_dive_warning: document.getElementById('sCfgDive').checked,
     enable_ai_alert_brief: document.getElementById('sCfgAiAlert').checked,
     push_alerts: document.getElementById('sCfgPush').checked,
@@ -2676,6 +2694,8 @@ function renderSentinel(fillForm = false) {
     document.getElementById('sCfgEnabled').checked = sc.enabled !== false;
     document.getElementById('sCfgFade').checked = sc.enable_volume_fade !== false;
     document.getElementById('sCfgMa55').checked = sc.enable_ma55_alerts !== false;
+    document.getElementById('sCfgTWindow').checked = sc.enable_t_window_alerts !== false;
+    document.getElementById('sCfgProfitGuard').checked = sc.enable_profit_guard_alert !== false;
     document.getElementById('sCfgDive').checked = sc.enable_dive_warning !== false;
     document.getElementById('sCfgAiAlert').checked = sc.enable_ai_alert_brief !== false;
     document.getElementById('sCfgPush').checked = sc.push_alerts !== false;
@@ -2798,14 +2818,17 @@ function renderSentinel(fillForm = false) {
     const m60Sym = (snap.ma55 && snap.ma55.symbol && snap.ma55.symbol.m60) ? snap.ma55.symbol.m60 : {};
     let m55Txt = '';
     if (Number(m15Sym.ma55 || 0) > 0) {
+      const m20s = Number(m15Sym.ma20 || 0) > 0 ? `20=${Number(m15Sym.ma20).toFixed(3)} / ` : '';
       const vr = (m15Sym.vol_ratio !== null && m15Sym.vol_ratio !== undefined) ? ` 量${m15Sym.vol_ratio}x` : '';
       const sig = m15Sym.signal_label ? ` [${esc(m15Sym.signal_label)}]` : '';
-      m55Txt = `<span>15m55 ${Number(m15Sym.ma55).toFixed(3)}${vr}${sig}` +
-        (Number(m60Sym.ma55 || 0) > 0 ? ` / 60m55 ${Number(m60Sym.ma55).toFixed(3)}` : '') + `</span>`;
+      const m233s = Number(m15Sym.ma233 || 0) > 0 ? ` / 233=${Number(m15Sym.ma233).toFixed(3)}` : '';
+      m55Txt = `<span>兰斯洛t 15m：${m20s}55=${Number(m15Sym.ma55).toFixed(3)}${vr}${sig}${m233s}` +
+        (Number(m60Sym.ma55 || 0) > 0 ? ` | 60m55=${Number(m60Sym.ma55).toFixed(3)}` : '') + `</span>`;
     }
+    const ma144Txt = Number(tech.ma144 || 0) > 0 ? ` / MA144 ${Number(tech.ma144).toFixed(3)}` : '';
     document.getElementById('sentTechLabels').innerHTML =
       `<span>止损 ${stop.toFixed(3)}</span>` +
-      `<span>MA13 ${Number(tech.ma13 || 0).toFixed(3)} / MA60 ${Number(tech.ma60 || 0).toFixed(3)}</span>` +
+      `<span>MA5 ${Number(tech.ma5 || 0).toFixed(3)} / MA13 ${Number(tech.ma13 || 0).toFixed(3)} / MA60 ${Number(tech.ma60 || 0).toFixed(3)}${ma144Txt}</span>` +
       m55Txt +
       `<span>BOLL ${bollLo.toFixed(3)} / ${Number(tech.boll_mid || 0).toFixed(3)} / ${bollUp.toFixed(3)}</span>`;
   }
@@ -2837,6 +2860,56 @@ function renderSentinel(fillForm = false) {
       <div class="kpi-sub" style="margin-top:6px; font-size:13px; color:#e2e8f0;">${wHtml || '--'}</div>
     </div>
   ` : '';
+
+  const reg = snap.regime || {};
+  const swp = snap.swing_protection || {};
+  const tSig = snap.intraday_t || {};
+  const stratEl = document.getElementById('sentStrategyGrid');
+  if (stratEl) {
+    const cards = [];
+    if (reg.effective_state) {
+      const stCls = reg.effective_state === 'UPTREND' ? 'up-color' : (reg.effective_state === 'RISK' ? 'dn-color' : '');
+      const ma144Info = reg.ma144 ? `上证 MA144=${Number(reg.ma144).toFixed(1)} (${Number(reg.ma144_dist_pct || 0) >= 0 ? '+' : ''}${Number(reg.ma144_dist_pct || 0).toFixed(2)}%)` : 'MA144 样本不足';
+      cards.push(`
+        <div class="kpi-box">
+          <div class="kpi-label">🐺 阿狼主体系 · 三层权限链</div>
+          <div class="kpi-val ${stCls}">${esc(reg.effective_state)} · ${esc(reg.state_label || '')}</div>
+          <div class="kpi-sub">仓位上限：${esc(reg.position_cap || '')}<br/>阶段：${esc(reg.stage || '')} | ${esc(ma144Info)}</div>
+        </div>
+      `);
+    }
+    if (tSig.window_label) {
+      const rls = Array.isArray(tSig.forbid_redlines) ? tSig.forbid_redlines : [];
+      const als = Array.isArray(tSig.allow_signals) ? tSig.allow_signals : [];
+      const tCls = rls.length || tSig.low_open_gap_fail_sell ? 'dn-color' : (als.length ? 'up-color' : '');
+      const extraWarn = [
+        rls.length ? `禁买：${rls.map(r => r.label).join('、')}` : '',
+        als.length ? `信号：${als.map(a => a.label).join('、')}` : '',
+        tSig.low_open_gap_fail_sell ? '⚠️低开3×15m未过缺口卖点' : '',
+        tSig.chase_5pct_redline ? '⚠️+5%禁追红线' : '',
+      ].filter(Boolean).join(' | ');
+      cards.push(`
+        <div class="kpi-box">
+          <div class="kpi-label">⚡ 阿狼 15m 做T盘口 · ${esc(tSig.window_label)}</div>
+          <div class="kpi-val ${tCls}" style="font-size:15px;">${esc(tSig.t_permission || '--')}</div>
+          <div class="kpi-sub">${esc(tSig.yellow_white_label || '')}<br/>${esc(tSig.gap_note || '')}${extraWarn ? '<br/>' + esc(extraWarn) : ''}</div>
+        </div>
+      `);
+    }
+    if (swp.f382) {
+      const rub = swp.rubbing_line || {};
+      const rubTxt = rub.triggered ? `<br/>揉搓线：${esc(rub.detail || rub.label)}` : '';
+      const guardTxt = swp.ma5_profit_breached ? ' | ⚠️盈利跌破MA5' : '';
+      cards.push(`
+        <div class="kpi-box">
+          <div class="kpi-label">📐 斐波那契 / 13日止损 / 揉搓线</div>
+          <div class="kpi-val" style="font-size:15px;">0.382=${Number(swp.f382).toFixed(3)} · 0.618=${Number(swp.f618 || 0).toFixed(3)}</div>
+          <div class="kpi-sub">${esc(swp.fib_zone || '')}${guardTxt}<br/>13日破底止损 ${Number(swp.stop_13d_price || 0).toFixed(3)} | 日/周通道 ${Number(swp.day_channel_stop || 0).toFixed(3)}/${Number(swp.week_channel_stop || 0).toFixed(3)}${rubTxt}</div>
+        </div>
+      `);
+    }
+    stratEl.innerHTML = cards.join('');
+  }
 
   const sAiCard = document.getElementById('sentAiCard');
   if (aiSum && aiSum.content) {

@@ -274,8 +274,10 @@ class CloudHubDialog(CardDialog):
                 "danger": pal.up if not pal.stealth else pal.t1,
             }.get(light, pal.t3)
             sig_t = str(brief.get("signal_text") or "箱体观察")
+            reg = brief.get("regime") or {}
+            reg_tag = f" [{reg['effective_state']}]" if isinstance(reg, dict) and reg.get("effective_state") else ""
             px_s = f"{sym_p:.3f} ({sym_chg:+.2f}%)" if sym_p > 0 else "--"
-            self.lbl_brief_left.setText(f"<span style='color:{dot};'>●</span> {_esc(sig_t)} · {px_s}")
+            self.lbl_brief_left.setText(f"<span style='color:{dot};'>●</span> {_esc(sig_t)}{_esc(reg_tag)} · {px_s}")
             mv = brief.get("market_volume") or {}
             sent = brief.get("sentiment") or {}
             r_parts = []
@@ -316,11 +318,52 @@ class CloudHubDialog(CardDialog):
         if sb is not None and old_val > 0:
             sb.setValue(min(old_val, sb.maximum()))
 
+    def _render_strategy_card(self, brief: Dict[str, Any]) -> str:
+        """在事件流顶部渲染阿狼主体系权限/做T/斐波那契与兰斯洛t均线概览卡。"""
+        reg = brief.get("regime") or {}
+        t_sig = brief.get("intraday_t") or {}
+        swp = brief.get("swing_protection") or {}
+        m15 = ((brief.get("ma55_symbol") or {}).get("m15") or {}) if isinstance(brief.get("ma55_symbol"), dict) else {}
+        lines: list[str] = []
+        if isinstance(reg, dict) and reg.get("effective_state"):
+            m144 = f" · MA144={float(reg['ma144']):.1f}" if reg.get("ma144") else ""
+            lines.append(
+                f"<b>阿狼权限：</b>{_esc(reg['effective_state'])}（{_esc(reg.get('state_label') or '')}）· "
+                f"{_esc(reg.get('position_cap') or '')}{m144}"
+            )
+        if isinstance(t_sig, dict) and t_sig.get("window_label"):
+            rls = "、".join(str(r.get("label") or "") for r in (t_sig.get("forbid_redlines") or []) if isinstance(r, dict))
+            warn = f" · <span class='ai'>禁买：{rls}</span>" if rls else ""
+            if t_sig.get("low_open_gap_fail_sell"):
+                warn += " · <span class='ai'>⚠️低开3×15m缺口卖点</span>"
+            lines.append(
+                f"<b>15m做T：</b>{_esc(t_sig.get('t_permission') or '')} · {_esc(t_sig.get('yellow_white_label') or '')}{warn}"
+            )
+        if isinstance(swp, dict) and swp.get("f382"):
+            rub = swp.get("rubbing_line") or {}
+            rub_s = f" · 揉搓:{_esc(rub.get('label') or '')}" if rub.get("triggered") else ""
+            lines.append(
+                f"<b>斐波/止损：</b>0.382={float(swp['f382']):.3f} / 0.618={float(swp.get('f618') or 0):.3f} · "
+                f"13日止损={float(swp.get('stop_13d_price') or 0):.3f}{rub_s}"
+            )
+        if isinstance(m15, dict) and m15.get("ma55"):
+            m20_s = f"20={float(m15['ma20']):.3f} / " if m15.get("ma20") else ""
+            m233_s = f" / 233={float(m15['ma233']):.3f}" if m15.get("ma233") else ""
+            lines.append(f"<b>兰斯洛t 15m：</b>{m20_s}55={float(m15['ma55']):.3f}{m233_s}")
+        if not lines:
+            return ""
+        return "<div class='card'>" + "<div class='body'>" + "<br/>".join(lines) + "</div></div>"
+
     def _render_events(self, events: List[Dict[str, Any]]) -> None:
+        brief = (self._hub or {}).get("brief") or {}
+        strat_card = self._render_strategy_card(brief)
         if not events:
-            self._set_html_keep_scroll(self.txt_events, self._card_css() + "<p class='meta'>暂无云端事件，等待盘中信号或点击右上角刷新。</p>")
+            self._set_html_keep_scroll(
+                self.txt_events,
+                self._card_css() + strat_card + "<p class='meta'>暂无云端事件，等待盘中信号或点击右上角刷新。</p>",
+            )
             return
-        blocks: list[str] = [self._card_css()]
+        blocks: list[str] = [self._card_css(), strat_card]
         for ev in events[:40]:
             t_s = _esc(str(ev.get("time_str") or "")[5:16])
             cat = _cat_label(str(ev.get("category") or ""), self.pal.stealth)
@@ -365,7 +408,7 @@ class CloudHubDialog(CardDialog):
         cands = scr.get("candidates") or []
         sent = scr.get("sentiment") or {}
         s_txt = f" | {sent['summary']}" if sent.get("summary") else ""
-        self.lbl_scr_meta.setText(f"{scr.get('date', '')} · 跌停{scr.get('pool_total', 0)} · 入围{len(cands)}{s_txt}")
+        self.lbl_scr_meta.setText(f"【边缘打野·固定小仓】{scr.get('date', '')} · 跌停{scr.get('pool_total', 0)} · 入围{len(cands)}{s_txt}")
         self._set_html_keep_scroll(self.txt_screener, self._card_css() + f"<pre>{_esc(scr.get('report_text') or '')}</pre>")
 
     def _render_nightly(self, rev: Dict[str, Any]) -> None:

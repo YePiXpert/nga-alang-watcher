@@ -13,7 +13,7 @@ from typing import Any, Callable
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 
-from core import market_data, sentiment as core_sentiment
+from core import market_data, sentiment as core_sentiment, strategy as core_strategy
 from core.storage import read_json_dict, write_json_atomic
 from server import security as server_security
 
@@ -61,6 +61,8 @@ def default_sentinel_config() -> dict[str, Any]:
         "enable_dive_warning": True,
         "enable_ai_alert_brief": True,
         "enable_market_volume_alert": True,
+        "enable_t_window_alerts": True,
+        "enable_profit_guard_alert": True,
         "push_alerts": True,
         "nightly_review_enabled": True,
         "nightly_review_time": "20:30",
@@ -288,17 +290,25 @@ def compute_ma55_state(
     live_price: float | None = None,
     now_bj: datetime | None = None,
 ) -> dict[str, Any]:
-    """复用 core.market_data.compute_ma55_snapshot 计算 15m/60m MA55 与量能共振状态。"""
+    """复用 core.market_data.compute_ma55_snapshot 计算 15m/60m MA20·MA55·MA233 与量能共振状态。"""
     empty: dict[str, Any] = {
         "period": period,
+        "ma20": 0.0,
         "ma55": 0.0,
+        "ma233": 0.0,
         "prev_ma55": 0.0,
         "prev_close": 0.0,
         "cur_price": 0.0,
         "vol_ratio": None,
         "dist_pct": None,
+        "dist_ma233_pct": None,
+        "ma233_above_close": None,
+        "ma55_slope": None,
+        "ma233_slope": None,
         "signal": "",
         "signal_label": "",
+        "ma20_signal": "",
+        "ma20_signal_label": "",
     }
     bars: list[market_data.MinBar] = []
     for r in rows or []:
@@ -326,14 +336,22 @@ def compute_ma55_state(
         return empty
     return {
         "period": snap.period,
+        "ma20": round(snap.ma20, 4) if snap.ma20 is not None else 0.0,
         "ma55": round(snap.ma55, 4),
+        "ma233": round(snap.ma233, 4) if snap.ma233 is not None else 0.0,
         "prev_ma55": round(snap.prev_ma55, 4),
         "prev_close": round(snap.prev_close, 4),
         "cur_price": round(snap.cur_price, 4),
         "vol_ratio": round(snap.vol_ratio, 2) if snap.vol_ratio is not None else None,
         "dist_pct": round(snap.dist_pct, 2),
+        "dist_ma233_pct": round(snap.dist_ma233_pct, 2) if snap.dist_ma233_pct is not None else None,
+        "ma233_above_close": snap.ma233_above_close,
+        "ma55_slope": round(snap.ma55_slope, 5) if snap.ma55_slope is not None else None,
+        "ma233_slope": round(snap.ma233_slope, 5) if snap.ma233_slope is not None else None,
         "signal": snap.signal,
         "signal_label": snap.signal_label,
+        "ma20_signal": snap.ma20_signal,
+        "ma20_signal_label": snap.ma20_signal_label,
     }
 
 
@@ -370,12 +388,29 @@ def compute_technicals(
     live_price: float | None = None,
     today_str: str = "",
 ) -> dict[str, Any]:
-    """复用 core.market_data.compute_daily_technicals_from_rows 计算日线均线与 BOLL(20, 2)。"""
+    """复用 core.market_data.compute_daily_technicals_from_rows 计算日线均线（含 MA144）与 BOLL(20, 2)。"""
     raw = market_data.compute_daily_technicals_from_rows(rows, live_price=live_price, today_str=today_str)
     res: dict[str, Any] = {"count": int(raw.get("count") or 0)}
-    for k in ("ma5", "ma10", "ma13", "ma20", "ma34", "ma60", "boll_upper", "boll_mid", "boll_lower"):
+    for k in (
+        "ma5",
+        "ma10",
+        "ma13",
+        "ma20",
+        "ma34",
+        "ma60",
+        "ma144",
+        "boll_upper",
+        "boll_mid",
+        "boll_lower",
+        "prev_high",
+        "prev_low",
+        "prev_close",
+        "low_13d",
+        "high_13d",
+    ):
         res[k] = float(raw[k]) if raw.get(k) is not None else 0.0
     res["boll_pos_pct"] = raw.get("boll_pos_pct")
+    res["vol_ratio_20d"] = raw.get("vol_ratio_20d")
     return res
 
 
@@ -757,6 +792,99 @@ def evaluate_sentinel_signals(
                 " | ".join(parts) + "\n提示：两市量能结构切换阶段，放量看主流权重/半导体承接，缩量防冲高回落。",
             )
 
+    # 11) 阿狼牛熊底线（日 K MA144）跌破预警（区分放量破位与缩量跌破观察）
+    regime = snapshot.get("regime") or {}
+    if isinstance(regime, dict) and bool(regime.get("below_ma144")) and float(regime.get("ma144") or 0) > 0:
+        if _can_fire("ma144_breach"):
+            ma144_val = float(regime["ma144"])
+            bk = str(regime.get("break_kind") or "跌破144线")
+            _emit(
+                "ma144_breach",
+                f"[牛熊底线告警] 上证 {idx_price:.2f} {bk} (MA144={ma144_val:.2f})",
+                (
+                    f"阿狼体系最后牛熊底线 日K MA144={ma144_val:.2f}（现 {idx_price:.2f}，{bk}）。\n"
+                    f"当前建议权限：{regime.get('effective_state', 'RISK')} / {regime.get('position_cap', '≤30%')}。\n"
+                    f"纪律：不做熊市和下跌浪；收盘未放量收回 144 线前禁止扩大总仓位。"
+                ),
+                level="timeSensitive",
+            )
+
+    # 12) 阿狼 15 分钟做 T 禁买红线（黄线放量下穿白线）与低开横盘 3 根 15m 未过缺口卖点
+    intraday_t = snapshot.get("intraday_t") or {}
+    if bool(s_cfg.get("enable_t_window_alerts", True)) and isinstance(intraday_t, dict):
+        redlines = intraday_t.get("forbid_redlines") or []
+        if any(isinstance(r, dict) and r.get("code") == "yellow_cross_down_expand" for r in redlines):
+            if _can_fire("t_redline_yellow_down", cooldown_sec=2700):
+                _emit(
+                    "t_redline_yellow_down",
+                    f"[做T禁买红线] 黄线放量下穿白线（风格差 {intraday_t.get('style_diff', '--')}%）",
+                    (
+                        f"触发阿狼做T第一禁买红线：黄线迅速下穿白线并伴随放量。\n"
+                        f"当前窗口：{intraday_t.get('window_label', '--')} | {intraday_t.get('gap_note', '')}\n"
+                        f"纪律：立即停止一切加仓动作，逢高减出机动 T 仓防守。"
+                    ),
+                    level="timeSensitive",
+                )
+        if bool(intraday_t.get("low_open_gap_fail_sell")) and _can_fire("low_open_gap_fail_sell"):
+            target_txt = str(intraday_t.get("low_open_gap_fail_target") or "盘面")
+            _emit(
+                "low_open_gap_fail_sell",
+                f"[低开缺口卖点] {target_txt}低开反抽未过缺口且横盘3根15m仍弱",
+                (
+                    f"触发阿狼日内低开标准卖点（早盘横盘 3 根 15 分钟 K 线未收回昨收缺口）。\n"
+                    f"纪律：机动 T 仓可逢反抽减仓锁风险，卖出后不强迫当天接回。"
+                ),
+                level="timeSensitive",
+            )
+
+    # 13) 阿狼止盈第一铁律：盈利单跌破 5 日线被动止盈提醒（附 13:00-14:30 止损避开段提示）
+    swing_p = snapshot.get("swing_protection") or {}
+    pos_info = snapshot.get("position") or {}
+    if (
+        bool(s_cfg.get("enable_profit_guard_alert", True))
+        and isinstance(swing_p, dict)
+        and bool(swing_p.get("ma5_profit_breached"))
+        and float(pos_info.get("shares") or 0) > 0
+        and float(pos_info.get("pnl_pct") or 0) >= 1.5
+        and _can_fire("ma5_profit_guard")
+    ):
+        ma5_v = float(tech.get("ma5") or 0)
+        avoid_note = (
+            "\n注：当前处于 13:00–14:30 午后噪声段，按阿狼纪律止损/被动保护优先在早盘或尾盘确认。"
+            if bool(intraday_t.get("stop_loss_avoid_window"))
+            else ""
+        )
+        _emit(
+            "ma5_profit_guard",
+            f"[5日线利润保护] {sym_name} 现{price:.3f} 跌破MA5({ma5_v:.3f})（浮盈{float(pos_info.get('pnl_pct') or 0):+.2f}%）",
+            (
+                f"阿狼止盈第一铁律：绝不让盈利单重新变亏损。当前仍浮盈 {float(pos_info.get('pnl') or 0):+.0f} 元，"
+                f"现价 {price:.3f} 已回落至 MA5({ma5_v:.3f}) 下方，关注收盘能否收回或先兑现确定性利润。{avoid_note}"
+            ),
+            level="timeSensitive",
+        )
+
+    # 14) 兰斯洛t 15m MA233 上方做 T 压力位提示（仅在 MA233 位于现价上方且临近 0.6% 时提醒）
+    sym_m15_node = ((ma55_block.get("symbol") or {}).get("m15") or {}) if isinstance(ma55_block, dict) else {}
+    m233_val = float(sym_m15_node.get("ma233") or 0)
+    dist_233 = sym_m15_node.get("dist_ma233_pct")
+    if (
+        bool(s_cfg.get("enable_ma55_alerts", True))
+        and m233_val > 0
+        and dist_233 is not None
+        and -0.25 <= float(dist_233) <= 0.60
+        and chg_pct > 0
+        and _can_fire("ma233_t_target")
+    ):
+        _emit(
+            "ma233_t_target",
+            f"[15m233做T位] {sym_name} 触近上方15m MA233({m233_val:.3f}) 现{price:.3f}",
+            (
+                f"兰斯洛t 15m 趋势战法参考：现价 {price:.3f} 逼近上方 15m MA233（{m233_val:.3f}，距 {float(dist_233):+.2f}%）。\n"
+                f"若系 15m MA55 回踩承接的筹码，此处可考虑做 T 减一部分（加仓单除外）。"
+            ),
+        )
+
     return signals
 
 
@@ -811,19 +939,62 @@ def format_sentinel_context_for_ai(snapshot: dict[str, Any]) -> str:
     idx_m15 = ((ma55.get("index") or {}).get("m15") or {}) if isinstance(ma55, dict) else {}
     idx_m60 = ((ma55.get("index") or {}).get("m60") or {}) if isinstance(ma55, dict) else {}
     sym_55_parts: list[str] = []
+    if sym_m15.get("ma20"):
+        m20_t = f"/{sym_m15['ma20_signal_label']}" if sym_m15.get("ma20_signal_label") else ""
+        sym_55_parts.append(f"15m20={sym_m15['ma20']}{m20_t}")
     if sym_m15.get("ma55"):
         tag = f"/{sym_m15['signal_label']}" if sym_m15.get("signal_label") else ""
         vr = f"(量{sym_m15['vol_ratio']}x)" if sym_m15.get("vol_ratio") is not None else ""
         sym_55_parts.append(f"15m55={sym_m15['ma55']}{vr}{tag}")
+    if sym_m15.get("ma233"):
+        d233 = f"(距{sym_m15['dist_ma233_pct']:+.2f}%)" if sym_m15.get("dist_ma233_pct") is not None else ""
+        sym_55_parts.append(f"15m233={sym_m15['ma233']}{d233}")
     if sym_m60.get("ma55"):
         tag = f"/{sym_m60['signal_label']}" if sym_m60.get("signal_label") else ""
         sym_55_parts.append(f"60m55={sym_m60['ma55']}{tag}")
-    sym_55_suffix = f" | {' '.join(sym_55_parts)}" if sym_55_parts else ""
+    sym_55_suffix = f" | 兰斯洛t均线：{' '.join(sym_55_parts)}" if sym_55_parts else ""
+    ma144_txt = f" MA144={tech['ma144']}" if tech.get("ma144") else ""
     lines.append(
         f"技术与箱体：箱体 {s_cfg.get('box_low', 0.766)}~{s_cfg.get('box_high', 0.831)}（止损 {s_cfg.get('stop_loss', 0.753)}）| "
         f"BOLL {tech.get('boll_lower', 0)}/{tech.get('boll_mid', 0)}/{tech.get('boll_upper', 0)}（位 {boll_pos}）| "
-        f"MA13={tech.get('ma13', 0)} MA60={tech.get('ma60', 0)}{sym_55_suffix}"
+        f"MA5={tech.get('ma5', 0)} MA13={tech.get('ma13', 0)} MA60={tech.get('ma60', 0)}{ma144_txt}{sym_55_suffix}"
     )
+    regime = snapshot.get("regime") or {}
+    if isinstance(regime, dict) and regime.get("effective_state"):
+        idx_144 = f"上证MA144={regime['ma144']}({regime['ma144_dist_pct']:+.2f}%)" if regime.get("ma144") else "MA144样本不足"
+        lines.append(
+            f"【阿狼主体系权限】有效状态={regime['effective_state']}({regime.get('state_label', '')})，"
+            f"仓位上限={regime.get('position_cap', '')} | 阶段={regime.get('stage', '')} | {idx_144}"
+            f"（三层：指={regime.get('index_state')} / 标={regime.get('symbol_state')} / 风={regime.get('gauge_state')}）"
+        )
+    swing_p = snapshot.get("swing_protection") or {}
+    if isinstance(swing_p, dict) and swing_p.get("f382"):
+        rub = swing_p.get("rubbing_line") or {}
+        rub_txt = f" | 揉搓线：{rub['detail']}" if rub.get("triggered") else ""
+        lines.append(
+            f"【斐波那契与保护线】0.382={swing_p['f382']} / 0.618={swing_p['f618']}（{swing_p.get('fib_zone', '')}）| "
+            f"13日破底止损={swing_p.get('stop_13d_price', 0)} | 日/周通道={swing_p.get('day_channel_stop', 0)}/{swing_p.get('week_channel_stop', 0)}"
+            f"{' | ⚠️盈利破MA5保护' if swing_p.get('ma5_profit_breached') else ''}{rub_txt}"
+        )
+    intraday_t = snapshot.get("intraday_t") or {}
+    if isinstance(intraday_t, dict) and intraday_t.get("window_label"):
+        rl_txt = "；".join(r.get("label", "") for r in (intraday_t.get("forbid_redlines") or []))
+        al_txt = "；".join(a.get("label", "") for a in (intraday_t.get("allow_signals") or []))
+        t_bits = [
+            intraday_t["window_label"],
+            intraday_t.get("yellow_white_label", ""),
+            intraday_t.get("gap_note", ""),
+            f"做T权限={intraday_t.get('t_permission', '')}",
+        ]
+        if rl_txt:
+            t_bits.append(f"禁买红线[{rl_txt}]")
+        if al_txt:
+            t_bits.append(f"做T信号[{al_txt}]")
+        if intraday_t.get("low_open_gap_fail_sell"):
+            t_bits.append("⚠️触发低开横盘3×15m未过缺口卖点")
+        if intraday_t.get("chase_5pct_redline"):
+            t_bits.append("⚠️个股+5%禁追红线")
+        lines.append("【15m做T盘口】" + " | ".join(b for b in t_bits if b))
     if pos.get("shares", 0) > 0:
         total_mkt = pos.get("total_market_value", pos.get("market_value", 0))
         total_pnl = pos.get("total_pnl", pos.get("pnl", 0))
@@ -1154,13 +1325,13 @@ def check_sentinel_once(
     idx_rows = list(kline_cache.get("idx_rows") or [])
     if force_kline or not sym_rows or not idx_rows or (cur_ts - last_k_ts) >= 1800:
         try:
-            new_sym = fetch_daily_kline(sym_code, count=80, timeout=6.0)
+            new_sym = fetch_daily_kline(sym_code, count=160, timeout=6.0)
             if new_sym:
                 sym_rows = new_sym
         except Exception as k_exc:
             logger.warning("盘面哨兵拉取主标的日K失败（继续使用缓存）：%s", k_exc)
         try:
-            new_idx = fetch_daily_kline(idx_code, count=80, timeout=6.0)
+            new_idx = fetch_daily_kline(idx_code, count=160, timeout=6.0)
             if new_idx:
                 idx_rows = new_idx
         except Exception as k_exc:
@@ -1212,7 +1383,8 @@ def check_sentinel_once(
         def _fetch_mk(spec: tuple[str, str, str]) -> tuple[str, list[list[Any]] | None, Exception | None]:
             key_n, c_n, p_n = spec
             try:
-                return key_n, fetch_minute_kline(c_n, p_n, count=80, timeout=6.0), None
+                cnt = 240 if p_n == "m15" else 80
+                return key_n, fetch_minute_kline(c_n, p_n, count=cnt, timeout=6.0), None
             except Exception as exc:
                 return key_n, None, exc
 
@@ -1339,12 +1511,66 @@ def check_sentinel_once(
 
     market_volume_out = _compute_sentinel_market_volume(quotes, s_state, today_str, logger)
 
+    # 追踪前一次黄白线风格差（用于识别黄线迅速下穿白线）
+    if s_state.get("style_diff_date") != today_str:
+        s_state["style_diff_date"] = today_str
+        s_state["prev_style_diff"] = None
+    cur_style_diff = market_volume_out.get("style_diff")
+    prev_style_diff = s_state.get("prev_style_diff")
+    if cur_style_diff is not None:
+        s_state["prev_style_diff"] = cur_style_diff
+
+    mv_delta_pct = market_volume_out.get("delta_pct")
+    mv_vol_trend = str(market_volume_out.get("vol_trend") or "")
+    idx_support_val = float(s_cfg.get("index_support", 3600.0) or 3600.0)
+
+    regime_out = core_strategy.evaluate_market_regime(
+        idx_rows,
+        idx_q,
+        symbol_rows=sym_rows,
+        symbol_quote=sym_q,
+        gauge_quote=gauge_q,
+        market_vol_delta_pct=mv_delta_pct,
+        today_str=today_str,
+    )
+    swing_protection_out = core_strategy.compute_swing_and_protection(
+        sym_rows,
+        live_p,
+        cost_price=cost_p,
+        today_str=today_str,
+        live_open=float(sym_q.get("open") or 0),
+        live_high=float(sym_q.get("high") or 0),
+        live_low=float(sym_q.get("low") or 0),
+    )
+    intraday_t_out = core_strategy.evaluate_intraday_t_signals(
+        now_bj,
+        index_quote=idx_q,
+        symbol_quote=sym_q,
+        regime=regime_out,
+        style_diff=cur_style_diff,
+        prev_style_diff=prev_style_diff,
+        market_vol_delta_pct=mv_delta_pct,
+        market_vol_trend=mv_vol_trend,
+        index_m15_rows=idx_m15_rows,
+        symbol_m15_rows=sym_m15_rows,
+        index_support=idx_support_val,
+        b_confirm_level=b_level,
+    )
+
     snapshot: dict[str, Any] = {
         "updated_at": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
         "elapsed_minutes": elapsed,
         "symbol": sym_q,
         "technicals": technicals,
         "ma55": ma55_data,
+        "regime": regime_out,
+        "swing_protection": swing_protection_out,
+        "intraday_t": intraday_t_out,
+        "strategy_layers": {
+            "primary": "阿狼主体系（日K趋势+MA144牛熊底线+11步阶段链+黄白线15m做T+利润垫风控）",
+            "trend_assist": "兰斯洛t 15m/60m MA20·MA55·MA233 趋势承接（独立参考，需先确认日线有趋势，盈亏同源）",
+            "edge_module": "双跌停六条焚决（独立边缘打野模块，固定小仓不贪，不计入主仓权限）",
+        },
         "position": {
             "shares": int(shares),
             "cost_price": round(cost_p, 4),
@@ -1370,7 +1596,7 @@ def check_sentinel_once(
             "box_high": float(s_cfg.get("box_high", 0.831) or 0.831),
             "stop_loss": float(s_cfg.get("stop_loss", 0.753) or 0.753),
             "b_confirm_level": b_level,
-            "index_support": float(s_cfg.get("index_support", 3600.0) or 3600.0),
+            "index_support": idx_support_val,
             "gauge_shrink_yi": float(s_cfg.get("gauge_shrink_yi", 135.0) or 135.0),
             "gauge_pullback_pct": float(s_cfg.get("gauge_pullback_pct", 3.0) or 3.0),
             "core_premises": str(s_cfg.get("core_premises", "") or "").strip(),
@@ -1383,7 +1609,19 @@ def check_sentinel_once(
         ai_alert_on = bool(s_cfg.get("enable_ai_alert_brief", True)) and bool(
             str((cfg.get("ai") or {}).get("api_key", "")).strip()
         )
-        ai_alert_keys = {"stop_loss_breach", "low_buy_zone", "high_sell_zone", "volume_fade", "surge_5m", "gauge_pullback", "dive_warn_divergence"}
+        ai_alert_keys = {
+            "stop_loss_breach",
+            "low_buy_zone",
+            "high_sell_zone",
+            "volume_fade",
+            "surge_5m",
+            "gauge_pullback",
+            "dive_warn_divergence",
+            "ma144_breach",
+            "t_redline_yellow_down",
+            "low_open_gap_fail_sell",
+            "ma5_profit_guard",
+        }
         alang_brief_posts: list[dict[str, Any]] | None = None
         for sig in triggered:
             sk = str(sig.get("key") or "")
@@ -1596,28 +1834,34 @@ def build_nightly_review_prompt(
     extra_tech: dict[str, dict[str, Any]] | None = None,
     now_bj: datetime | None = None,
 ) -> list[dict[str, str]]:
-    """组装盘后深度复盘 + 明日 4 情景 If-Then 条件单剧本 Prompt。"""
+    """组装盘后深度复盘 + 阿狼「方案123」权限链 If-Then 条件单剧本 Prompt。"""
     ref_now = now_bj or datetime.now(BEIJING_TZ)
     days = max(1, int(s_cfg.get("nightly_review_days", 5) or 5))
     sys_msg = (
-        "你是熟悉 NGA 大佬「-阿狼-」交易体系的 A 股盘后复盘与条件单策略参谋。\n"
-        "体系核心原则：日K定趋势、15分钟对应日内、量能为最高验证标准；"
-        "「放量做半导体、缩量做题材」；重视 15m/60m 55线与时间归一化量能共振；"
-        "严守核心大前提的证伪与失效边界，绝不刻舟求剑或情绪化追高割肉。\n\n"
-        "请基于今日收盘技术面、个人完整持仓与现金、核心大局观前提、以及阿狼近几天发言演变，"
-        "直接抓核心要点精炼思考后输出，总字数控制在 850~1200 字、结构紧凑、可直接指导明日挂单，严格按以下 4 段输出（勿用多余 Markdown 装饰）：\n"
-        "【一、今日盘面与阿狼近" + str(days) + "日主线演变】\n"
-        "用 2~3 句说清阿狼近几日核心逻辑变化与今日盘面量价定性（含上证 3700 与中际旭创风向标意义）。\n"
-        "【二、当前持仓体检与风险敞口】\n"
-        "逐一简评主仓、全部辅助持仓与可用现金/总仓位风险。\n"
-        "【三、明日4大情景与 If-Then 条件单剧本】\n"
-        "- 情景A（外围大跌低开 / 托底博弈）：触发条件(价格/风向标) -> 操作动作与具体股数 -> 条件单/挂单价位\n"
-        "- 情景B（放量冲压 / 右侧突破）：触发条件(含15m55/箱体/量能阈值) -> 动作与股数 -> 参考价位\n"
-        "- 情景C（缩量窄幅磨盘 / 盘中做T）：触发条件 -> 低吸/高抛与股数 -> 参考价位\n"
-        "- 情景D（放量跌破防线 / 纪律防守）：触发条件 -> 减仓/止损动作与股数 -> 触发红线价位\n"
-        "（务必结合主仓和辅助持仓分别给出可执行价位与股数范围。）\n"
-        "【四、核心前提失效检验清单】\n"
-        "列出 2~3 条明确可观测的证伪信号；结尾必须单起一行附："
+        "你是深度掌握 NGA 大佬「-阿狼-」完整交易体系（《自立自强》核心方法论）的 A 股盘后复盘与条件单策略参谋。\n"
+        "严格遵循以下体系边界与铁律（严禁混淆）：\n"
+        "1. 【单向权限链】市场状态/MA144牛熊底线 → 板块同步 → 趋势与关键节点(11步阶段链) → BASE/T仓位上限 → 15m做T/退出。"
+        "指数、板块、个股三层取最弱权限；上游未通过绝不扩大仓位；熊市/下跌浪坚决不做。\n"
+        "2. 【阿狼核心纪律】技术是保命用的；利润垫是风险预算不是满仓摊平资本；底仓(BASE)与机动T仓分离，"
+        "卖出T仓绝不强迫买回，反弹卖弱留强严禁左右横跳；绝不让大赚的单子回到亏损（盈利留尾设5日线被动止盈）；"
+        "新开转折仓严守13日时间证伪与破波段低点-3%止损；急跌不在日内最低点恐慌割肉，止损避开13:00–14:30（早盘或尾盘执行）；"
+        "排雷红线：ST/准备ST/内控审计否定/连亏未出报告/大行情缺位下减持，以及个股盘中+5%绝不追买。\n"
+        "3. 【15m做T法则】盯紧09:45–10:00与14:00–14:30两窗，预判黄白线；四大禁买红线（黄放量穿白、黄白交织缩大量、白缩量穿黄、逼近大压力）"
+        "与低开横盘3根15m未过缺口卖点。\n"
+        "4. 【战法边界隔离】清楚区分：阿狼主体系（主仓决策）、兰斯洛t 15m/60m MA20·55·233（仅作已确认趋势标的的回踩/做T辅助，盈亏同源）、"
+        "双跌停六条焚决（边缘小仓打野，绝不污染主仓仓位评估）。\n\n"
+        "请基于今日收盘技术面、完整持仓与现金、核心大局观前提及阿狼近" + str(days) + "日发言演变，"
+        "输出总字数 850~1250 字、结构紧凑可直接照单执行的盘后剧本（勿用多余 Markdown 装饰），严格按以下 4 段输出：\n"
+        "【一、权限定级与阿狼近" + str(days) + "日主线演变】\n"
+        "先给出三层权限结论（UPTREND/ADJUST/RISK + 上证MA144/3700/中际旭创风向标/量能），再用 2~3 句说清阿狼近几日逻辑变化。\n"
+        "【二、持仓体检（BASE/T 拆分、利润垫与保护线）】\n"
+        "逐一简评主仓、全部辅助持仓与现金仓位，明确标出斐波那契 0.382/0.618、13日破底止损、5日线利润保护、15m MA20/55/233 及揉搓线提示。\n"
+        "【三、明日方案123（只留最高概率2个主情景 + 1个防守情景，严格写成「当出现X→执行Y；不出现X→不执行Y」）】\n"
+        "- 方案1（最高概率主情景）：明日黄白线与开盘预判 -> 当出现X(具体价位/量能/缺口/55线条件) -> 执行Y(主仓/辅仓具体动作、股数与挂单价) -> 不出现X则不执行\n"
+        "- 方案2（次高概率情景/日内做T）：09:45-10:00或14:00-14:30触发条件 -> 正T/反T股数与参考价位（明确卖T不强迫买回）\n"
+        "- 方案3（防守与失效情景）：放量跌破平台/MA144/止损线或触发四大禁买红线 -> 减T/减BASE动作与触发价（避开13:00-14:30）\n"
+        "【四、排雷与核心前提失效清单】\n"
+        "列出 2~3 条可观测证伪信号（含缩量破位 vs 放量破位区分、业绩/减持/审计排雷、+5%禁追提醒）；结尾单起一行附："
         "「注：以上为基于公开行情与历史发言的纪律复盘剧本，不构成任何投资建议，实盘请自主决策并严守风控。」"
     )
 
@@ -1689,6 +1933,28 @@ def build_nightly_review_prompt(
         )
     sent_line = f"- 全市场短线情绪：{sent_info['summary']}" if sent_info.get("summary") else ""
 
+    regime = snapshot.get("regime") or {}
+    swing_p = snapshot.get("swing_protection") or {}
+    intraday_t = snapshot.get("intraday_t") or {}
+    reg_line = ""
+    if regime.get("effective_state"):
+        idx_144_s = f"上证MA144={regime['ma144']}({regime['ma144_dist_pct']:+.2f}%)" if regime.get("ma144") else "MA144暂缺"
+        reg_line = (
+            f"- 阿狼主体系权限：{regime['effective_state']}({regime.get('state_label', '')}) | "
+            f"仓位上限：{regime.get('position_cap', '')} | 阶段：{regime.get('stage', '')} | {idx_144_s}"
+        )
+    fib_line = ""
+    if swing_p.get("f382"):
+        rub = swing_p.get("rubbing_line") or {}
+        fib_line = (
+            f"- 主标的斐波那契与保护：0.382={swing_p['f382']} / 0.618={swing_p['f618']}({swing_p.get('fib_zone', '')}) | "
+            f"13日破底止损={swing_p.get('stop_13d_price', 0)} | 日/周通道={swing_p.get('day_channel_stop', 0)}/{swing_p.get('week_channel_stop', 0)}"
+            + (f" | 揉搓线：{rub['detail']}" if rub.get("triggered") else "")
+        )
+    t_line = ""
+    if intraday_t.get("yellow_white_label"):
+        t_line = f"- 今日盘口与缺口：{intraday_t.get('yellow_white_label')} | {intraday_t.get('gap_note', '')}"
+
     user_parts = [
         f"复盘时间：{ref_now.strftime('%Y-%m-%d %H:%M')}（北京） | 盘面快照时间：{snapshot.get('updated_at', '--')}",
         f"\n【用户设定的当前核心大局观与前提】\n{premises}",
@@ -1702,8 +1968,11 @@ def build_nightly_review_prompt(
         ),
         "\n【当前全部持仓明细与技术面】\n" + "\n".join(holding_lines),
         (
-            f"\n【大盘与风向标】\n"
-            f"- 上证指数：{idx.get('price', '--')} ({idx.get('chg_pct', 0):+.2f}%)，站稳 {tgt.get('b_confirm_level', 3700):.0f} 连续 {idx.get('consec_above_days', 0)}/3 天，"
+            f"\n【大盘、阿狼权限链与风向标】\n"
+            + (f"{reg_line}\n" if reg_line else "")
+            + (f"{fib_line}\n" if fib_line else "")
+            + (f"{t_line}\n" if t_line else "")
+            + f"- 上证指数：{idx.get('price', '--')} ({idx.get('chg_pct', 0):+.2f}%)，站稳 {tgt.get('b_confirm_level', 3700):.0f} 连续 {idx.get('consec_above_days', 0)}/3 天，"
             f"15m55={idx_m15.get('ma55', '--')} 60m55={idx_m60.get('ma55', '--')}\n"
             f"- 科创50：{kc.get('price', '--')} ({kc.get('chg_pct', 0):+.2f}%)\n"
             f"- 海外链风向标({gauge.get('name', '中际旭创')})：{gauge.get('price', '--')} ({gauge.get('chg_pct', 0):+.2f}%)，"
@@ -1821,11 +2090,12 @@ def generate_ai_alert_brief(
             alang_lines.append(f"- #{p.get('lou', '?')} ({str(p.get('post_date') or '')[-11:]}) {b}")
 
     sys_msg = (
-        "你是熟悉 NGA「-阿狼-」体系（日K定趋势、15m看日内、量能最高、放量半导体/缩量题材、55线共振）的盘中告警即时研判员。\n"
-        "请针对刚触发的盘面告警，用 2~3 句不超过 150 字的紧凑中文给出：\n"
-        "1) 量价定性（放量真突破还是缩量圣诞树/洗盘）；\n"
-        "2) 结合阿狼主线与大局观怎么看；\n"
-        "3) 当前持仓具体建议动作（减多少/买多少/观望/防守）。\n"
+        "你是熟悉 NGA「-阿狼-」完整体系（日K定趋势+MA144牛熊底线+11步阶段链+黄白线15m做T四大禁买红线+利润垫/5日线保护）"
+        "并清楚隔离兰斯洛t 15m MA20·55·233 辅助信号的盘中告警即时研判员。\n"
+        "请针对刚触发的盘面告警，用 2~3 句不超过 160 字的紧凑中文给出：\n"
+        "1) 权限与量价定性（当前处于哪级权限/缩量还是放量、是否触发做T禁买红线或低开缺口卖点）；\n"
+        "2) 结合阿狼主线与大局观怎么看（区分 BASE 底仓与 T 仓，卖 T 不强迫买回）；\n"
+        "3) 具体应对动作（减多少/买多少/观望/防守；若在13:00-14:30提醒止损优先早尾盘确认，+5%禁追）。\n"
         "直接输出正文，不要标题和免责废话。"
     )
     user_msg = (
@@ -1893,11 +2163,13 @@ def ask_sentinel_ai(
             crowd_lines.append(f"- [{p.get('author_name', '楼友')} 赞{p.get('score', 0)}] {c_txt}")
 
     sys_msg = (
-        "你是基于 NGA「-阿狼-」交易体系（日K定趋势、15m看日内、量能最高、放量做半导体/缩量做题材、55线共振）的个人盘面 AI 参谋。\n"
+        "你是基于 NGA「-阿狼-」完整交易体系（技术是保命用的、MA144牛熊底线、三层权限链取最弱、11步阶段链、"
+        "黄白线15m做T与四大禁买红线、利润垫与BASE/T分离、0.382/0.618/13日止损/5日利润保护/揉搓线）"
+        "并明确区分兰斯洛t 15m MA20·55·233 辅助与双跌停边缘打野的个人盘面 AI 参谋。\n"
         "请直接回答用户问题，控制在 250~550 字以内，结构清晰：\n"
-        "1) 核心结论与量价证据（结合上证/3700/中际旭创风向标/55线量能）；\n"
-        "2) 对照阿狼近期观点与核心前提；\n"
-        "3) 结合当前主仓/辅仓/现金给出具体价位与应对策略。\n"
+        "1) 权限与量价结论（先判市场/板块/标的权限及 MA144、黄白线、量能与关键缺口）；\n"
+        "2) 对照阿狼近期观点与核心前提（区分阿狼主体系与兰斯洛t/双跌停边界）；\n"
+        "3) 结合当前主仓/辅仓/现金给出「出现X→执行Y；不出现X→不执行Y」的价位与风控策略（严守卖T不强迫买回、+5%禁追、绝不让盈利单转亏、止损避开13:00-14:30）。\n"
         "末尾附简短「不构成投资建议，请自主决策。」"
     )
     user_parts = [

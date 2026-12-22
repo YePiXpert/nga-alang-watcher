@@ -666,11 +666,14 @@ def run_double_limit_down_screen(
 
     lines.append(
         "\n图例：★=六条全过  ·=有1项在容忍区间\n"
-        "纪律：只用极小固定金额玩，5%~7%落袋不贪；不及预期 -2.5% 止损。\n"
+        "定位：【边缘打野模块】仅限极小固定金额博弈，不计入阿狼主趋势大仓权限；\n"
+        "纪律：理解背后资金逻辑而非死背公式，5%~7%落袋不贪，不及预期 -2.5% 止损。\n"
         "仅为机械条件筛选，不构成投资建议。"
     )
 
     return {
+        "module": "edge_double_limit_down",
+        "module_note": "边缘打野模块（固定小仓不贪，不污染主趋势仓位权限）",
         "date": target_iso,
         "generated_at": ref_now.strftime("%Y-%m-%d %H:%M:%S"),
         "pool_total": len(pool),

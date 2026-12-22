@@ -142,7 +142,8 @@ class _Worker(QObject):
                 if self._closing:
                     return
                 try:
-                    out[period] = fetch_kline_minutes(code, period=period, count=80, timeout=4.0)
+                    cnt = 240 if period == "m15" else 80
+                    out[period] = fetch_kline_minutes(code, period=period, count=cnt, timeout=4.0)
                 except Exception:
                     out[period] = []
             if not self._closing:
@@ -980,6 +981,18 @@ class FloaterApp(QObject):
             seen.add(("m15_55", round(m15.ma55, prec)))
             lbl = f"55 {m15.ma55:.{prec}f}" if pal.stealth else f"15m55 {m15.ma55:.{prec}f}"
             levels.append(PriceLevel(price=m15.ma55, label=lbl, color=pal.t3 if pal.stealth else pal.warn))
+        if (
+            m15 is not None
+            and m15.ma233 is not None
+            and m15.ma233 > 0
+            and q is not None
+            and q.price > 0
+            and abs(m15.ma233 / q.price - 1.0) <= 0.08
+            and ("m15_233", round(m15.ma233, prec)) not in seen
+        ):
+            seen.add(("m15_233", round(m15.ma233, prec)))
+            lbl = f"233 {m15.ma233:.{prec}f}" if pal.stealth else f"15m233 {m15.ma233:.{prec}f}"
+            levels.append(PriceLevel(price=m15.ma233, label=lbl, color=pal.t3 if pal.stealth else pal.up))
         m60 = self.ma55_for(code, "m60")
         if m60 is not None and m60.ma55 > 0 and ("m60_55", round(m60.ma55, prec)) not in seen:
             seen.add(("m60_55", round(m60.ma55, prec)))
