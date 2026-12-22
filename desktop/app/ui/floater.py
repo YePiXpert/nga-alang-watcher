@@ -22,7 +22,7 @@ from app.alerts import AlertEngine, Ma55Watcher, MoveWatcher, VolumeInflectionWa
 from app.cloud_client import CloudApiError, CloudClient
 from app.hotkey import GlobalHotkeyManager, HotkeySignalBridge, set_windows_autostart
 from app.portfolio import ORB_STYLES, SORT_MODES, PositionMetrics, get_today_str
-from app.sync_bridge import apply_remote_sync_state, build_local_sync_state
+from app.sync_bridge import apply_remote_sync_state, build_local_sync_state, holding_differences
 from concurrent.futures import ThreadPoolExecutor
 from app.quote_service import (
     BEIJING_TZ,
@@ -340,6 +340,7 @@ class FloaterApp(QObject):
         self.cloud_online = False
         self._cloud_brief: Dict[str, object] = {}
         self._cloud_hub_cache: Dict[str, object] = {}
+        self._cloud_hub_at = 0.0  # 上次取到完整数据的时刻（monotonic）
         self._cloud_action_cbs: Dict[str, object] = {}
         self._cloud_action_seq = 0
         self._cloud_poll_busy = False
@@ -347,6 +348,8 @@ class FloaterApp(QObject):
         self._cloud_dirty = False
         self._cloud_pending_push_after_poll = False
         self._cloud_auth_failed = False
+        self._cloud_checked = False  # 本次启动后是否核对过两边持仓
+        self._cloud_conflict: Optional[dict] = None  # 两边持仓对不上时云端那一份；处理完之前不上传
         self._cloud_last_digest = ""
         self._cloud_push_timer = self._single_shot(800, self._flush_cloud_push)
         self._orb_save_timer = self._single_shot(400, self.store.save_config)
@@ -1309,6 +1312,8 @@ class FloaterApp(QObject):
         self.orb.set_state(self._orb_state())
         if self.panel.isVisible():
             self.panel.refresh()
+        if self._cloud_hub is not None and self._cloud_hub.isVisible():
+            self._cloud_hub.refresh_live()
 
     # ================================================================ 球、面板的显示与收起
 
@@ -1411,6 +1416,7 @@ class FloaterApp(QObject):
             self._ledger.show()
         if self._hidden_cloud_hub and self._cloud_hub is not None:
             self._cloud_hub.show()
+            self.refresh_cloud_hub(force=True)  # 藏起来的这段时间不会自动更新，补一次
         self._hidden_ledger = False
         self._hidden_cloud_hub = False
         self._render()
@@ -1542,7 +1548,7 @@ class FloaterApp(QObject):
         self._add(m, "批量改成本…", self.open_batch)
         self._add(m, "从同花顺同步持仓…", self.open_sync)
         m.addSeparator()
-        self._add(m, "云端大脑（阿狼/全楼/复盘）…", lambda: self.open_cloud_hub("events"))
+        self._add(m, "云端大脑（盘面/阿狼/复盘）…", self.open_cloud_hub)
         self._add(m, "立即双向同步", self.sync_cloud_now, enabled=bool(s.cloud_enabled and s.cloud_token))
         self._add(m, "打开网页后台", self.open_cloud_web, enabled=bool(s.cloud_url))
         m.addSeparator()
@@ -1621,28 +1627,33 @@ class FloaterApp(QObject):
                 self.panel.raise_()
                 self.panel.activateWindow()
 
-    def _confirm(self, title: str, text: str, ok_text: str = "确定", danger: bool = False) -> bool:
-        dlg = CardDialog(self.palette, title, width=320)
+    def _choose(self, title: str, text: str, buttons: Tuple[str, ...], main: int = -1, main_style: str = "", width: int = 420) -> int:
+        """一段说明加几个按钮，返回点了第几个；直接关掉算第 0 个。main 是默认按钮，main_style 是它的样式名。"""
+        dlg = CardDialog(self.palette, title, width=width)
         lbl = QLabel(text)
+        lbl.setTextFormat(Qt.PlainText)
         lbl.setWordWrap(True)
         lbl.setObjectName("field")
         dlg.body.addWidget(lbl)
         row = QHBoxLayout()
         row.setSpacing(8)
         row.addStretch(1)
-        cancel = QPushButton("取消")
-        ok = QPushButton(ok_text)
-        ok.setObjectName("buy" if danger else "primary")
-        for b in (cancel, ok):
+        for i, label in enumerate(buttons):
+            b = QPushButton(label)
             b.setCursor(Qt.PointingHandCursor)
             b.setMinimumWidth(84)
+            b.setAutoDefault(False)
+            b.clicked.connect(lambda _=False, n=i: dlg.done(n))
+            if i == main:
+                b.setObjectName(main_style)
+                b.setDefault(True)
             row.addWidget(b)
-        cancel.clicked.connect(dlg.reject)
-        ok.clicked.connect(dlg.accept)
-        ok.setDefault(True)
         dlg.body.addSpacing(4)
         dlg.body.addLayout(row)
-        return self._exec(dlg) == QDialog.Accepted
+        return self._exec(dlg)
+
+    def _confirm(self, title: str, text: str, ok_text: str = "确定", danger: bool = False) -> bool:
+        return self._choose(title, text, ("取消", ok_text), main=1, main_style="buy" if danger else "primary", width=320) == 1
 
     def _after_change(self, message: str = "", title: str = "已记下", *, push_cloud: bool = True) -> None:
         """账变了之后：重算、刷新、补抓新代码的行情、提示一下，并防抖同步给云端大脑。"""
@@ -1776,7 +1787,7 @@ class FloaterApp(QObject):
             s.cloud_url,
             s.cloud_token,
             int(s.cloud_last_event_id or 0),
-            int(s.cloud_state_revision or 0),
+            int(s.cloud_state_revision or 0) if self._cloud_checked else 0,  # 传 0 会带回完整持仓
         )
 
     @Slot(bool, int, str, dict)
@@ -1794,7 +1805,7 @@ class FloaterApp(QObject):
                     self._cloud_auth_failed = True
                     self.toast("云端认证失效", "Token 已失效或密码已修改，请在「设置 → 云端」重新连接授权。", 8000)
             if self._cloud_hub is not None:
-                self._cloud_hub.set_connection_state(False, int(s.cloud_state_revision or 0), text=f"○ {err[:24]}")
+                self._cloud_hub.set_connection_state(False, int(s.cloud_state_revision or 0), text="登录已失效" if status == 401 else (err or "连接失败"))
             if was_online:
                 self._render()
             self._cloud_pending_push_after_poll = False
@@ -1864,6 +1875,7 @@ class FloaterApp(QObject):
             and bool(remote_state.get("holdings"))
         )
         if isinstance(remote_state, dict) and (remote_rev > local_rev or can_bootstrap_from_remote):
+            self._cloud_conflict = None
             changed, sync_msg = apply_remote_sync_state(self.store, remote_state)
             self._cloud_last_digest = canonical_digest(build_local_sync_state(self.store, s.cloud_primary_symbol))
             if remote_rev != local_rev:
@@ -1877,8 +1889,21 @@ class FloaterApp(QObject):
                     self._ledger.refresh()
                 if sync_msg:
                     self.toast("云端同步", sync_msg, 4500)
+        elif isinstance(remote_state, dict) and not self._cloud_checked and 0 < remote_rev <= local_rev:
+            # 云端版本号不比本机新，内容却不同：1.0.0 会把冲突误当成功，留下这种情况。不猜哪边对，交给用户选
+            if holding_differences(self.store, remote_state):
+                self._cloud_conflict = remote_state
+                self.toast(
+                    "电脑和云端的数据不一致",
+                    "点这里选择以哪边为准，选好之前不会上传。",
+                    12000,
+                    on_click=self.resolve_cloud_conflict,
+                )
+        if isinstance(remote_state, dict):
+            self._cloud_checked = True
 
         prev_alang_fp = self._alang_post_fingerprint(self.latest_alang_post())
+        prev_snapshot = str(self._cloud_brief.get("snapshot_at") or "")
         if isinstance(data.get("brief"), dict):
             self._cloud_brief = data["brief"]
         new_alang_fp = self._alang_post_fingerprint(self.latest_alang_post())
@@ -1889,8 +1914,16 @@ class FloaterApp(QObject):
 
         if self._cloud_hub is not None:
             self._cloud_hub.set_connection_state(True, int(self.settings.cloud_state_revision or 0))
-            if (data.get("events") or alang_changed) and self._cloud_hub.isVisible():
-                self.refresh_cloud_hub(force=True)
+            if self._cloud_hub.isVisible():
+                self._cloud_hub.update_brief(self._cloud_brief)
+                # 均线等价位只在完整数据里，看着盘面页时跟着服务器快照更新，但不超过一分钟一次
+                levels_stale = (
+                    self._cloud_hub.current_tab() == "market"
+                    and str(self._cloud_brief.get("snapshot_at") or "") != prev_snapshot
+                    and time.monotonic() - self._cloud_hub_at >= 60
+                )
+                if data.get("events") or alang_changed or levels_stale:
+                    self.refresh_cloud_hub(force=True)
 
         should_push = False
         if self._cloud_pending_push_after_poll:
@@ -1920,6 +1953,12 @@ class FloaterApp(QObject):
         s = self.settings
         if not s.cloud_enabled or not s.cloud_url or not s.cloud_token:
             return
+        if self._cloud_conflict is not None and not force:
+            self._cloud_dirty = False  # 先等用户选好以哪边为准，免得随手加个自选就把云端持仓盖掉
+            return
+        if not self._cloud_checked and not force:
+            self._poll_cloud()  # 还没核对过两边持仓，先核对；_cloud_dirty 留着，核对完会接着上传
+            return
         local_st = build_local_sync_state(self.store, s.cloud_primary_symbol)
         dig = canonical_digest(local_st)
         if not force and dig == self._cloud_last_digest and int(s.cloud_state_revision or 0) > 0:
@@ -1946,6 +1985,7 @@ class FloaterApp(QObject):
             return
         if status == 409 and isinstance(data.get("state"), dict):
             # 云端更新版本领先：同步云端最新持仓并刷新行情/账本界面
+            self._cloud_conflict = None
             remote = data["state"]
             changed, sync_msg = apply_remote_sync_state(self.store, remote)
             self.settings.cloud_state_revision = int(data.get("revision") or remote.get("revision") or 0)
@@ -1957,7 +1997,7 @@ class FloaterApp(QObject):
                 self.refresh_quotes(force=True)
                 if self._ledger is not None and self._ledger.isVisible() and hasattr(self._ledger, "refresh"):
                     self._ledger.refresh()
-                self.toast("云端版本领先", sync_msg or "已自动合并云端最新持仓", 5000)
+                self.toast("云端有更新的改动", f"手机或网页先改过，电脑刚才的改动没有同步。{sync_msg or '已换成云端的持仓'}，请核对一下。", 9000)
             return
         # 临时断网/5xx 失败保留脏标记，下次轮询上线自动重推；401 提示重新授权
         if status == 401:
@@ -1966,7 +2006,34 @@ class FloaterApp(QObject):
         else:
             self._cloud_dirty = True
 
+    def resolve_cloud_conflict(self) -> None:
+        """两边持仓对不上时，让用户选以哪边为准。"""
+        remote, choice = self._cloud_conflict, 0
+        diff = holding_differences(self.store, remote) if remote is not None else []
+        if diff:
+            text = "\n\n".join(diff) + "\n\n选一边为准，另一边会改成一样的。账本里的历史记录都会保留。"
+            choice = self._choose("电脑和云端的持仓不一致", text, ("以后再说", "用电脑的", "用云端的"))
+            if self._cloud_conflict is not remote:  # 对话框开着时云端又有了新版本，已经照新版本对齐
+                choice = 0
+        if choice or not diff:
+            self._cloud_conflict = None
+        if choice == 1:
+            self._cloud_dirty = True  # 万一正有一次上传没结束，等它结束会接着传
+            self._flush_cloud_push(force=True)
+            self.toast("云端协同", "正在把电脑的持仓传到云端", 3000)
+        elif choice == 2:
+            _changed, msg = apply_remote_sync_state(self.store, remote)
+            self.settings.cloud_state_revision = int(remote.get("revision") or 0)
+            self._cloud_last_digest = canonical_digest(build_local_sync_state(self.store, self.settings.cloud_primary_symbol))
+            self.store.save_config()
+            self._after_change(msg, "已换成云端的持仓", push_cloud=False)
+        if self._cloud_hub is not None:
+            self._cloud_hub.set_connection_state(self.cloud_online, int(self.settings.cloud_state_revision or 0))
+
     def sync_cloud_now(self) -> None:
+        if self._cloud_conflict is not None:
+            self.resolve_cloud_conflict()
+            return
         # 先 poll 拉取云端最新版本号，再在 _on_cloud_poll 完成后串联 push，彻底消除竞态 409
         self._cloud_auth_failed = False
         self._cloud_pending_push_after_poll = True
@@ -2021,7 +2088,7 @@ class FloaterApp(QObject):
             "url": str(lp.get("url") or ""),
         }
 
-    def open_cloud_hub(self, tab: str = "events") -> None:
+    def open_cloud_hub(self, tab: str = "market") -> None:
         from app.ui.cloud_hub import CloudHubDialog
 
         if self._cloud_hub is None:
@@ -2042,7 +2109,7 @@ class FloaterApp(QObject):
         s = self.settings
         if not s.cloud_enabled or not s.cloud_url or not s.cloud_token:
             if self._cloud_hub is not None:
-                self._cloud_hub.set_connection_state(False, 0, text="○ 未绑定云端 Token")
+                self._cloud_hub.set_connection_state(False, 0, text="未连接云端")
             return
         self._sig_cloud_hub.emit(s.cloud_url, s.cloud_token)
 
@@ -2050,6 +2117,7 @@ class FloaterApp(QObject):
     def _on_cloud_hub(self, ok: bool, err: str, hub: dict) -> None:
         if ok and isinstance(hub, dict):
             self.cloud_online = True
+            self._cloud_hub_at = time.monotonic()
             prev_fp = self._alang_post_fingerprint(self.latest_alang_post())
             self._cloud_hub_cache = hub
             if isinstance(hub.get("brief"), dict):
@@ -2060,7 +2128,7 @@ class FloaterApp(QObject):
             if self._alang_post_fingerprint(self.latest_alang_post()) != prev_fp:
                 self._render()
         elif self._cloud_hub is not None:
-            self._cloud_hub.set_connection_state(False, int(self.settings.cloud_state_revision or 0), text=f"○ {err[:24]}")
+            self._cloud_hub.set_connection_state(False, int(self.settings.cloud_state_revision or 0), text=err or "连接失败")
 
     def run_cloud_action(self, kind: str, payload: Optional[dict] = None, done=None) -> None:
         s = self.settings
@@ -2082,10 +2150,13 @@ class FloaterApp(QObject):
         if ok and isinstance(res, dict) and not res.get("reply"):
             self.refresh_cloud_hub(force=True)
 
-    def open_settings(self) -> None:
+    def open_settings(self, page: str = "") -> None:
+        """page 指定先打开哪一页（look / habit / cloud / data），默认外观页。"""
         from app.ui.dialogs import SettingsDialog
 
         dlg = SettingsDialog(self.store, self.palette)
+        if page in dlg.pages:
+            dlg._show_page(page)
         if hasattr(dlg, "preview"):
             dlg.preview.connect(self._preview_settings)
         old_autostart = self.settings.auto_start
@@ -2103,6 +2174,7 @@ class FloaterApp(QObject):
             self.store.replace_config(cfg)
             self.alerts.reset()
             self._cloud_auth_failed = False
+            self._cloud_checked, self._cloud_conflict = False, None  # 可能换了服务器，重新核对
             if self.live and self.settings.auto_start != old_autostart:
                 ok, msg = set_windows_autostart(self.settings.auto_start)
                 if not ok:

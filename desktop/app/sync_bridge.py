@@ -82,6 +82,31 @@ def build_local_sync_state(store: Store, primary_symbol: str = "") -> dict[str, 
     )
 
 
+def holding_differences(store: Store, remote_raw: dict[str, Any]) -> list[str]:
+    """本机与云端在持仓、现金上的差别，逐条写成给人看的话；一致时返回空列表。
+
+    本机这边先换成上传时的样子再比（取整、负现金记 0 等），否则舍入会被当成差别。自选股和预警的差别不算。
+    """
+    local, remote = build_local_sync_state(store), normalize_sync_state(remote_raw)
+    mine = {h["code"]: h for h in local["holdings"]}
+    cloud = {h["code"]: h for h in remote["holdings"]}
+
+    def side(h: Any) -> str:
+        return f"{h['shares']} 股，成本 {h['cost_price']:.4f}" if h else "没有这只"
+
+    out: list[str] = []
+    for code in sorted(set(mine) | set(cloud)):
+        a, b = mine.get(code), cloud.get(code)
+        if a and b and a["shares"] == b["shares"] and abs(a["cost_price"] - b["cost_price"]) <= 0.0005:
+            continue
+        name = (a or b or {}).get("name") or code[-6:]
+        out.append(f"{name}\n电脑：{side(a)}\n云端：{side(b)}")
+    a_cash, b_cash = local["cash_available"], remote["cash_available"]
+    if a_cash is not None and b_cash is not None and abs(a_cash - b_cash) > 0.01:
+        out.append(f"现金\n电脑：{a_cash:,.2f}\n云端：{b_cash:,.2f}")
+    return out
+
+
 def apply_remote_sync_state(store: Store, remote_raw: dict[str, Any]) -> Tuple[bool, str]:
     """将云端 SyncState 无损同步回桌面 Store：仅在有真实差异时才写 POS_SET/CASH_SET。
 

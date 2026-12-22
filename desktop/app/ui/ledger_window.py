@@ -27,7 +27,6 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollBar,
-    QSizeGrip,
     QStackedWidget,
     QToolTip,
     QVBoxLayout,
@@ -56,8 +55,8 @@ from app.ledger import (
 from app.portfolio import calibrate_fee_rates, estimate_trade_fee, get_today_str
 from app.quote_service import Quote, is_etf_or_fund
 from app.ui import fmt
-from app.ui.base import SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP, CardDialog
-from app.ui.theme import UI_FONT_CSS, Palette, draw_icon, form_qss, mix, num_font, pnl_color, qc, ui_font
+from app.ui.base import SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP, CardDialog, LinkButton, SizeGrip
+from app.ui.theme import UI_FONT_CSS, Palette, draw_icon, form_qss, num_font, pnl_color, qc, ui_font
 
 if TYPE_CHECKING:
     from app.store import Store
@@ -250,55 +249,6 @@ def err_text(exc: Exception) -> str:
 
 
 # ====================================================================== 通用自绘控件
-
-
-class LinkButton(QAbstractButton):
-    """标题栏右侧的小按钮（效果图里的 .lk）：浅色底 + 线性图标 + 文字。"""
-
-    def __init__(self, owner: CardDialog, icon: str, text: str, tip: str = "", parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent)
-        self.owner = owner
-        self._icon = icon
-        self._font = ui_font(12, QFont.Medium)
-        self.setText(text)
-        self.setCursor(Qt.PointingHandCursor)
-        self.setFocusPolicy(Qt.NoFocus)
-        if tip:
-            self.setToolTip(tip)
-        self._fit()
-
-    def _fit(self) -> None:
-        w = 10 + (19 if self._icon else 0) + text_w(self.text(), self._font) + 10
-        self.setFixedSize(int(math.ceil(w)), 26)
-
-    def set_label(self, text: str) -> None:
-        self.setText(text)
-        self._fit()
-        self.update()
-
-    def enterEvent(self, e) -> None:  # type: ignore[override]
-        self.update()
-
-    def leaveEvent(self, e) -> None:  # type: ignore[override]
-        self.update()
-
-    def paintEvent(self, e) -> None:  # type: ignore[override]
-        pal = self.owner.pal
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        hover = self.underMouse() and self.isEnabled()
-        p.setPen(Qt.NoPen)
-        p.setBrush(mix(pal.t1, pal.bg3, 0.08) if hover else qc(pal.bg3))
-        p.drawRoundedRect(QRectF(self.rect()), 8, 8)
-        color = pal.t1 if self.isEnabled() else pal.t3
-        x = 10.0
-        if self._icon:
-            draw_icon(p, self._icon, QRectF(x, (self.height() - 14) / 2.0, 14, 14), color)
-            x += 19
-        p.setFont(self._font)
-        p.setPen(qc(color))
-        p.drawText(QRectF(x, 0, self.width() - x, self.height()), Qt.AlignVCenter | Qt.AlignLeft, self.text())
-        p.end()
 
 
 class SuffixEdit(QLineEdit):
@@ -976,24 +926,6 @@ class StatusBar(QWidget):
         p.end()
 
 
-class _Grip(QSizeGrip):
-    """右下角拖动改大小的手柄，画成几个小点。"""
-
-    def __init__(self, owner: CardDialog) -> None:
-        super().__init__(owner)
-        self.owner = owner
-        self.setFixedSize(16, 16)
-
-    def paintEvent(self, e) -> None:  # type: ignore[override]
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        p.setPen(Qt.NoPen)
-        p.setBrush(qc(self.owner.pal.t3, 0.7))
-        for x, y in ((11, 5), (8, 8), (11, 8), (5, 11), (8, 11), (11, 11)):
-            p.drawEllipse(QPointF(x, y), 1.0, 1.0)
-        p.end()
-
-
 # ====================================================================== 操作记录窗口
 
 
@@ -1033,7 +965,7 @@ class LedgerWindow(CardDialog):
         self.status = StatusBar(self)
         self.body.addWidget(self.status)
 
-        self.grip = _Grip(self)
+        self.grip = SizeGrip(self)
         self.setMinimumSize(760 + SHADOW_SIDE * 2, 470 + SHADOW_TOP + SHADOW_BOTTOM)
         self.resize(CARD_W + SHADOW_SIDE * 2, CARD_H + SHADOW_TOP + SHADOW_BOTTOM)
 

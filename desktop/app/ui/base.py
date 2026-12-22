@@ -1,15 +1,16 @@
-"""窗口基类和通用小控件：带投影的无边框卡片弹窗、图标按钮、分段切换。"""
+"""窗口基类和通用小控件：带投影的无边框卡片弹窗、图标按钮、文字按钮、分段切换、改大小的手柄。"""
 
 from __future__ import annotations
 
+import math
 from typing import Dict, Optional, Sequence, Tuple
 
-from PySide6.QtCore import QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QFont, QFontMetricsF, QPainter, QPen
-from PySide6.QtWidgets import QAbstractButton, QDialog, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QAbstractButton, QDialog, QHBoxLayout, QLabel, QSizeGrip, QVBoxLayout, QWidget
 
 from app.ui import capture
-from app.ui.theme import Palette, build_app_icon, draw_card, draw_icon, form_qss, qc, ui_font
+from app.ui.theme import Palette, build_app_icon, draw_card, draw_icon, form_qss, mix, qc, ui_font
 
 # 卡片四周留给投影的透明边距（投影向下偏移，所以下边留得多）
 SHADOW_SIDE = 22
@@ -241,3 +242,70 @@ class CardDialog(QDialog):
     def grab_card(self):
         """只截卡片和投影（冒烟截图用）。"""
         return self.grab()
+
+
+class LinkButton(QAbstractButton):
+    """标题栏右侧的小按钮（效果图里的 .lk）：浅色底 + 线性图标 + 文字。"""
+
+    def __init__(self, owner: CardDialog, icon: str, text: str, tip: str = "", parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.owner = owner
+        self._icon = icon
+        self._font = ui_font(12, QFont.Medium)
+        self.setText(text)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+        if tip:
+            self.setToolTip(tip)
+        self._fit()
+
+    def _fit(self) -> None:
+        w = 10 + (19 if self._icon else 0) + QFontMetricsF(self._font).horizontalAdvance(self.text()) + 10
+        self.setFixedSize(int(math.ceil(w)), 26)
+
+    def set_label(self, text: str) -> None:
+        self.setText(text)
+        self._fit()
+        self.update()
+
+    def enterEvent(self, e) -> None:  # type: ignore[override]
+        self.update()
+
+    def leaveEvent(self, e) -> None:  # type: ignore[override]
+        self.update()
+
+    def paintEvent(self, e) -> None:  # type: ignore[override]
+        pal = self.owner.pal
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        hover = self.underMouse() and self.isEnabled()
+        p.setPen(Qt.NoPen)
+        p.setBrush(mix(pal.t1, pal.bg3, 0.08) if hover else qc(pal.bg3))
+        p.drawRoundedRect(QRectF(self.rect()), 8, 8)
+        color = pal.t1 if self.isEnabled() else pal.t3
+        x = 10.0
+        if self._icon:
+            draw_icon(p, self._icon, QRectF(x, (self.height() - 14) / 2.0, 14, 14), color)
+            x += 19
+        p.setFont(self._font)
+        p.setPen(qc(color))
+        p.drawText(QRectF(x, 0, self.width() - x, self.height()), Qt.AlignVCenter | Qt.AlignLeft, self.text())
+        p.end()
+
+
+class SizeGrip(QSizeGrip):
+    """右下角拖动改大小的手柄，画成几个小点。"""
+
+    def __init__(self, owner: CardDialog) -> None:
+        super().__init__(owner)
+        self.owner = owner
+        self.setFixedSize(16, 16)
+
+    def paintEvent(self, e) -> None:  # type: ignore[override]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setPen(Qt.NoPen)
+        p.setBrush(qc(self.owner.pal.t3, 0.7))
+        for x, y in ((11, 5), (8, 8), (11, 8), (5, 11), (8, 11), (11, 11)):
+            p.drawEllipse(QPointF(x, y), 1.0, 1.0)
+        p.end()

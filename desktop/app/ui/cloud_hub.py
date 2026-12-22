@@ -1,16 +1,21 @@
-"""极简「摸鱼云端面板」弹窗：低调查看统一消息流、阿狼发言、双跌停筛选、晚间复盘与 AI 参谋。"""
+"""云端大脑窗口：盘面、消息、阿狼、全楼、双跌停、复盘、问 AI，一个可以拉大小的非模态窗口。
+
+内容分别由 app.hub_model（数据整理）和 app.ui.hub_html（富文本）给出，这里只管窗口、控件和交互。
+只排版正在看的那一页，而且内容没变就不重排，所以后台每次同步都不会打断阅读。
+"""
 
 from __future__ import annotations
 
-import html
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import Qt, QSize
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QCursor, QDesktopServices, QFont, QFontMetricsF, QGuiApplication, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QStackedWidget,
     QTextBrowser,
@@ -18,590 +23,608 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.ui.base import CardDialog, IconButton, SegBar
-from app.ui.theme import Palette, form_qss, mix, num_font, ui_font
+from app import hub_model as model
+from app.portfolio import get_today_str
+from app.ui import hub_html
+from app.ui.base import SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP, CardDialog, IconButton, LinkButton, SegBar, SizeGrip
+from app.ui.hub_market import MarketPage
+from app.ui.theme import Palette, form_qss, menu_qss, mix, num_font, pnl_color, qc, ui_font, warn_text
 
 if TYPE_CHECKING:
     from app.ui.floater import FloaterApp
 
+CARD_W, CARD_H = 640, 740  # 默认卡片大小（不含投影边距），屏幕放不下时自动缩小
+MIN_W, MIN_H = 560, 440
+ASK_KEEP = 10  # 保留最近几条问答
 
-def _esc(s: Any) -> str:
-    return html.escape(str(s or ""))
+QUICK_QUESTIONS = (
+    ("真突破还是圣诞树？", "现在是真突破还是圣诞树？"),
+    ("持仓现在怎么动？", "结合当前仓位与 55 线，接下来怎么操作？"),
+    ("结合阿狼发言点评", "结合阿狼最近几天的发言，点评当前盘面与风向标"),
+)
 
 
-def _cat_label(cat: str, stealth: bool) -> str:
-    if stealth:
-        return {
-            "sentinel": "SIG",
-            "volume": "VOL",
-            "alang": "LOG",
-            "crowd": "BRD",
-            "screener": "SCR",
-            "nightly": "REV",
-        }.get(cat, "SYS")
-    return {
-        "sentinel": "哨兵",
-        "volume": "量能",
-        "alang": "阿狼",
-        "crowd": "全楼",
-        "screener": "双跌停",
-        "nightly": "复盘",
-    }.get(cat, "系统")
+def _ink(pal: Palette) -> hub_html.Ink:
+    """富文本只认不透明颜色，把主题里的半透明线条和底色先混好。"""
+    return hub_html.Ink(
+        t1=pal.t1,
+        t2=pal.t2,
+        t3=pal.t3,
+        line=mix(pal.t1, pal.bg2, 0.12).name(),
+        accent=pal.t2 if pal.stealth else pal.accent,
+        warn=warn_text(pal),
+        up=pal.up,
+        down=pal.down,
+        block=mix(pal.t1, pal.bg2, 0.06).name(),
+    )
+
+
+class StatusText(QWidget):
+    """标题旁的小圆点 + 一句状态，放不下时省略，完整内容在提示里。"""
+
+    def __init__(self, palette: Palette, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.pal = palette
+        self._text, self._online = "连接中", False
+        self._font = ui_font(12)
+        self.setFixedHeight(22)
+        self.setMinimumWidth(60)
+
+    def set_state(self, text: str, online: bool, tip: str = "") -> None:
+        self._text, self._online = text, online
+        self.setToolTip(tip or text)
+        self.updateGeometry()
+        self.update()
+
+    def text(self) -> str:
+        return self._text
+
+    def sizeHint(self) -> QSize:  # type: ignore[override]
+        return QSize(int(QFontMetricsF(self._font).horizontalAdvance(self._text)) + 16, 22)
+
+    def paintEvent(self, e) -> None:  # type: ignore[override]
+        pal = self.pal
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setPen(Qt.NoPen)
+        p.setBrush(qc((pal.t2 if pal.stealth else pal.live) if self._online else pal.t3))
+        p.drawEllipse(QRectF(0, self.height() / 2 - 3, 6, 6))
+        room = self.width() - 13
+        p.setFont(self._font)
+        p.setPen(qc(pal.t2))
+        text = QFontMetricsF(self._font).elidedText(self._text, Qt.ElideRight, room)
+        p.drawText(QRectF(13, 0, room, self.height()), Qt.AlignVCenter | Qt.AlignLeft, text)
+        p.end()
+
+
+class BriefStrip(QWidget):
+    """标题下的一行：权限状态、最要紧的一句话、主标的现价与涨跌幅。点一下回到盘面页。"""
+
+    clicked = Signal()
+
+    def __init__(self, palette: Palette, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.pal = palette
+        self._m = model.MarketModel()
+        self._show_state = True
+        self.setFixedHeight(26)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def set_model(self, m: model.MarketModel, show_state: bool = True) -> None:
+        """show_state=False：盘面页自己有权限标题，这里就不重复写。"""
+        self._m, self._show_state = m, show_state
+        tip = [f"{m.name} {m.code}".strip()]
+        if m.state_label:
+            tip.append(f"{m.state_label}，仓位 {m.cap_text}" if m.cap_text else m.state_label)
+        if m.headline:
+            tip.append(m.headline)
+        self.setToolTip("\n".join(t for t in tip if t))
+        self.setVisible(bool(m.price > 0 or m.state))
+        self.update()
+
+    def mousePressEvent(self, e) -> None:  # type: ignore[override]
+        e.accept()
+
+    def mouseReleaseEvent(self, e) -> None:  # type: ignore[override]
+        if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):
+            self.clicked.emit()
+        e.accept()
+
+    def paintEvent(self, e) -> None:  # type: ignore[override]
+        m, pal = self._m, self.pal
+        p = QPainter(self)
+        h = float(self.height())
+        both = Qt.AlignVCenter | Qt.AlignLeft
+
+        def width(text: str, font: QFont) -> float:
+            return QFontMetricsF(font).horizontalAdvance(text)
+
+        nb, nf, uf, ub = num_font(15, QFont.DemiBold), num_font(13, QFont.Medium), ui_font(12.5), ui_font(12.5, QFont.DemiBold)
+        right = float(self.width())
+        if m.price > 0:
+            chg, price = model.pct(m.chg), f"{m.price:.{m.digits}f}"
+            color = pnl_color(m.chg or 0.0, pal)
+            for text, font, gap in ((chg, nf, 8.0), (price, nb, 10.0)):
+                w = width(text, font)
+                right -= w
+                p.setFont(font)
+                p.setPen(qc(color))
+                p.drawText(QRectF(right, 0, w + 2, h), both, text)
+                right -= gap
+            w = width(m.code, nf)
+            right -= w
+            p.setFont(nf)
+            p.setPen(qc(pal.t2))
+            p.drawText(QRectF(right, 0, w + 2, h), both, m.code)
+            right -= 14
+        x = 0.0
+        if m.state_label and self._show_state:
+            p.setFont(ub)
+            p.setPen(qc(warn_text(pal) if m.state == "RISK" else pal.t1))
+            w = width(m.state_label, ub)
+            p.drawText(QRectF(x, 0, w + 2, h), both, m.state_label)
+            x += w + 10
+        if m.headline and right - x > 30:
+            p.setFont(uf)
+            p.setPen(qc(warn_text(pal) if m.alert else pal.t2))
+            p.drawText(QRectF(x, 0, right - x, h), both, QFontMetricsF(uf).elidedText(m.headline, Qt.ElideRight, right - x))
+        p.end()
+
+
+class TextPage(QTextBrowser):
+    """一页富文本。内容不变不重排；上面插进新内容时，正在看的那条留在原地。"""
+
+    action = Signal(str)
+
+    def __init__(self, palette: Palette, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.pal = palette
+        self._html, self._css = "", ""
+        self.setOpenLinks(False)
+        self.setFrameShape(QFrame.NoFrame)
+        self.document().setDocumentMargin(0)
+        self.document().setDefaultFont(ui_font(14))
+        self.anchorClicked.connect(self._on_link)
+
+    def set_style(self, palette: Palette, css: str) -> None:
+        self.pal = palette
+        if css != self._css:
+            self._css = css
+            self.document().setDefaultStyleSheet(css)
+            self._apply(self._html)
+
+    def set_page(self, body: str) -> None:
+        if body != self._html:
+            self._apply(body)
+
+    def _anchors(self) -> List[Tuple[str, float]]:
+        """文档里各锚点的纵向位置，从上到下。"""
+        out: List[Tuple[str, float]] = []
+        doc = self.document()
+        layout = doc.documentLayout()
+        block = doc.begin()
+        while block.isValid():
+            it = block.begin()
+            while not it.atEnd():
+                names = it.fragment().charFormat().anchorNames()
+                if names:
+                    out.append((names[0], layout.blockBoundingRect(block).top()))
+                it += 1
+            block = block.next()
+        return out
+
+    def _apply(self, body: str) -> None:
+        bar = self.verticalScrollBar()
+        at = bar.value()
+        keep: Optional[Tuple[str, float]] = None
+        if at > 0:
+            above = [(n, y) for n, y in self._anchors() if y <= at + 4]
+            keep = above[-1] if above else None
+        self._html = body
+        self.setHtml(body)
+        if at <= 0:
+            return
+        if keep is not None:
+            now = dict(self._anchors()).get(keep[0])
+            if now is not None:
+                bar.setValue(int(round(now + at - keep[1])))
+                return
+        bar.setValue(min(at, bar.maximum()))
+
+    def _on_link(self, url: QUrl) -> None:
+        if url.scheme() in ("http", "https"):
+            QDesktopServices.openUrl(url)
+        else:
+            self.action.emit(url.toString())
+
+    def contextMenuEvent(self, e) -> None:  # type: ignore[override]
+        menu = QMenu(self)
+        menu.setStyleSheet(menu_qss(self.pal))
+        copy = menu.addAction("复制", self.copy)
+        copy.setEnabled(self.textCursor().hasSelection())
+        link = self.anchorAt(e.pos())
+        if link.startswith(("http://", "https://")):
+            menu.addAction("复制链接", lambda: QGuiApplication.clipboard().setText(link))
+        menu.addAction("全选", self.selectAll)
+        menu.exec(e.globalPos())
 
 
 class CloudHubDialog(CardDialog):
-    """低打扰「摸鱼云端工作台」：三主题自适应 + 截屏隐身 + 老板键联动。"""
+    """云端大脑窗口。控制器用到的接口：apply_palette、set_connection_state、update_hub_data、refresh_live、set_tab。"""
 
     TAB_OPTIONS = (
-        ("events", "消息流"),
+        ("market", "盘面"),
+        ("events", "消息"),
         ("alang", "阿狼"),
         ("crowd", "全楼"),
         ("screener", "双跌停"),
         ("nightly", "复盘"),
-        ("ask", "问AI"),
+        ("ask", "问 AI"),
     )
 
     def __init__(self, ctl: "FloaterApp", parent: Optional[QWidget] = None) -> None:
-        super().__init__(ctl.palette, "云端大脑", parent=parent, width=520, on_top=ctl.settings.always_on_top)
+        super().__init__(ctl.palette, "云端大脑", parent=parent, width=0, on_top=ctl.settings.always_on_top)
         self.ctl = ctl
         self._hub: Dict[str, Any] = {}
-        self._qa_history: List[Dict[str, str]] = []
+        self._qa: List[Dict[str, Any]] = []
         self._ask_busy = False
+        self._digest_open = False
+        self._placed = False
+        self._notes: Dict[str, str] = {}  # 页面顶部一行被临时占用时的文字（进行中、失败原因）
 
-        # 标题栏右侧：状态指示 + 手动刷新
-        self.lbl_conn = QLabel("待连接")
-        self.lbl_conn.setFont(num_font(10.5, QFont.Medium))
-        self.lbl_conn.setStyleSheet(f"color: {self.pal.t3};")
-        self.title_extra.addWidget(self.lbl_conn)
-
-        self.btn_refresh = IconButton("refresh", self.pal, "立即从云端刷新")
+        # 标题栏：状态、刷新、网页后台
+        self.status = StatusText(self.pal)
+        self.title_extra.addWidget(self.status)
+        self.title_extra.addStretch(1)
+        self.btn_refresh = IconButton("refresh", self.pal, "立即刷新（F5）")
         self.btn_refresh.clicked.connect(lambda: self.ctl.refresh_cloud_hub(force=True))
         self.title_extra.addWidget(self.btn_refresh)
+        self.btn_web = LinkButton(self, "", "网页后台", "用浏览器打开网页后台")
+        self.btn_web.clicked.connect(self.ctl.open_cloud_web)
+        self.title_extra.addWidget(self.btn_web)
 
-        # 顶部一句话决策微条（借鉴 daily_stock_analysis + leek-fund）
-        self.brief_box = QWidget(self.card)
-        bl = QHBoxLayout(self.brief_box)
-        bl.setContentsMargins(10, 6, 10, 6)
-        bl.setSpacing(8)
-        self.lbl_brief_left = QLabel("主标的 · 箱体观察")
-        self.lbl_brief_left.setFont(ui_font(10.8))
-        self.lbl_brief_right = QLabel("情绪 -- | 量能 --")
-        self.lbl_brief_right.setFont(num_font(10.5, QFont.Medium))
-        self.lbl_brief_right.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        bl.addWidget(self.lbl_brief_left, 1)
-        bl.addWidget(self.lbl_brief_right, 0)
-        self.body.addWidget(self.brief_box)
+        self.body.setContentsMargins(16, 0, 16, 16)
+        self.body.setSpacing(8)
 
-        # 5 标签切换栏
+        # 没连上或登录失效时，直接告诉用户怎么办
+        self.notice = QWidget(self.card)
+        self.notice.setObjectName("hubNotice")
+        nl = QHBoxLayout(self.notice)
+        nl.setContentsMargins(12, 8, 8, 8)
+        self.lbl_notice = QLabel()
+        self.lbl_notice.setWordWrap(True)
+        self.btn_notice = QPushButton("去设置")
+        self.btn_notice.setAutoDefault(False)
+        self.btn_notice.setCursor(Qt.PointingHandCursor)
+        self.btn_notice.clicked.connect(self._on_notice)
+        nl.addWidget(self.lbl_notice, 1)
+        nl.addWidget(self.btn_notice)
+        self.notice.hide()
+        self.body.addWidget(self.notice)
+
+        self.strip = BriefStrip(self.pal)
+        self.strip.clicked.connect(lambda: self.set_tab("market"))
+        self.strip.hide()
+        self.body.addWidget(self.strip)
+
         self.seg = SegBar(self.TAB_OPTIONS, self.pal, big=True)
-        self.seg.changed.connect(self._on_tab_changed)
+        self.seg.changed.connect(self.set_tab)
         self.body.addWidget(self.seg)
 
         self.stack = QStackedWidget(self.card)
-        self.stack.setMinimumHeight(370)
         self.body.addWidget(self.stack, 1)
+        self.views: Dict[str, TextPage] = {}
+        self.bars: Dict[str, Tuple[QLabel, QPushButton]] = {}
+        self.market = MarketPage(self.pal)
+        self.stack.addWidget(self.market)
+        self._add_page("events")
+        self._add_page("alang")
+        self._add_page("crowd", "刷新", lambda: self._run("crowd", "crowd_refresh", "正在抓取最新发言…"))
+        self._add_page("screener", "立即筛选", lambda: self._run("screener", "screener", "正在扫描全市场…"))
+        self._add_page("nightly", "立即生成", lambda: self._run("nightly", "nightly", "正在生成，约需一两分钟…"))
+        self._add_ask_page()
 
-        # Tab 0: 消息流
-        self.txt_events = self._make_browser()
-        self.stack.addWidget(self.txt_events)
+        QShortcut(QKeySequence("F5"), self, self.btn_refresh.click)
+        for i, (key, _label) in enumerate(self.TAB_OPTIONS):
+            QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self, lambda k=key: self.set_tab(k))
+        QShortcut(QKeySequence("Ctrl+Tab"), self, lambda: self._step(1))
+        QShortcut(QKeySequence("Ctrl+Shift+Tab"), self, lambda: self._step(-1))
 
-        # Tab 1: 阿狼
-        self.txt_alang = self._make_browser()
-        self.stack.addWidget(self.txt_alang)
+        self.grip = SizeGrip(self)
+        self.setMinimumSize(MIN_W + SHADOW_SIDE * 2, MIN_H + SHADOW_TOP + SHADOW_BOTTOM)
+        self.resize(CARD_W + SHADOW_SIDE * 2, CARD_H + SHADOW_TOP + SHADOW_BOTTOM)
+        self.apply_palette(self.pal)
 
-        # Tab 2: 全楼热议
-        w_crowd = QWidget()
-        lc = QVBoxLayout(w_crowd)
-        lc.setContentsMargins(0, 0, 0, 0)
-        lc.setSpacing(6)
-        crowd_bar = QHBoxLayout()
-        self.lbl_crowd_meta = QLabel("全楼热议同步中...")
-        self.lbl_crowd_meta.setFont(ui_font(11))
-        self.lbl_crowd_meta.setStyleSheet(f"color: {self.pal.t3};")
-        self.btn_run_crowd = QPushButton("刷新全楼")
-        self.btn_run_crowd.setCursor(Qt.PointingHandCursor)
-        self.btn_run_crowd.setFixedHeight(26)
-        self.btn_run_crowd.clicked.connect(self._on_trigger_crowd_refresh)
-        crowd_bar.addWidget(self.lbl_crowd_meta, 1)
-        crowd_bar.addWidget(self.btn_run_crowd)
-        lc.addLayout(crowd_bar)
-        self.txt_crowd = self._make_browser()
-        lc.addWidget(self.txt_crowd, 1)
-        self.stack.addWidget(w_crowd)
+    # ------------------------------------------------------------ 搭建
 
-        # Tab 2: 双跌停
-        w_scr = QWidget()
-        ls = QVBoxLayout(w_scr)
-        ls.setContentsMargins(0, 0, 0, 0)
-        ls.setSpacing(6)
-        scr_bar = QHBoxLayout()
-        self.lbl_scr_meta = QLabel("每交易日 20:05 自动筛选")
-        self.lbl_scr_meta.setFont(ui_font(11))
-        self.lbl_scr_meta.setStyleSheet(f"color: {self.pal.t3};")
-        self.btn_run_scr = QPushButton("立即重跑")
-        self.btn_run_scr.setCursor(Qt.PointingHandCursor)
-        self.btn_run_scr.setFixedHeight(26)
-        self.btn_run_scr.clicked.connect(self._on_trigger_screener)
-        scr_bar.addWidget(self.lbl_scr_meta, 1)
-        scr_bar.addWidget(self.btn_run_scr)
-        ls.addLayout(scr_bar)
-        self.txt_screener = self._make_browser()
-        ls.addWidget(self.txt_screener, 1)
-        self.stack.addWidget(w_scr)
+    def _add_page(self, key: str, button: str = "", run: Optional[Callable[[], None]] = None) -> None:
+        view = TextPage(self.pal)
+        view.action.connect(self._on_action)
+        self.views[key] = view
+        if not button:
+            self.stack.addWidget(view)
+            return
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(6)
+        row = QHBoxLayout()
+        row.setContentsMargins(2, 0, 0, 0)
+        row.setSpacing(10)
+        note = QLabel()
+        note.setObjectName("hintOk")
+        btn = QPushButton(button)
+        btn.setAutoDefault(False)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setObjectName("hubAct")
+        btn.clicked.connect(run)
+        row.addWidget(note, 1)
+        row.addWidget(btn)
+        v.addLayout(row)
+        v.addWidget(view, 1)
+        self.bars[key] = (note, btn)
+        self.stack.addWidget(page)
 
-        # Tab 3: 复盘
-        w_ng = QWidget()
-        ln = QVBoxLayout(w_ng)
-        ln.setContentsMargins(0, 0, 0, 0)
-        ln.setSpacing(6)
-        ng_bar = QHBoxLayout()
-        self.lbl_ng_meta = QLabel("每交易日 20:30 自动生成剧本")
-        self.lbl_ng_meta.setFont(ui_font(11))
-        self.lbl_ng_meta.setStyleSheet(f"color: {self.pal.t3};")
-        self.btn_run_ng = QPushButton("生成复盘")
-        self.btn_run_ng.setCursor(Qt.PointingHandCursor)
-        self.btn_run_ng.setFixedHeight(26)
-        self.btn_run_ng.clicked.connect(self._on_trigger_nightly)
-        ng_bar.addWidget(self.lbl_ng_meta, 1)
-        ng_bar.addWidget(self.btn_run_ng)
-        ln.addLayout(ng_bar)
-        self.txt_nightly = self._make_browser()
-        ln.addWidget(self.txt_nightly, 1)
-        self.stack.addWidget(w_ng)
-
-        # Tab 4: 问 AI
-        w_ask = QWidget()
-        la = QVBoxLayout(w_ask)
-        la.setContentsMargins(0, 0, 0, 0)
-        la.setSpacing(6)
-        quick_row = QHBoxLayout()
-        quick_row.setSpacing(6)
-        for q_lbl, q_txt in (
-            ("真突破/洗盘？", "现在算真突破还是圣诞树？"),
-            ("持仓怎么动？", "结合当前仓位与55线，接下来怎么操作？"),
-            ("阿狼主线", "结合阿狼近几天发言点评当前盘面与风向标"),
-        ):
-            qb = QPushButton(q_lbl)
-            qb.setCursor(Qt.PointingHandCursor)
-            qb.setFixedHeight(24)
-            qb.clicked.connect(lambda _=False, q=q_txt: self._send_question(q))
-            quick_row.addWidget(qb)
-        quick_row.addStretch(1)
-        la.addLayout(quick_row)
-
-        self.txt_ask = self._make_browser()
-        la.addWidget(self.txt_ask, 1)
-
-        in_row = QHBoxLayout()
-        in_row.setSpacing(6)
+    def _add_ask_page(self) -> None:
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(8)
+        quick = QHBoxLayout()
+        quick.setSpacing(6)
+        self.quick_buttons: List[QPushButton] = []
+        for label, question in QUICK_QUESTIONS:
+            b = QPushButton(label)
+            b.setObjectName("hubAct")
+            b.setAutoDefault(False)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setToolTip(question)
+            b.clicked.connect(lambda _=False, q=question: self._send_question(q))
+            quick.addWidget(b)
+            self.quick_buttons.append(b)
+        quick.addStretch(1)
+        v.addLayout(quick)
+        view = TextPage(self.pal)
+        self.views["ask"] = view
+        v.addWidget(view, 1)
+        row = QHBoxLayout()
+        row.setSpacing(8)
         self.ed_ask = QLineEdit()
-        self.ed_ask.setPlaceholderText("问云端 AI 参谋（实时行情 + 持仓 + 5日阿狼）...")
+        self.ed_ask.setPlaceholderText("问盘面、持仓或阿狼的观点，回车发送")
         self.ed_ask.returnPressed.connect(lambda: self._send_question(self.ed_ask.text()))
         self.btn_send_ask = QPushButton("发送")
         self.btn_send_ask.setObjectName("primary")
+        self.btn_send_ask.setAutoDefault(False)
         self.btn_send_ask.setCursor(Qt.PointingHandCursor)
-        self.btn_send_ask.setFixedWidth(68)
+        self.btn_send_ask.setFixedWidth(72)
         self.btn_send_ask.clicked.connect(lambda: self._send_question(self.ed_ask.text()))
-        in_row.addWidget(self.ed_ask, 1)
-        in_row.addWidget(self.btn_send_ask)
-        la.addLayout(in_row)
-        self.stack.addWidget(w_ask)
+        row.addWidget(self.ed_ask, 1)
+        row.addWidget(self.btn_send_ask)
+        v.addLayout(row)
+        self.stack.addWidget(page)
 
-        # 底部轻量栏：直达 Web 后台 / 设置
-        foot = QHBoxLayout()
-        foot.setSpacing(8)
-        self.lbl_foot_hint = QLabel("云端 15s 自动同步，电脑手机一致")
-        self.lbl_foot_hint.setFont(ui_font(10.5))
-        self.btn_web = QPushButton("网页后台")
-        self.btn_web.setCursor(Qt.PointingHandCursor)
-        self.btn_web.setFixedHeight(24)
-        self.btn_web.clicked.connect(self.ctl.open_cloud_web)
-        foot.addWidget(self.lbl_foot_hint, 1)
-        foot.addWidget(self.btn_web)
-        self.body.addLayout(foot)
+    # ------------------------------------------------------------ 窗口
 
-        self.resize(520 + 44, 550)
-        self.apply_palette(self.pal)
-        self._render_ask()
+    def showEvent(self, e) -> None:  # type: ignore[override]
+        super().showEvent(e)
+        if self._placed:
+            return
+        self._placed = True
+        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        if screen is not None and self.parent() is None:
+            g = screen.availableGeometry()
+            # 投影可以超出屏幕一点，卡片本身要完整放得下
+            self.resize(min(self.width(), g.width() + SHADOW_SIDE), min(self.height(), g.height() + SHADOW_TOP))
+            self.move(g.center().x() - self.width() // 2, max(g.top() - SHADOW_TOP, g.center().y() - self.height() // 2))
 
-    def _make_browser(self) -> QTextBrowser:
-        b = QTextBrowser(self.card)
-        b.setOpenExternalLinks(True)
-        b.setFrameShape(QTextBrowser.NoFrame)
-        b.setFont(ui_font(12))
-        return b
+    def resizeEvent(self, e) -> None:  # type: ignore[override]
+        super().resizeEvent(e)
+        card = self.card.geometry()
+        self.grip.move(card.right() - 17, card.bottom() - 17)
+        self.grip.raise_()
 
     def apply_palette(self, palette: Palette) -> None:
         self.pal = palette
-        self.setStyleSheet(form_qss(palette))
+        ink = _ink(palette)
+        css = hub_html.style_sheet(ink)
+        pane = f"background: {palette.bg2}; border: none; border-radius: 10px;"
+        self.setStyleSheet(
+            form_qss(palette)
+            + f"QTextBrowser {{ {pane} color: {palette.t1}; padding: 6px 14px 10px 14px; selection-background-color: {palette.accent}; selection-color: #FFFFFF; }}"
+            + f"QScrollArea#hubPage {{ {pane} }}"
+            + "QWidget#hubInner { background: transparent; }"
+            + f"QWidget#hubNotice {{ {pane} }}"
+            + f"QPushButton#hubAct {{ min-height: 27px; padding: 0 12px; font-size: 12px; font-weight: 500; }}"
+        )
         self.title_label.setStyleSheet(f"color: {palette.t1};")
-        self.btn_close.set_palette(palette)
-        self.btn_refresh.set_palette(palette)
-        self.seg.set_palette(palette)
-        self.brief_box.setStyleSheet(
-            f"background:{palette.bg2}; border:1px solid {palette.line}; border-radius:9px;"
-        )
-        self.lbl_brief_left.setStyleSheet(f"color:{palette.t1}; border:none; background:transparent;")
-        self.lbl_brief_right.setStyleSheet(f"color:{palette.t2}; border:none; background:transparent;")
-        self.lbl_crowd_meta.setStyleSheet(f"color:{palette.t3};")
-        self.lbl_scr_meta.setStyleSheet(f"color:{palette.t3};")
-        self.lbl_ng_meta.setStyleSheet(f"color:{palette.t3};")
-        self.lbl_foot_hint.setStyleSheet(f"color:{palette.t3};")
-        browser_qss = (
-            f"QTextBrowser{{background:{palette.bg2}; color:{palette.t1}; border:1px solid {palette.line}; "
-            f"border-radius:9px; padding:6px;}}"
-        )
-        for tb in (self.txt_events, self.txt_alang, self.txt_crowd, self.txt_screener, self.txt_nightly, self.txt_ask):
-            tb.setStyleSheet(browser_qss)
-        self._render_all()
+        for w in (self.btn_close, self.btn_refresh, self.seg):
+            w.set_palette(palette)
+        for w in (self.status, self.strip):
+            w.pal = palette
+            w.update()
+        self.market.set_palette(palette, css)
+        for view in self.views.values():
+            view.set_style(palette, css)
+        self.update()
+        self._render()
 
-    def set_tab(self, tab_key: str) -> None:
-        keys = [k for k, _ in self.TAB_OPTIONS]
-        if tab_key in keys:
-            self.seg.set_current(tab_key, emit=False)
-            self.stack.setCurrentIndex(keys.index(tab_key))
-
-    def _on_tab_changed(self, key: str) -> None:
-        keys = [k for k, _ in self.TAB_OPTIONS]
-        if key in keys:
-            self.stack.setCurrentIndex(keys.index(key))
+    # ------------------------------------------------------------ 控制器接口
 
     def set_connection_state(self, online: bool, rev: int, text: str = "") -> None:
-        pal = self.pal
         if online:
-            dot = pal.live if not pal.stealth else pal.t2
-            msg = f"● 在线 · v{rev}"
+            self.status.set_state("已连接", True, f"已连接云端，持仓版本 {rev}")
         else:
-            dot = pal.t3
-            msg = text or "○ 离线"
-        self.lbl_conn.setStyleSheet(f"color: {dot};")
-        self.lbl_conn.setText(msg)
+            self.status.set_state(text or "未连接", False)
+        self._update_notice(online)
 
     def update_hub_data(self, hub: Dict[str, Any]) -> None:
         if isinstance(hub, dict):
             self._hub = hub
-        self._render_all()
+        self._render()
 
-    def _render_all(self) -> None:
-        pal = self.pal
-        hub = self._hub or {}
-        brief = hub.get("brief") or {}
-        if brief:
-            sym_p = float(brief.get("symbol_price") or 0)
-            sym_chg = float(brief.get("symbol_chg") or 0)
-            light = str(brief.get("signal_light") or "neutral")
-            dot = {
-                "bull": pal.live if not pal.stealth else pal.t1,
-                "caution": pal.warn if not pal.stealth else pal.t2,
-                "danger": pal.up if not pal.stealth else pal.t1,
-            }.get(light, pal.t3)
-            sig_t = str(brief.get("signal_text") or "箱体观察")
-            reg = brief.get("regime") or {}
-            reg_tag = f" [{reg['effective_state']}]" if isinstance(reg, dict) and reg.get("effective_state") else ""
-            px_s = f"{sym_p:.3f} ({sym_chg:+.2f}%)" if sym_p > 0 else "--"
-            self.lbl_brief_left.setText(f"<span style='color:{dot};'>●</span> {_esc(sig_t)}{_esc(reg_tag)} · {px_s}")
-            mv = brief.get("market_volume") or {}
-            sent = brief.get("sentiment") or {}
-            r_parts = []
-            if sent.get("score") is not None:
-                r_parts.append(f"情绪{sent['score']}({sent.get('label', '')})")
-            if mv.get("total_amount_yi"):
-                amt_yi = float(mv["total_amount_yi"])
-                amt_s = f"{amt_yi / 10000:.2f}万亿" if amt_yi >= 10000 else f"{amt_yi:.0f}亿"
-                vt = f" {mv['vol_trend_label']}" if mv.get("vol_trend_label") else ""
-                r_parts.append(f"{amt_s}{vt}")
-            self.lbl_brief_right.setText(" · ".join(r_parts) if r_parts else "已同步")
+    def update_brief(self, brief: Dict[str, Any]) -> None:
+        """轮询带回来的摘要比上次的完整数据新，先用它更新权限、做 T 和顶部一行。"""
+        if self._hub and isinstance(brief, dict) and brief != self._hub.get("brief"):
+            self._hub = {**self._hub, "brief": brief}
+            self.refresh_live()
 
-        self._render_events(hub.get("events") or [])
-        self._render_alang(hub.get("alang_posts") or [])
-        self._render_crowd(
-            hub.get("crowd_posts") or [],
-            hub.get("crowd_summary") or {},
-            hub.get("crowd_ai_summary") or {},
+    def refresh_live(self) -> None:
+        """行情或摘要更新后刷新顶部一行；正在看盘面页时连同价位表一起更新。"""
+        brief = model.as_dict(self._hub.get("brief"))
+        code = str(brief.get("symbol_code") or "")
+        q = self.ctl.quotes.get(code) if code else None
+        live = (q.price, q.change_pct) if q is not None and q.price > 0 else None
+        m = model.market_model(
+            self._hub,
+            live=live,
+            holding=bool(code) and self.ctl.store.find(code) is not None,
+            privacy=bool(self.ctl.settings.privacy_mode),
         )
-        self._render_screener(hub.get("screener") or {})
-        self._render_nightly(hub.get("nightly_review") or {})
-        self._render_ask()
+        on_market = self.current_tab() == "market"
+        self.strip.set_model(m, show_state=not on_market)
+        if on_market:
+            self.market.set_model(m)
 
-    def _card_css(self) -> str:
-        pal = self.pal
-        return (
-            f"<style>"
-            f"body{{font-family:'Microsoft YaHei UI'; font-size:12px; color:{pal.t1}; margin:0;}}"
-            f".card{{border-bottom:1px solid {pal.line}; padding:7px 2px;}}"
-            f".meta{{font-size:11px; color:{pal.t3}; font-family:Bahnschrift,'Microsoft YaHei UI';}}"
-            f".tag{{color:{pal.accent if not pal.stealth else pal.t2}; font-weight:600;}}"
-            f".body{{color:{pal.t2}; margin-top:3px; line-height:1.45;}}"
-            f".ai{{color:{pal.warn if not pal.stealth else pal.t2}; margin-top:4px; line-height:1.4;}}"
-            f"pre{{white-space:pre-wrap; font-family:'Microsoft YaHei UI'; font-size:12px; color:{pal.t2}; line-height:1.5; margin:4px 0;}}"
-            f"</style>"
-        )
+    def current_tab(self) -> str:
+        return self.seg.current()
 
-    @staticmethod
-    def _set_html_keep_scroll(widget: Any, html_text: str) -> None:
-        sb = widget.verticalScrollBar()
-        old_val = sb.value() if sb is not None else 0
-        widget.setHtml(html_text)
-        if sb is not None and old_val > 0:
-            sb.setValue(min(old_val, sb.maximum()))
+    def set_tab(self, tab_key: str) -> None:
+        keys = [k for k, _ in self.TAB_OPTIONS]
+        if tab_key not in keys:
+            return
+        self.seg.set_current(tab_key, emit=False)
+        self._render()
+        self.stack.setCurrentIndex(keys.index(tab_key))
+        if tab_key == "ask":
+            self.ed_ask.setFocus()
 
-    def _render_strategy_card(self, brief: Dict[str, Any]) -> str:
-        """在事件流顶部渲染阿狼主体系权限/做T/斐波那契与兰斯洛t均线概览卡。"""
-        reg = brief.get("regime") or {}
-        t_sig = brief.get("intraday_t") or {}
-        swp = brief.get("swing_protection") or {}
-        m15 = ((brief.get("ma55_symbol") or {}).get("m15") or {}) if isinstance(brief.get("ma55_symbol"), dict) else {}
-        lines: list[str] = []
-        if isinstance(reg, dict) and reg.get("effective_state"):
-            m144 = f" · MA144={float(reg['ma144']):.1f}" if reg.get("ma144") else ""
-            lines.append(
-                f"<b>阿狼权限：</b>{_esc(reg['effective_state'])}（{_esc(reg.get('state_label') or '')}）· "
-                f"{_esc(reg.get('position_cap') or '')}{m144}"
+    def _step(self, by: int) -> None:
+        keys = [k for k, _ in self.TAB_OPTIONS]
+        self.set_tab(keys[(keys.index(self.current_tab()) + by) % len(keys)])
+
+    # ------------------------------------------------------------ 内容
+
+    def _on_notice(self) -> None:
+        if self.ctl.cloud_online and self.ctl._cloud_conflict is not None:
+            self.ctl.resolve_cloud_conflict()
+        else:
+            self.ctl.open_settings("cloud")
+
+    def _update_notice(self, online: bool) -> None:
+        s = self.ctl.settings
+        text, button = "", "去设置"
+        if online:
+            if self.ctl._cloud_conflict is not None:
+                text, button = "电脑和云端的持仓不一致，选好以哪边为准之前不会上传。", "去处理"
+        else:
+            if not s.cloud_enabled:
+                text = "云端协同已关闭，打开后这里会显示盘面、发言和复盘。"
+            elif not s.cloud_url or not s.cloud_token:
+                text = "还没有连接云端。填好服务地址和网页后台密码，这里就会显示盘面、发言和复盘。"
+            elif self.ctl._cloud_auth_failed:
+                text = "登录已失效，多半是改过网页后台的密码。重新连接后会恢复同步。"
+        self.lbl_notice.setText(text)
+        self.btn_notice.setText(button)
+        self.notice.setVisible(bool(text))
+
+    def _render(self) -> None:
+        self.refresh_live()
+        key = self.current_tab()
+        if key != "market":
+            self.views[key].set_page(self._page(key))
+        if key in self.bars:
+            self.bars[key][0].setText(self._notes.get(key) or self._bar_text(key))
+
+    def _page(self, key: str) -> str:
+        hub, today = self._hub, get_today_str()
+        if key == "events":
+            return hub_html.events_page(hub.get("events"), today, stealth=self.pal.stealth)
+        if key == "alang":
+            return hub_html.alang_page(hub.get("alang_posts"), today)
+        if key == "crowd":
+            return hub_html.crowd_page(
+                hub.get("crowd_posts"), hub.get("crowd_summary"), hub.get("crowd_ai_summary"), today, expanded=self._digest_open
             )
-        if isinstance(t_sig, dict) and t_sig.get("window_label"):
-            rls = "、".join(str(r.get("label") or "") for r in (t_sig.get("forbid_redlines") or []) if isinstance(r, dict))
-            warn = f" · <span class='ai'>禁买：{rls}</span>" if rls else ""
-            if t_sig.get("low_open_gap_fail_sell"):
-                warn += " · <span class='ai'>⚠️低开3×15m缺口卖点</span>"
-            lines.append(
-                f"<b>15m做T：</b>{_esc(t_sig.get('t_permission') or '')} · {_esc(t_sig.get('yellow_white_label') or '')}{warn}"
-            )
-        if isinstance(swp, dict) and swp.get("f382"):
-            rub = swp.get("rubbing_line") or {}
-            rub_s = f" · 揉搓:{_esc(rub.get('label') or '')}" if rub.get("triggered") else ""
-            lines.append(
-                f"<b>斐波/止损：</b>0.382={float(swp['f382']):.3f} / 0.618={float(swp.get('f618') or 0):.3f} · "
-                f"13日止损={float(swp.get('stop_13d_price') or 0):.3f}{rub_s}"
-            )
-        if isinstance(m15, dict) and m15.get("ma55"):
-            m20_s = f"20={float(m15['ma20']):.3f} / " if m15.get("ma20") else ""
-            m233_s = f" / 233={float(m15['ma233']):.3f}" if m15.get("ma233") else ""
-            lines.append(f"<b>兰斯洛t 15m：</b>{m20_s}55={float(m15['ma55']):.3f}{m233_s}")
-        if not lines:
+        if key == "screener":
+            return hub_html.screener_page(hub.get("screener"))
+        if key == "nightly":
+            return hub_html.nightly_page(hub.get("nightly_review"))
+        return hub_html.ask_page(self._qa)
+
+    def _bar_text(self, key: str) -> str:
+        today = get_today_str()
+        if key == "crowd":
+            return model.crowd_line(self._hub.get("crowd_summary"))
+        d = model.as_dict(self._hub.get("screener" if key == "screener" else "nightly_review"))
+        if not d.get("date"):
             return ""
-        return "<div class='card'>" + "<div class='body'>" + "<br/>".join(lines) + "</div></div>"
+        at = model.when(d.get("generated_at"), today)
+        if key == "screener":
+            return f"{model.day_name(str(d['date']), today)}　{at} 筛选" if at else model.day_name(str(d["date"]), today)
+        parts = [f"{model.day_name(str(d['date']), today)}复盘", f"参考阿狼近 {d.get('days') or 5} 日 {d.get('alang_count') or 0} 条发言", str(d.get("model") or "")]
+        return "　".join(p for p in parts if p)
 
-    def _render_events(self, events: List[Dict[str, Any]]) -> None:
-        brief = (self._hub or {}).get("brief") or {}
-        strat_card = self._render_strategy_card(brief)
-        if not events:
-            self._set_html_keep_scroll(
-                self.txt_events,
-                self._card_css() + strat_card + "<p class='meta'>暂无云端事件，等待盘中信号或点击右上角刷新。</p>",
-            )
-            return
-        blocks: list[str] = [self._card_css(), strat_card]
-        for ev in events[:40]:
-            t_s = _esc(str(ev.get("time_str") or "")[5:16])
-            cat = _cat_label(str(ev.get("category") or ""), self.pal.stealth)
-            title = _esc(ev.get("title") or "")
-            body = _esc(ev.get("body") or "").replace("\n", "<br/>")
-            ai_b = _esc(ev.get("ai_brief") or "").replace("\n", "<br/>")
-            ai_html = f"<div class='ai'>🤖 AI：{ai_b}</div>" if ai_b else ""
-            blocks.append(
-                f"<div class='card'><div class='meta'>{t_s} · <span class='tag'>[{_esc(cat)}]</span></div>"
-                f"<div><b>{title}</b></div>"
-                + (f"<div class='body'>{body}</div>" if body else "")
-                + ai_html
-                + "</div>"
-            )
-        self._set_html_keep_scroll(self.txt_events, "".join(blocks))
+    def _on_action(self, link: str) -> None:
+        kind, _, rest = link.partition(":")
+        if kind == "fold" and rest == "digest":
+            self._digest_open = not self._digest_open
+            self._render()
+        elif kind == "tab":
+            tab, _, anchor = rest.partition("#")
+            self.set_tab(tab)
+            if anchor and tab in self.views:
+                self.views[tab].scrollToAnchor(anchor)
 
-    @staticmethod
-    def _safe_nga_link(url: Any) -> str:
-        u = str(url or "").strip()
-        if u.startswith(("https://bbs.nga.cn/", "https://ngabbs.com/", "https://nga.178.com/")):
-            return f" · <a href='{_esc(u)}' style='color:inherit;text-decoration:none;'>原帖↗</a>"
-        return ""
+    # ------------------------------------------------------------ 动作
 
-    def _render_alang(self, posts: List[Dict[str, Any]]) -> None:
-        if not posts:
-            self._set_html_keep_scroll(self.txt_alang, self._card_css() + "<p class='meta'>暂无阿狼发言缓存。</p>")
-            return
-        blocks = [self._card_css()]
-        for p in posts[:25]:
-            lou = _esc(p.get("lou", ""))
-            pdate = _esc(str(p.get("post_date") or "")[5:16])
-            cat = _esc(p.get("category") or "盘面")
-            edit_tag = " · <span class='ai'>[编辑]</span>" if p.get("is_edited") else ""
-            link_html = self._safe_nga_link(p.get("url"))
-            qt = ""
-            if p.get("quote_text"):
-                qa = _esc(p.get("quote_author") or "楼友")
-                qt = f"<div class='meta'>回复 {qa}：{_esc(str(p.get('quote_text'))[:80])}</div>"
-            snap_s = str(p.get("market_snapshot") or "").strip()
-            snap_html = f"<div class='meta'>{_esc(snap_s)}</div>" if snap_s else ""
-            body = _esc(p.get("body_text") or "").replace("\n", "<br/>")
-            blocks.append(
-                f"<div class='card'><div class='meta'>#{lou} · {pdate} · <span class='tag'>[{cat}]</span>{edit_tag}{link_html}</div>"
-                f"{qt}<div class='body'>{body}</div>{snap_html}</div>"
-            )
-        self._set_html_keep_scroll(self.txt_alang, "".join(blocks))
-
-    def _render_crowd(
-        self,
-        posts: List[Dict[str, Any]],
-        summary: Dict[str, Any],
-        ai_summary: Dict[str, Any],
-    ) -> None:
-        meta_parts: list[str] = [f"全楼 {len(posts)} 条"]
-        if isinstance(summary, dict):
-            sent_lbl = str(summary.get("sentiment_label") or summary.get("mood_label") or "").strip()
-            if sent_lbl:
-                meta_parts.append(sent_lbl)
-            hi_cnt = int(summary.get("high_score_count") or 0)
-            if hi_cnt > 0:
-                meta_parts.append(f"高赞{hi_cnt}")
-            hot_kw = summary.get("top_keywords") or summary.get("hot_tickers") or []
-            if isinstance(hot_kw, list) and hot_kw:
-                kw_strs = []
-                for item in hot_kw[:3]:
-                    if isinstance(item, (list, tuple)) and item:
-                        kw_strs.append(str(item[0]))
-                    elif isinstance(item, dict) and item.get("word"):
-                        kw_strs.append(str(item["word"]))
-                    elif isinstance(item, str):
-                        kw_strs.append(item)
-                if kw_strs:
-                    meta_parts.append("热词:" + "/".join(kw_strs))
-        self.lbl_crowd_meta.setText(" · ".join(meta_parts) if posts else "暂无全楼缓存，可点右侧刷新全楼")
-
-        blocks = [self._card_css()]
-        if isinstance(ai_summary, dict) and str(ai_summary.get("content") or "").strip():
-            gen_at = _esc(str(ai_summary.get("generated_at") or "")[5:16])
-            model = _esc(ai_summary.get("model") or "")
-            content = _esc(str(ai_summary.get("content") or "").strip()).replace("\n", "<br/>")
-            blocks.append(
-                f"<div class='card'><div class='meta'><span class='tag'>[AI全楼解读]</span> {gen_at} {model}</div>"
-                f"<div class='ai'>{content}</div></div>"
-            )
-
-        if not posts:
-            blocks.append("<p class='meta'>暂无全楼楼友发言缓存，点击右上角「刷新全楼」即可从 VPS 拉取。</p>")
-            self._set_html_keep_scroll(self.txt_crowd, "".join(blocks))
-            return
-
-        role_map = (
-            {"primary": "A", "watch": "W", "crowd": "C"}
-            if self.pal.stealth
-            else {"primary": "主讲", "watch": "关注", "crowd": "楼友"}
-        )
-        for p in posts[:40]:
-            lou = _esc(p.get("lou", ""))
-            pdate = _esc(str(p.get("post_date") or "")[5:16])
-            role = str(p.get("role") or "crowd")
-            role_lbl = role_map.get(role, "楼友")
-            author = _esc(p.get("author_name") or f"UID{p.get('author_id', '')}")
-            score = int(p.get("score") or 0)
-            score_s = f" · 👍{score}" if score > 0 else ""
-            link_html = self._safe_nga_link(p.get("url"))
-            qt = ""
-            if p.get("quote_text"):
-                qa = _esc(p.get("quote_author") or "楼友")
-                qt = f"<div class='meta'>回复 {qa}：{_esc(str(p.get('quote_text'))[:70])}</div>"
-            body = _esc(p.get("body_text") or "").replace("\n", "<br/>")
-            blocks.append(
-                f"<div class='card'><div class='meta'><span class='tag'>[{_esc(role_lbl)}]</span> "
-                f"{author} · #{lou} · {pdate}{score_s}{link_html}</div>"
-                f"{qt}<div class='body'>{body}</div></div>"
-            )
-        self._set_html_keep_scroll(self.txt_crowd, "".join(blocks))
-
-    def _render_screener(self, scr: Dict[str, Any]) -> None:
-        if not scr or not scr.get("report_text"):
-            self.lbl_scr_meta.setText("暂无筛选数据，可点右侧立即扫描")
-            self._set_html_keep_scroll(self.txt_screener, self._card_css() + "<p class='meta'>暂无双跌停筛选结果。</p>")
-            return
-        cands = scr.get("candidates") or []
-        sent = scr.get("sentiment") or {}
-        s_txt = f" | {sent['summary']}" if sent.get("summary") else ""
-        self.lbl_scr_meta.setText(f"【边缘打野·固定小仓】{scr.get('date', '')} · 跌停{scr.get('pool_total', 0)} · 入围{len(cands)}{s_txt}")
-        self._set_html_keep_scroll(self.txt_screener, self._card_css() + f"<pre>{_esc(scr.get('report_text') or '')}</pre>")
-
-    def _render_nightly(self, rev: Dict[str, Any]) -> None:
-        if not rev or not rev.get("content"):
-            self.lbl_ng_meta.setText("暂无复盘剧本（交易日 20:30 生成）")
-            self._set_html_keep_scroll(self.txt_nightly, self._card_css() + "<p class='meta'>暂无晚间复盘剧本。</p>")
-            return
-        self.lbl_ng_meta.setText(
-            f"{rev.get('date', '')} · {rev.get('model', '')} · 阿狼{rev.get('alang_count', 0)}条"
-        )
-        self._set_html_keep_scroll(self.txt_nightly, self._card_css() + f"<pre>{_esc(rev.get('content') or '')}</pre>")
-
-    def _render_ask(self) -> None:
-        if not self._qa_history:
-            self.txt_ask.setHtml(
-                self._card_css()
-                + "<p class='meta'>直接提问即可实时结合你当前的持仓、15m55、大盘与阿狼近 5 日发言作答。</p>"
-            )
-            return
-        blocks = [self._card_css()]
-        for item in self._qa_history[-10:]:
-            q = _esc(item.get("q") or "")
-            a = _esc(item.get("a") or "").replace("\n", "<br/>")
-            m = _esc(item.get("model") or "")
-            blocks.append(
-                f"<div class='card'><div><b>问：</b>{q}</div>"
-                f"<div class='meta'>{m}</div>"
-                f"<div class='body'>{a}</div></div>"
-            )
-        self.txt_ask.setHtml("".join(blocks))
-
-    def _on_trigger_crowd_refresh(self) -> None:
-        self.btn_run_crowd.setEnabled(False)
-        self.lbl_crowd_meta.setText("正在从 NGA 拉取最新全楼发言...")
+    def _run(self, key: str, kind: str, busy: str) -> None:
+        note, btn = self.bars[key]
+        btn.setEnabled(False)
+        self._notes[key] = busy
+        note.setText(busy)
 
         def _done(ok: bool, msg: str, _res: dict) -> None:
-            self.btn_run_crowd.setEnabled(True)
-            if not ok:
-                self.lbl_crowd_meta.setText(msg or "刷新全楼失败")
+            btn.setEnabled(True)
+            self._notes[key] = msg or ("已完成" if ok else "没有成功，请稍后再试")
+            note.setText(self._notes[key])
+            QTimer.singleShot(5000 if ok else 12000, lambda shown=self._notes[key]: self._clear_note(key, shown))
 
-        self.ctl.run_cloud_action("crowd_refresh", done=_done)
+        self.ctl.run_cloud_action(kind, done=_done)
 
-    def _on_trigger_screener(self) -> None:
-        self.btn_run_scr.setEnabled(False)
-        self.lbl_scr_meta.setText("正在全市场扫描跌停池...")
+    def _clear_note(self, key: str, shown: str) -> None:
+        if self._notes.get(key) == shown:
+            self._notes.pop(key)
+            self.bars[key][0].setText(self._bar_text(key))
 
-        def _done(ok: bool, msg: str, _res: dict) -> None:
-            self.btn_run_scr.setEnabled(True)
-            if not ok:
-                self.lbl_scr_meta.setText(msg or "筛选失败")
-
-        self.ctl.run_cloud_action("screener", done=_done)
-
-    def _on_trigger_nightly(self) -> None:
-        self.btn_run_ng.setEnabled(False)
-        self.lbl_ng_meta.setText("正在生成晚间复盘剧本...")
-
-        def _done(ok: bool, msg: str, _res: dict) -> None:
-            self.btn_run_ng.setEnabled(True)
-            if not ok:
-                self.lbl_ng_meta.setText(msg or "生成失败")
-
-        self.ctl.run_cloud_action("nightly", done=_done)
-
-    def _send_question(self, raw_q: str) -> None:
-        q = str(raw_q or "").strip()
+    def _send_question(self, raw: str) -> None:
+        q = str(raw or "").strip()
         if not q or self._ask_busy:
             return
         self._ask_busy = True
-        self.btn_send_ask.setEnabled(False)
+        for b in (self.btn_send_ask, *self.quick_buttons):
+            b.setEnabled(False)
+        item: Dict[str, Any] = {"q": q}
+        self._qa = (self._qa + [item])[-ASK_KEEP:]
         self.ed_ask.clear()
-        self._qa_history.append({"q": q, "a": "思考中（正在汇总盘面与阿狼近5日发言）...", "model": ""})
-        self._render_ask()
+        self._show_answer(item)
 
         def _done(ok: bool, msg: str, res: dict) -> None:
             self._ask_busy = False
-            self.btn_send_ask.setEnabled(True)
-            reply = res.get("reply") if isinstance(res, dict) else None
-            if ok and isinstance(reply, dict) and reply.get("answer"):
-                self._qa_history[-1] = {
-                    "q": q,
-                    "a": str(reply["answer"]),
-                    "model": str(reply.get("model") or ""),
-                }
+            for b in (self.btn_send_ask, *self.quick_buttons):
+                b.setEnabled(True)
+            reply = model.as_dict(model.as_dict(res).get("reply"))
+            if ok and reply.get("answer"):
+                item.update(a=str(reply["answer"]), model=str(reply.get("model") or ""))
             else:
-                self._qa_history[-1] = {"q": q, "a": f"失败：{msg or '未响应'}", "model": ""}
-            self._render_ask()
+                item["error"] = msg or "没有收到回答，请稍后再试。"
+                if not self.ed_ask.text():
+                    self.ed_ask.setText(q)  # 失败了把问题放回去，不用重打
+            self._show_answer(item)
 
         self.ctl.run_cloud_action("ask", payload={"question": q}, done=_done)
+
+    def _show_answer(self, item: Dict[str, Any]) -> None:
+        """刷新问答页，并把这一问滚到顶上，从头开始看。"""
+        view = self.views["ask"]
+        view.set_page(hub_html.ask_page(self._qa))
+        view.scrollToAnchor(f"q{next(i for i, x in enumerate(self._qa) if x is item)}")

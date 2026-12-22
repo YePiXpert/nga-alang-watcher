@@ -106,7 +106,7 @@ class HeaderWidget(QWidget):
         self.btn_eye.clicked.connect(ctl.toggle_privacy)
         self.btn_add.clicked.connect(lambda: ctl.open_trade(""))
         self.btn_book.clicked.connect(lambda: ctl.open_ledger("flow"))
-        self.btn_gear.clicked.connect(ctl.open_settings)
+        self.btn_gear.clicked.connect(lambda: ctl.open_settings())
         self.btn_fold.clicked.connect(lambda: ctl.set_panel_mode("quiet"))
 
     def set_data(self, d: HeaderData) -> None:

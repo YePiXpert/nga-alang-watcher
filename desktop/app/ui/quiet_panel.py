@@ -527,7 +527,7 @@ class QuietBody(QWidget):
             cr = QRectF(x, y, cw + 2, FOOT_H - 2)
             p.setPen(mix(pal.live if c_on else pal.t3, pal.t2, 0.55) if not pal.stealth else qc(pal.t2 if c_on else pal.t3))
             p.drawText(cr, Qt.AlignVCenter | Qt.AlignLeft, cloud_lbl)
-            self._zones.append(_Zone(cr.adjusted(-3, 0, 3, 2), lambda: ctl.open_cloud_hub("events")))
+            self._zones.append(_Zone(cr.adjusted(-3, 0, 3, 2), ctl.open_cloud_hub))
         link = "完整面板 ›"
         lw = QFontMetricsF(ff).horizontalAdvance(link)
         lr = QRectF(COL_RIGHT - lw, y, lw, FOOT_H - 2)

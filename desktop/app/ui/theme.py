@@ -131,6 +131,18 @@ def mix(a: ColorLike, b: ColorLike, t: float) -> QColor:
     )
 
 
+def warn_text(p: Palette) -> str:
+    """提醒色写成文字时用：浅色主题的琥珀色偏亮，压深到看得清；隐蔽主题不用彩色。"""
+    if p.stealth:
+        return p.t1
+    return mix(p.warn, p.t1, 0.65).name() if p.key == "light" else p.warn
+
+
+def note_text(p: Palette) -> str:
+    """补充说明用的弱文字：比 t2 轻，又比 t3 看得清。"""
+    return mix(p.t2, p.t3, 0.55).name()
+
+
 def pnl_color(value: float, p: Palette) -> str:
     if value > 0:
         return p.up
