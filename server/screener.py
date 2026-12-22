@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 import json
 import logging
+import math
 from pathlib import Path
 import re
 from statistics import median
@@ -12,6 +15,7 @@ from urllib import parse as urllib_parse
 from urllib import request as urllib_request
 
 from core import sentiment as core_sentiment
+from core.storage import read_json_dict, write_json_atomic
 import sentinel
 
 BEIJING_TZ = sentinel.BEIJING_TZ
@@ -30,6 +34,9 @@ def default_screener_config() -> dict[str, Any]:
         "max_turnover": 8.0,
         "tol_turnover": 10.0,
         "max_sealed_turnover": 5.0,
+        "max_sealed_vol_ratio": 0.35,
+        "tol_sealed_vol_ratio": 0.25,
+        "tol_sealed_turnover": 3.5,
         "min_sector_chg": -2.5,
         "tol_sector_chg": -3.5,
         "min_rally_boards": 2,
@@ -37,39 +44,44 @@ def default_screener_config() -> dict[str, Any]:
     }
 
 
+def _cfg_float(cfg: dict[str, Any], key: str, default: float) -> float:
+    raw = cfg.get(key)
+    if raw is None or raw == "":
+        return default
+    try:
+        v = float(raw)
+        return v if math.isfinite(v) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_days_dt(pool_item: dict[str, Any]) -> int:
+    try:
+        return int(pool_item.get("days") or 1)
+    except (TypeError, ValueError):
+        return 1
+
+
+def _calc_limit_down_price(close_p: float) -> float:
+    """按 A 股交易所规则（ROUND_HALF_UP 四舍五入到分）计算次日 10% 跌停价。"""
+    val = (Decimal(f"{close_p:.2f}") * Decimal("0.90")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return float(val)
+
+
 def load_latest_screen(path: Path) -> dict[str, Any]:
-    return sentinel._read_json_dict(path)
+    return read_json_dict(path)
 
 
 def save_latest_screen(path: Path, data: dict[str, Any]) -> None:
-    sentinel._write_json_atomic(path, data)
+    write_json_atomic(path, data)
 
 
 def fetch_limit_down_pool(date_yyyymmdd: str, timeout: float = 8.0) -> tuple[str, list[dict[str, Any]]]:
-    """拉取东方财富跌停股池（getTopicDTPool），返回 (qdate, pool_list)。"""
+    """分页拉取东方财富跌停股池（getTopicDTPool），返回 (qdate, pool_list)。"""
     d_clean = re.sub(r"[^0-9]", "", str(date_yyyymmdd or ""))[:8]
     if not d_clean:
         d_clean = datetime.now(BEIJING_TZ).strftime("%Y%m%d")
-    url = (
-        "https://push2ex.eastmoney.com/getTopicDTPool"
-        "?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt"
-        f"&Pageindex=0&pagesize=200&sort=fund%3Aasc&date={d_clean}"
-    )
-    req = urllib_request.Request(
-        url,
-        headers={
-            "User-Agent": DEFAULT_USER_AGENT,
-            "Referer": "https://quote.eastmoney.com/",
-            "Connection": "close",
-        },
-        method="GET",
-    )
-    with urllib_request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    node = data.get("data") or {}
-    qdate = str(node.get("qdate") or d_clean)
-    pool = node.get("pool") or []
-    return qdate, (pool if isinstance(pool, list) else [])
+    return core_sentiment.fetch_push2ex_pool("getTopicDTPool", d_clean, timeout=timeout)
 
 
 def _fetch_qq_boards(board_type: str, offsets: tuple[int, ...], timeout: float) -> dict[str, float]:
@@ -87,7 +99,7 @@ def _fetch_qq_boards(board_type: str, offsets: tuple[int, ...], timeout: float) 
         req = urllib_request.Request(url, headers=headers, method="GET")
         with urllib_request.urlopen(req, timeout=timeout) as resp:
             obj = json.loads(resp.read().decode("utf-8", errors="replace"))
-        rank_list = ((obj.get("data") or {}).get("rank_list") or [])
+        rank_list = (obj.get("data") or {}).get("rank_list") or []
         for row in rank_list:
             if not isinstance(row, dict):
                 continue
@@ -96,7 +108,7 @@ def _fetch_qq_boards(board_type: str, offsets: tuple[int, ...], timeout: float) 
                 chg = float(row.get("zdf"))
             except (TypeError, ValueError):
                 continue
-            if name:
+            if name and math.isfinite(chg):
                 out[name] = round(chg, 2)
         if len(rank_list) < 100:
             break
@@ -115,7 +127,7 @@ def _fetch_sina_boards(timeout: float) -> dict[str, float]:
         method="GET",
     )
     with urllib_request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("gbk", errors="replace")
+        raw = resp.read().decode("gb18030", errors="replace")
     m = re.search(r"=\s*(\{.*\})", raw, flags=re.DOTALL)
     if not m:
         return {}
@@ -130,25 +142,30 @@ def _fetch_sina_boards(timeout: float) -> dict[str, float]:
             chg = float(parts[5])
         except (TypeError, ValueError):
             continue
-        if name:
+        if name and math.isfinite(chg):
             out[name] = round(chg, 2)
     return out
 
 
 def fetch_industry_changes(timeout: float = 8.0) -> dict[str, float]:
-    """拉取行业板块当日涨跌幅：腾讯申万二级+一级为主源，新浪行业为备用源（避开东财 push2 限流）。"""
+    """并发拉取行业板块当日涨跌幅：腾讯申万二级+一级为主源，新浪行业为备用源（避开东财 push2 限流）。"""
     out: dict[str, float] = {}
-    try:
-        hy2 = _fetch_qq_boards("hy2", (0, 100), timeout=timeout)
-        out.update(hy2)
-    except Exception:
-        pass
-    try:
-        hy1 = _fetch_qq_boards("hy", (0,), timeout=timeout)
-        for k, v in hy1.items():
-            out.setdefault(k, v)
-    except Exception:
-        pass
+
+    def _safe_qq(bt: str, offs: tuple[int, ...]) -> dict[str, float]:
+        try:
+            return _fetch_qq_boards(bt, offs, timeout=timeout)
+        except Exception:
+            return {}
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_hy2 = ex.submit(_safe_qq, "hy2", (0, 100))
+        f_hy1 = ex.submit(_safe_qq, "hy", (0,))
+        hy2 = f_hy2.result()
+        hy1 = f_hy1.result()
+
+    out.update(hy2)
+    for k, v in hy1.items():
+        out.setdefault(k, v)
     if out:
         return out
     try:
@@ -161,8 +178,16 @@ def _strip_sector_suffix(name: str) -> str:
     return re.sub(r"(?:[ⅠⅡⅢ]+|行业)$", "", str(name or "").strip())
 
 
-def lookup_sector_change(hybk: str, sector_map: dict[str, float]) -> float | None:
-    """按精确、去后缀、4字截断前缀三层匹配行业涨跌幅（兼容东财 hybk 与腾讯申万命名差异）。"""
+def _build_sector_index(sector_map: dict[str, float]) -> list[tuple[str, float]]:
+    return [(_strip_sector_suffix(k), v) for k, v in sector_map.items()]
+
+
+def lookup_sector_change(
+    hybk: str,
+    sector_map: dict[str, float],
+    _stripped_pairs: list[tuple[str, float]] | None = None,
+) -> float | None:
+    """按精确、去后缀、最长前缀三层匹配行业涨跌幅；同长度前缀冲突时取较保守（较低）涨幅。"""
     raw = str(hybk or "").strip()
     if not raw or not sector_map:
         return None
@@ -172,15 +197,20 @@ def lookup_sector_change(hybk: str, sector_map: dict[str, float]) -> float | Non
     norm = _strip_sector_suffix(raw)
     if not norm:
         return None
-    stripped_pairs = [(_strip_sector_suffix(k), v) for k, v in sector_map.items()]
+    stripped_pairs = _stripped_pairs if _stripped_pairs is not None else _build_sector_index(sector_map)
     for k_norm, v in stripped_pairs:
         if k_norm == norm:
             return v
 
     if len(norm) >= 2:
+        prefix_hits: list[tuple[int, float]] = []
         for k_norm, v in stripped_pairs:
             if len(k_norm) >= 2 and (k_norm.startswith(norm) or norm.startswith(k_norm)):
-                return v
+                prefix_hits.append((min(len(k_norm), len(norm)), v))
+        if prefix_hits:
+            best_len = max(p[0] for p in prefix_hits)
+            # 同等前缀长度有多个细分板块时，取偏保守（更低）涨跌幅，防止按涨幅降序排前的子板块掩盖板块走弱
+            return min(v for plen, v in prefix_hits if plen == best_len)
     return None
 
 
@@ -189,15 +219,24 @@ def fetch_stock_lhb_brief(
     ref_date_iso: str = "",
     days: int = 7,
     timeout: float = 6.0,
+    logger: logging.Logger | None = None,
 ) -> str:
-    """拉取个股近期东方财富龙虎榜摘要（仅在入围后调用，作为筹码辅助核验）。"""
+    """拉取个股近期东方财富龙虎榜摘要（支持历史日期上界过滤与同日多因合并，绝不泄露 T+1 未来数据）。"""
     sc = str(short_code or "").strip()
     if not re.match(r"^\d{6}$", sc):
         return ""
-    flt = urllib_parse.quote(f'(SECURITY_CODE="{sc}")')
+    flt_expr = f'(SECURITY_CODE="{sc}")'
+    ref_dt = None
+    if ref_date_iso:
+        try:
+            ref_dt = datetime.strptime(ref_date_iso[:10], "%Y-%m-%d")
+            flt_expr += f"(TRADE_DATE<='{ref_date_iso[:10]}')"
+        except ValueError:
+            ref_dt = None
+    flt = urllib_parse.quote(flt_expr)
     url = (
         "https://datacenter-web.eastmoney.com/api/data/v1/get"
-        "?sortColumns=TRADE_DATE&sortTypes=-1&pageSize=3&pageNumber=1"
+        "?sortColumns=TRADE_DATE&sortTypes=-1&pageSize=10&pageNumber=1"
         "&reportName=RPT_DAILYBILLBOARD_DETAILSNEW"
         "&columns=SECURITY_CODE,SECURITY_NAME_ABBR,TRADE_DATE,EXPLAIN,BILLBOARD_NET_AMT,BILLBOARD_BUY_AMT,BILLBOARD_SELL_AMT"
         f"&filter={flt}"
@@ -214,34 +253,52 @@ def fetch_stock_lhb_brief(
         )
         with urllib_request.urlopen(req, timeout=timeout) as resp:
             obj = json.loads(resp.read().decode("utf-8", errors="replace"))
-        rows = ((obj.get("result") or {}).get("data") or [])
+        rows = (obj.get("result") or {}).get("data") or []
         if not rows:
             return ""
-        ref_dt = None
-        if ref_date_iso:
-            try:
-                ref_dt = datetime.strptime(ref_date_iso[:10], "%Y-%m-%d")
-            except ValueError:
-                ref_dt = None
-        parts: list[str] = []
-        for r in rows[:2]:
+
+        # 按交易日期聚合去重（同日多条异动原因合并展示，不挤占前 2 个交易日名额）
+        by_date: dict[str, dict[str, Any]] = {}
+        ordered_dates: list[str] = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
             tdate = str(r.get("TRADE_DATE") or "")[:10]
-            if ref_dt and tdate:
+            if not tdate:
+                continue
+            if ref_dt:
                 try:
                     dt = datetime.strptime(tdate, "%Y-%m-%d")
-                    if (ref_dt - dt).days > max(1, int(days)) or dt > ref_dt + timedelta(days=1):
+                    if (ref_dt - dt).days > max(1, int(days)) or dt > ref_dt:
                         continue
                 except ValueError:
-                    pass
+                    continue
             net_wan = float(r.get("BILLBOARD_NET_AMT") or 0) / 1e4
             explain = str(r.get("EXPLAIN") or "").strip()
+            slot = by_date.get(tdate)
+            if slot is None:
+                by_date[tdate] = {"net_wan": net_wan, "explains": [explain] if explain else []}
+                ordered_dates.append(tdate)
+            else:
+                if explain and explain not in slot["explains"]:
+                    slot["explains"].append(explain)
+                if abs(net_wan) > abs(slot["net_wan"]):
+                    slot["net_wan"] = net_wan
+
+        parts: list[str] = []
+        for tdate in ordered_dates[:2]:
+            info = by_date[tdate]
+            net_wan = info["net_wan"]
             net_s = f"{net_wan:+.0f}万" if abs(net_wan) < 10000 else f"{net_wan / 10000:+.2f}亿"
             seg = f"{tdate[5:]} 净买{net_s}"
-            if explain:
-                seg += f"（{explain[:32]}）"
+            exp_txt = " / ".join(info["explains"])
+            if exp_txt:
+                seg += f"（{exp_txt[:32]}）"
             parts.append(seg)
         return "；".join(parts)
-    except Exception:
+    except Exception as exc:
+        if logger is not None:
+            logger.debug("拉取 %s 龙虎榜失败：%s", sc, exc)
         return ""
 
 
@@ -271,6 +328,7 @@ def evaluate_double_limit_down_candidate(
     sector_chg: float | None = None,
     cfg: dict[str, Any] | None = None,
     target_date_iso: str = "",
+    strict_target_date: bool = False,
 ) -> tuple[dict[str, Any] | None, str]:
     """按「缩量双跌停·六条焚决」评估单只跌停池标的，返回 (入围详情或 None, 剔除原因)。"""
     s_cfg = dict(default_screener_config())
@@ -288,11 +346,7 @@ def evaluate_double_limit_down_candidate(
         return None, "ST/非主板"
 
     # 规则 2：仅聚焦首日跌停池（为明日做双跌停观察名单）
-    try:
-        days_dt = int(pool_item.get("days") or 1)
-    except (TypeError, ValueError):
-        days_dt = 1
-    if days_dt != 1:
+    if _parse_days_dt(pool_item) != 1:
         return None, "非首日跌停"
 
     bars = _parse_daily_bars(daily_rows)
@@ -301,9 +355,12 @@ def evaluate_double_limit_down_candidate(
 
     idx = len(bars) - 1
     if target_date_iso:
-        matched = [i for i, b in enumerate(bars) if b["date"] == target_date_iso[:10]]
+        t_iso = target_date_iso[:10]
+        matched = [i for i, b in enumerate(bars) if b["date"] == t_iso]
         if matched:
             idx = matched[-1]
+        elif strict_target_date or bars[0]["date"] > t_iso or bars[-1]["date"] > t_iso:
+            return None, "K线缺目标日"
     if idx < 6:
         return None, "K线不足"
 
@@ -339,23 +396,33 @@ def evaluate_double_limit_down_candidate(
     rally_low = min(bars[j]["low"] for j in range(max(0, lookback_start - 1), idx))
     rally_high = max(bars[j]["high"] for j in range(lookback_start, idx))
     rally_pct = ((rally_high - rally_low) / rally_low * 100.0) if rally_low > 0 else 0.0
-    min_boards = max(2, int(s_cfg.get("min_rally_boards", 2) or 2))
+    min_boards = max(2, int(_cfg_float(s_cfg, "min_rally_boards", 2)))
     if not (max_streak >= min_boards or (limit_days >= min_boards and rally_pct >= 20.0)):
         return None, "无连板主升"
 
     # 规则 5：首日跌停极度缩量（区分 封死型 vs 常规型）
+    raw_hs = pool_item.get("hs")
+    raw_oc = pool_item.get("oc")
+    hs_parsed = False
+    oc_parsed = False
     try:
-        hs = float(pool_item.get("hs") or 0.0)
+        hs = float(raw_hs)
+        hs_parsed = raw_hs is not None and raw_hs != "" and math.isfinite(hs) and hs > 0
+        if not math.isfinite(hs):
+            hs = 0.0
     except (TypeError, ValueError):
         hs = 0.0
     try:
-        oc = int(pool_item.get("oc") or 0)
+        oc = int(raw_oc)
+        oc_parsed = raw_oc is not None and raw_oc != ""
     except (TypeError, ValueError):
         oc = 0
 
-    is_sealed = (abs(cur["open"] - cur["close"]) < 1e-4 and abs(cur["high"] - cur["low"]) < 1e-4) or (
-        oc == 0 and hs <= 3.0
+    is_one_line = abs(cur["open"] - cur["close"]) < 1e-4 and abs(cur["high"] - cur["low"]) < 1e-4
+    is_low_open_sealed = (
+        oc_parsed and hs_parsed and oc == 0 and hs <= 3.0 and cur["open"] <= cur["close"] * 1.01
     )
+    is_sealed = is_one_line or is_low_open_sealed
 
     tol_reasons: list[str] = []
     vol_basis = ""
@@ -364,13 +431,18 @@ def evaluate_double_limit_down_candidate(
         peak_vol = max(bars[j]["vol"] for j in range(max(0, idx - 6), idx))
         vol_ratio = (cur["vol"] / peak_vol) if peak_vol > 0 else 9.9
         vol_basis = "基准：连板段天量"
-        max_s_hs = float(s_cfg.get("max_sealed_turnover", 5.0) or 5.0)
-        if vol_ratio > 0.35:
+        max_s_vr = _cfg_float(s_cfg, "max_sealed_vol_ratio", 0.35)
+        tol_s_vr = _cfg_float(s_cfg, "tol_sealed_vol_ratio", 0.25)
+        max_s_hs = _cfg_float(s_cfg, "max_sealed_turnover", 5.0)
+        tol_s_hs = _cfg_float(s_cfg, "tol_sealed_turnover", 3.5)
+        if vol_ratio > max_s_vr:
             return None, "不叫缩量"
         if hs > max_s_hs:
             return None, "换手偏高"
-        if vol_ratio > 0.25 or hs > 3.5:
-            tol_reasons.append("量能/换手处于封死容忍区")
+        if vol_ratio > tol_s_vr:
+            tol_reasons.append(f"封死量比{vol_ratio:.2f}在容忍区")
+        if hs > tol_s_hs:
+            tol_reasons.append(f"封死换手{hs:.1f}%在容忍区")
     else:
         kind = "常规型"
         prev5_vols = [bars[j]["vol"] for j in range(max(0, idx - 5), idx)]
@@ -379,10 +451,10 @@ def evaluate_double_limit_down_candidate(
         prev_ratio = (cur["vol"] / prev["vol"]) if prev["vol"] > 0 else 9.9
         vol_basis = "基准：前5日中位量"
 
-        max_vr = float(s_cfg.get("max_vol_ratio", 0.50) or 0.50)
-        tol_vr = float(s_cfg.get("tol_vol_ratio", 0.60) or 0.60)
-        max_hs = float(s_cfg.get("max_turnover", 8.0) or 8.0)
-        tol_hs = float(s_cfg.get("tol_turnover", 10.0) or 10.0)
+        max_vr = _cfg_float(s_cfg, "max_vol_ratio", 0.50)
+        tol_vr = _cfg_float(s_cfg, "tol_vol_ratio", 0.60)
+        max_hs = _cfg_float(s_cfg, "max_turnover", 8.0)
+        tol_hs = _cfg_float(s_cfg, "tol_turnover", 10.0)
 
         if vol_ratio > tol_vr:
             return None, "不叫缩量"
@@ -399,8 +471,8 @@ def evaluate_double_limit_down_candidate(
     # 规则 6：所属板块未整体崩塌走弱
     sector_name = str(pool_item.get("hybk") or "").strip()
     if sector_chg is not None:
-        min_sec = float(s_cfg.get("min_sector_chg", -2.5) or -2.5)
-        tol_sec = float(s_cfg.get("tol_sector_chg", -3.5) or -3.5)
+        min_sec = _cfg_float(s_cfg, "min_sector_chg", -2.5)
+        tol_sec = _cfg_float(s_cfg, "tol_sector_chg", -3.5)
         if sector_chg < tol_sec:
             return None, "板块走弱"
         if sector_chg < min_sec:
@@ -413,7 +485,7 @@ def evaluate_double_limit_down_candidate(
     prefix = "sh" if (m_flag == "1" or short_code.startswith("6")) else "sz"
     full_code = f"{prefix}{short_code}"
     close_p = round(cur["close"], 2)
-    next_dt_p = round(close_p * 0.90, 2)
+    next_dt_p = _calc_limit_down_price(close_p)
     badge = "★" if not tol_reasons else "·"
 
     return {
@@ -449,28 +521,52 @@ def run_double_limit_down_screen(
     date_yyyymmdd: str = "",
     now_bj: datetime | None = None,
 ) -> dict[str, Any]:
-    """执行一次全市场「缩量双跌停·六条焚决」机械筛选并生成手机可读报告。"""
+    """执行一次全市场「缩量双跌停·六条焚决」机械筛选并生成手机可读报告（并发拉 K 线/板块/情绪/龙虎榜）。"""
     ref_now = now_bj or datetime.now(BEIJING_TZ)
     s_cfg = dict(default_screener_config())
     if isinstance(cfg.get("screener"), dict):
         s_cfg.update(cfg["screener"])
 
-    d_req = re.sub(r"[^0-9]", "", str(date_yyyymmdd or ""))[:8] or ref_now.strftime("%Y%m%d")
+    today_yyyymmdd = ref_now.strftime("%Y%m%d")
+    d_req = re.sub(r"[^0-9]", "", str(date_yyyymmdd or ""))[:8] or today_yyyymmdd
     qdate, pool = fetch_limit_down_pool(d_req, timeout=8.0)
-    eff_yyyymmdd = d_req if date_yyyymmdd else (qdate if len(qdate) == 8 else d_req)
+    eff_yyyymmdd = (qdate if len(qdate) == 8 else d_req) if not date_yyyymmdd else d_req
     target_iso = f"{eff_yyyymmdd[:4]}-{eff_yyyymmdd[4:6]}-{eff_yyyymmdd[6:8]}"
-    is_historical = bool(date_yyyymmdd and d_req < qdate and d_req < ref_now.strftime("%Y%m%d"))
+    is_historical = bool(date_yyyymmdd and eff_yyyymmdd < today_yyyymmdd)
 
-    sector_map = {} if is_historical else fetch_industry_changes(timeout=8.0)
+    # 动态计算历史回测所需日 K 条数，避免 >19 交易日前的日期找不到目标日
+    kline_count = 25
+    if is_historical:
+        try:
+            delta_days = max(0, (ref_now.date() - datetime.strptime(eff_yyyymmdd, "%Y%m%d").date()).days)
+            kline_count = max(25, min(240, delta_days + 25))
+        except ValueError:
+            kline_count = 60
+
+    sector_map: dict[str, float] = {}
     sentiment_info: dict[str, Any] = {}
     if not is_historical:
-        try:
-            sentiment_info = core_sentiment.fetch_market_sentiment(eff_yyyymmdd, timeout=6.0)
-        except Exception:
-            sentiment_info = {}
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            f_sec = ex.submit(fetch_industry_changes, 8.0)
+            f_sent = ex.submit(
+                core_sentiment.fetch_market_sentiment,
+                eff_yyyymmdd,
+                6.0,
+                (qdate, pool),
+            )
+            try:
+                sector_map = f_sec.result()
+            except Exception:
+                sector_map = {}
+            try:
+                sentiment_info = f_sent.result()
+            except Exception:
+                sentiment_info = {}
 
+    sector_index = _build_sector_index(sector_map) if sector_map else []
     rejected: dict[str, int] = {}
-    candidates: list[dict[str, Any]] = []
+    to_fetch: list[tuple[dict[str, Any], str]] = []
+
     for item in pool:
         sc = str(item.get("c") or "").strip()
         name = str(item.get("n") or "").strip()
@@ -480,37 +576,58 @@ def run_double_limit_down_screen(
         if "ST" in name.upper() or "退" in name or sc.startswith(("30", "68", "4", "8", "9")):
             rejected["ST/非主板"] = rejected.get("ST/非主板", 0) + 1
             continue
-        if int(item.get("days") or 1) != 1:
+        if _parse_days_dt(item) != 1:
             rejected["非首日跌停"] = rejected.get("非首日跌停", 0) + 1
             continue
-
         m_flag = str(item.get("m") or "")
         full_code = ("sh" if (m_flag == "1" or sc.startswith("6")) else "sz") + sc
+        to_fetch.append((item, full_code))
+
+    def _fetch_one_kline(full_code: str) -> tuple[list[list[Any]] | None, Exception | None]:
         try:
-            daily_rows = sentinel.fetch_daily_kline(full_code, count=25, timeout=6.0)
+            return sentinel.fetch_daily_kline(full_code, count=kline_count, timeout=6.0), None
         except Exception as exc:
-            logger.warning("筛选器拉取 %s 日K失败：%s", full_code, exc)
+            return None, exc
+
+    kline_results: list[tuple[list[list[Any]] | None, Exception | None]] = []
+    if to_fetch:
+        workers = min(6, len(to_fetch))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            kline_results = list(ex.map(lambda pair: _fetch_one_kline(pair[1]), to_fetch))
+
+    candidates: list[dict[str, Any]] = []
+    for (item, full_code), (daily_rows, err) in zip(to_fetch, kline_results):
+        if err is not None or daily_rows is None:
+            logger.warning("筛选器拉取 %s 日K失败：%s", full_code, err)
             rejected["K线拉取失败"] = rejected.get("K线拉取失败", 0) + 1
             continue
 
         sec_name = str(item.get("hybk") or "").strip()
-        sec_chg = None if is_historical else lookup_sector_change(sec_name, sector_map)
+        sec_chg = None if is_historical else lookup_sector_change(sec_name, sector_map, _stripped_pairs=sector_index)
         hit, reason = evaluate_double_limit_down_candidate(
             pool_item=item,
             daily_rows=daily_rows,
             sector_chg=sec_chg,
             cfg=s_cfg,
             target_date_iso=target_iso,
+            strict_target_date=is_historical,
         )
         if hit is not None:
             candidates.append(hit)
         else:
             rejected[reason] = rejected.get(reason, 0) + 1
-        time.sleep(0.05)
 
     if bool(s_cfg.get("include_lhb", True)) and candidates:
-        for cand in candidates:
-            cand["lhb_brief"] = fetch_stock_lhb_brief(cand["short_code"], ref_date_iso=target_iso, days=7, timeout=6.0)
+        with ThreadPoolExecutor(max_workers=min(4, len(candidates))) as ex:
+            lhb_futs = [
+                ex.submit(fetch_stock_lhb_brief, cand["short_code"], target_iso, 7, 6.0, logger)
+                for cand in candidates
+            ]
+            for cand, fut in zip(candidates, lhb_futs):
+                try:
+                    cand["lhb_brief"] = fut.result()
+                except Exception:
+                    cand["lhb_brief"] = ""
 
     candidates.sort(key=lambda c: (0 if c["badge"] == "★" else 1, c["vol_ratio"], -c["streak"]))
     sealed_cnt = sum(1 for c in candidates if c["kind"] == "封死型")
@@ -576,7 +693,7 @@ def check_screener_once(
     notify_fn: Callable[..., list[str]] | None = None,
     date_yyyymmdd: str = "",
 ) -> dict[str, Any] | None:
-    """检查并按需执行每日缩量双跌停筛选（工作日 run_time 起 90 分钟窗口内自动触发一次，按日去重）。"""
+    """检查并按需执行每日缩量双跌停筛选（工作日 run_time 起 90 分钟窗口内自动触发一次，防法定节假日重推）。"""
     s_cfg = dict(default_screener_config())
     if isinstance(cfg.get("screener"), dict):
         s_cfg.update(cfg["screener"])
@@ -600,12 +717,26 @@ def check_screener_once(
             return None
 
     result = run_double_limit_down_screen(cfg, logger, date_yyyymmdd=date_yyyymmdd, now_bj=now_bj)
+    result_trade_date = str(result.get("date") or "")
+
+    # 非强制自动定时任务：若接口返回的实际交易日不是今天（法定节假日）或已推过该交易日，则静默记日跳过重推
+    if not force and not date_yyyymmdd:
+        if result_trade_date and (
+            result_trade_date != today_str or sc_state.get("last_trade_date") == result_trade_date
+        ):
+            sc_state["last_run_date"] = today_str
+            sc_state["last_run_ts"] = cur_ts
+            logger.info("今日 %s 为非交易日（接口最新交易日 %s），跳过双跌停定时推送。", today_str, result_trade_date)
+            return None
+
     save_latest_screen(screen_path, result)
 
-    # 盘中 (15:05 前) 手动或带历史 date 回测运行，不占用今晚自动定额
-    if not date_yyyymmdd and (not force or (now_bj.hour, now_bj.minute) >= (15, 5)):
+    # 18:00 前（龙虎榜公布前）手动或带历史 date 回测运行，不占用今晚 20:05 自动定额
+    if not date_yyyymmdd and (not force or (now_bj.hour, now_bj.minute) >= (18, 0)):
         sc_state["last_run_date"] = today_str
         sc_state["last_run_ts"] = cur_ts
+        if result_trade_date:
+            sc_state["last_trade_date"] = result_trade_date
 
     should_push = bool(s_cfg.get("push", True)) if push_override is None else bool(push_override)
     cands = result.get("candidates") or []

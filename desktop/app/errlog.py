@@ -16,19 +16,21 @@ LOG_NAME = "错误记录.log"
 MAX_BYTES = 200_000
 
 _path: Optional[Path] = None
+_lock = threading.Lock()
 
 
 def write(text: str) -> None:
-    if _path is None:
-        return
-    try:
-        if _path.exists() and _path.stat().st_size > MAX_BYTES:
-            data = _path.read_text(encoding="utf-8", errors="replace")
-            _path.write_text(data[len(data) // 2:], encoding="utf-8")
-        with _path.open("a", encoding="utf-8") as f:
-            f.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} =====\n{text.rstrip()}\n")
-    except OSError:
-        pass
+    with _lock:
+        if _path is None:
+            return
+        try:
+            if _path.exists() and _path.stat().st_size > MAX_BYTES:
+                data = _path.read_text(encoding="utf-8", errors="replace")
+                _path.write_text(data[len(data) // 2 :], encoding="utf-8")
+            with _path.open("a", encoding="utf-8") as f:
+                f.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} =====\n{text.rstrip()}\n")
+        except OSError:
+            pass
 
 
 def _hook(exc_type, exc, tb) -> None:

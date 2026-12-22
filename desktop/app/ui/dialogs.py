@@ -237,6 +237,11 @@ def _bare_edit(placeholder: str = "", kind: str = "") -> QLineEdit:
 # ====================================================================== 代码联网识别
 
 
+from concurrent.futures import ThreadPoolExecutor as _DialogPool
+
+_LOOKUP_POOL = _DialogPool(max_workers=2, thread_name_prefix="sf-lookup")
+
+
 class QuoteLookup(QObject):
     """输入代码后联网查名称和现价：防抖 delay_ms 后在后台线程里查，只把最后一次请求的结果交回界面线程。
 
@@ -283,7 +288,7 @@ class QuoteLookup(QObject):
         if not code:
             return
         fetcher = self._fetcher or LOOKUP_FETCHER or fetch_quotes
-        threading.Thread(target=self._run, args=(self._seq, code, fetcher), daemon=True).start()
+        _LOOKUP_POOL.submit(self._run, self._seq, code, fetcher)
 
     def _run(self, seq: int, code: str, fetcher: Callable) -> None:
         quote, err = None, ""
@@ -348,7 +353,7 @@ class SecuritySearch(QObject):
         kw, self._pending = self._pending, ""
         if kw:
             fetcher = self._fetcher or SEARCH_FETCHER or search_securities
-            threading.Thread(target=self._run, args=(self._seq, kw, fetcher), daemon=True).start()
+            _LOOKUP_POOL.submit(self._run, self._seq, kw, fetcher)
 
     def _run(self, seq: int, kw: str, fetcher: Callable) -> None:
         try:
@@ -2918,8 +2923,8 @@ class SettingsDialog(_Dialog):
         self.t_cloud_en.setChecked(bool(getattr(self.s, "cloud_enabled", True)))
         v.addWidget(self.t_cloud_en)
 
-        self.ed_cloud_url = _bare_edit("https://server.yep.li", "smallText")
-        self.ed_cloud_url.setText(str(getattr(self.s, "cloud_url", "https://server.yep.li") or "https://server.yep.li"))
+        self.ed_cloud_url = _bare_edit("https://你的VPS地址:8765", "smallText")
+        self.ed_cloud_url.setText(str(getattr(self.s, "cloud_url", "") or ""))
         v.addWidget(_labeled("服务地址", self._small_field(self.ed_cloud_url), label_w=70, name="cellLabel"))
 
         self.ed_cloud_pw = _bare_edit("输入网页后台密码以换取授权 Token", "smallText")
@@ -2970,6 +2975,8 @@ class SettingsDialog(_Dialog):
         f.add(g2, 10)
         f.add(_label("推荐保持默认：桌面静默本地重复弹窗，100% 同步接收云端大脑发出的哨兵、阿狼、选股与复盘。", "hint", wrap=True), 8)
 
+    _cloud_auth_done = Signal(bool, str)
+
     def _auth_cloud(self) -> None:
         from app.cloud_client import CloudClient
 
@@ -2978,17 +2985,33 @@ class SettingsDialog(_Dialog):
         if not url or not pw:
             self._status("请填写服务地址和网页后台密码", "hintWarn")
             return
+        if not getattr(self, "_cloud_auth_bound", False):
+            self._cloud_auth_done.connect(self._on_cloud_auth_done)
+            self._cloud_auth_bound = True
         self.btn_cloud_auth.setEnabled(False)
-        try:
-            tok = CloudClient(url).login_for_token(pw, timeout=8.0)
-            self._cloud_token = tok
+        self._status("正在连接云端授权…", "hint")
+
+        def _worker() -> None:
+            try:
+                tok = CloudClient(url).login_for_token(pw, timeout=8.0)
+                self._cloud_auth_done.emit(True, tok)
+            except Exception as exc:
+                try:
+                    self._cloud_auth_done.emit(False, str(exc))
+                except RuntimeError:
+                    pass
+
+        _LOOKUP_POOL.submit(_worker)
+
+    def _on_cloud_auth_done(self, ok: bool, val: str) -> None:
+        self.btn_cloud_auth.setEnabled(True)
+        if ok:
+            self._cloud_token = val
             self.ed_cloud_pw.clear()
             _set_hint(self.lbl_cloud_tok, "状态：授权成功，已获取长效 Token（保存设置生效）", "hintOk")
             self._status("云端连接授权成功，点下方“保存”生效", "hintOk")
-        except Exception as exc:
-            self._status(f"云端授权失败：{exc}", "hintWarn")
-        finally:
-            self.btn_cloud_auth.setEnabled(True)
+        else:
+            self._status(f"云端授权失败：{val}", "hintWarn")
 
     # 数据
     def _build_data(self, f: _Form) -> None:
@@ -3125,7 +3148,9 @@ class SettingsDialog(_Dialog):
         s.indices = chosen or list(self._orig.indices) or [AVAILABLE_INDICES[0][0]]
         s.opacity = self.slider.value() / 100.0
         s.cloud_enabled = self.t_cloud_en.isChecked()
-        s.cloud_url = self.ed_cloud_url.text().strip() or "https://server.yep.li"
+        new_cloud_url = self.ed_cloud_url.text().strip()
+        old_cloud_url = str(getattr(self.store.config.settings, "cloud_url", "") or "").strip()
+        s.cloud_url = new_cloud_url
         s.cloud_token = self._cloud_token
         s.local_alerts_when_cloud_online = self.t_local_dup.isChecked()
         s.cloud_toast_categories = [k for k, b in self.cloud_cat_btns.items() if b.isChecked()]
@@ -3134,8 +3159,19 @@ class SettingsDialog(_Dialog):
         cs = cur.settings
         s.window_x, s.window_y, s.dock_edge = cs.window_x, cs.window_y, cs.dock_edge
         s.sort_mode = cs.sort_mode
-        s.cloud_last_event_id = cs.cloud_last_event_id
-        s.cloud_state_revision = cs.cloud_state_revision
+        if new_cloud_url.rstrip("/") != old_cloud_url.rstrip("/"):
+            # 切换云端服务器地址时重置事件游标与同步版本，避免沿用旧服务器游标导致永久黑洞
+            s.cloud_last_event_id = 0
+            s.cloud_state_revision = 0
+            s.cloud_box_low = None
+            s.cloud_box_high = None
+            s.cloud_stop_loss = None
+        else:
+            s.cloud_last_event_id = cs.cloud_last_event_id
+            s.cloud_state_revision = cs.cloud_state_revision
+            s.cloud_box_low = cs.cloud_box_low
+            s.cloud_box_high = cs.cloud_box_high
+            s.cloud_stop_loss = cs.cloud_stop_loss
         s.today_closed_pnl, s.today_closed_pnl_date = cs.today_closed_pnl, cs.today_closed_pnl_date
         cfg = self._cfg
         cfg.alerts = copy.deepcopy(cur.alerts)

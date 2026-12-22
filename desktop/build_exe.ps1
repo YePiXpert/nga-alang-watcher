@@ -8,6 +8,14 @@ $ErrorActionPreference = "Stop"
 $DesktopRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Split-Path -Parent $DesktopRoot
 $VenvScripts = Join-Path $RepoRoot ".venv-desktop\Scripts"
+if (-not (Test-Path (Join-Path $VenvScripts "python.exe"))) {
+    $FallbackVenv = Join-Path $DesktopRoot ".venv\Scripts"
+    if (Test-Path (Join-Path $FallbackVenv "python.exe")) {
+        $VenvScripts = $FallbackVenv
+    } else {
+        throw "未找到桌面打包虚拟环境，请先创建 .venv-desktop 或 desktop\.venv 并安装 desktop\requirements.txt"
+    }
+}
 
 $PythonExe = Join-Path $VenvScripts "python.exe"
 $PyInstallerExe = Join-Path $VenvScripts "pyinstaller.exe"

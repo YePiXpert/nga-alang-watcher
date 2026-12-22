@@ -22,7 +22,7 @@ _cached_dir: Optional[Path] = None
 
 
 def app_dir() -> Path:
-    """程序所在目录：打包后是 exe 所在目录，源码运行时是项目根目录。"""
+    """程序所在目录：打包后是 exe 所在目录，源码运行时是 desktop 目录。"""
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent.parent
@@ -88,6 +88,36 @@ def replace_file(src: Path, dst: Path, tries: int = 8, delay: float = 0.06) -> N
             if i == tries - 1:
                 raise
             time.sleep(delay * (i + 1))
+
+
+def write_text_atomic(dst: Path, text: str, *, mode: Optional[int] = None) -> None:
+    """使用唯一临时文件 + fsync + 重试原子替换落盘，防止断电零字节与并发踩踏。"""
+    import tempfile
+
+    target = Path(dst)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        if mode is not None and os.name != "nt":
+            try:
+                os.fchmod(fd, mode)
+            except OSError:
+                pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        replace_file(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def is_portable() -> bool:

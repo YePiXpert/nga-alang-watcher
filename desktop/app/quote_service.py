@@ -33,6 +33,7 @@ from core.market_data import (  # noqa: F401
     get_market_status,
     hhmm_to_slot,
     infer_a_share_market,
+    is_continuous_trading,
     is_etf_or_fund,
     merge_market_volume_baselines,
     normalize_a_share_code,

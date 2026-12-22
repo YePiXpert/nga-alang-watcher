@@ -1,4 +1,4 @@
-"""桌面端 Store 账本与云端 SyncState 之间的无损双向同步桥。"""
+"""桌面端 Store 账本与云端 SyncState 之间的无损双向同步桥（合并多条件预警，绝不硬编码覆盖云端止损）。"""
 
 from __future__ import annotations
 
@@ -10,7 +10,36 @@ from app.portfolio import PriceAlert
 from app.store import Store
 
 
-def build_local_sync_state(store: Store, primary_symbol: str = "sh588170") -> dict[str, Any]:
+def _merge_local_alerts(alerts: list[PriceAlert]) -> list[dict[str, Any]]:
+    """按股票代码合并桌面端可能拆分成多行的 PriceAlert（高价/低价/涨跌幅），防止同步丢条件。"""
+    merged: dict[str, dict[str, Any]] = {}
+    for a in alerts:
+        hp = round(float(a.high_price), 4) if (a.high_price is not None and float(a.high_price) > 0) else None
+        lp = round(float(a.low_price), 4) if (a.low_price is not None and float(a.low_price) > 0) else None
+        pl = round(float(a.pct_limit), 2) if (a.pct_limit is not None and float(a.pct_limit) > 0) else None
+        if hp is None and lp is None and pl is None:
+            continue
+        cur = merged.get(a.code)
+        if cur is None:
+            merged[a.code] = {
+                "code": a.code,
+                "enabled": bool(a.enabled),
+                "high_price": hp,
+                "low_price": lp,
+                "pct_limit": pl,
+            }
+        else:
+            cur["enabled"] = bool(cur["enabled"] or a.enabled)
+            if hp is not None:
+                cur["high_price"] = hp
+            if lp is not None:
+                cur["low_price"] = lp
+            if pl is not None:
+                cur["pct_limit"] = pl
+    return list(merged.values())
+
+
+def build_local_sync_state(store: Store, primary_symbol: str = "") -> dict[str, Any]:
     """从本地桌面 Store（ledger 重放状态 + config）构造规范 SyncState。"""
     s = store.config.settings
     primary = str(primary_symbol or getattr(s, "cloud_primary_symbol", "sh588170") or "sh588170").strip().lower()
@@ -26,32 +55,28 @@ def build_local_sync_state(store: Store, primary_symbol: str = "sh588170") -> di
         if h.shares > 1e-6
     ]
 
-    alerts = [
-        {
-            "code": a.code,
-            "enabled": bool(a.enabled),
-            "high_price": round(float(a.high_price), 4) if a.high_price is not None else None,
-            "low_price": round(float(a.low_price), 4) if a.low_price is not None else None,
-            "pct_limit": round(float(a.pct_limit), 2) if a.pct_limit is not None else None,
-        }
-        for a in store.config.alerts
-    ]
+    alerts = _merge_local_alerts(list(store.config.alerts))
+    p_alert = next((a for a in alerts if a["code"] == primary and a.get("enabled", True)), None)
 
-    p_alert = next((a for a in store.config.alerts if a.code == primary and a.enabled), None)
-    box_high = round(float(p_alert.high_price), 4) if (p_alert and p_alert.high_price) else 0.831
-    box_low = round(float(p_alert.low_price), 4) if (p_alert and p_alert.low_price) else 0.766
+    saved_box_high = getattr(s, "cloud_box_high", None)
+    saved_box_low = getattr(s, "cloud_box_low", None)
+    saved_stop_loss = getattr(s, "cloud_stop_loss", None)
+
+    box_high = p_alert["high_price"] if (p_alert and p_alert.get("high_price") is not None) else saved_box_high
+    box_low = p_alert["low_price"] if (p_alert and p_alert.get("low_price") is not None) else saved_box_low
 
     return normalize_sync_state(
         {
             "revision": int(getattr(s, "cloud_state_revision", 0) or 0),
             "source": "desktop",
             "primary_symbol": primary,
-            "cash_available": round(float(store.state.cash), 2) if store.state.cash_known else 0.0,
+            "cash_available": round(float(store.state.cash), 2) if store.state.cash_known else None,
+            "cash_known": bool(store.state.cash_known),
             "holdings": holdings,
             "watchlist": list(store.config.watchlist),
             "box_low": box_low,
             "box_high": box_high,
-            "stop_loss": 0.753,
+            "stop_loss": saved_stop_loss,
             "alerts": alerts,
         }
     )
@@ -60,10 +85,11 @@ def build_local_sync_state(store: Store, primary_symbol: str = "sh588170") -> di
 def apply_remote_sync_state(store: Store, remote_raw: dict[str, Any]) -> Tuple[bool, str]:
     """将云端 SyncState 无损同步回桌面 Store：仅在有真实差异时才写 POS_SET/CASH_SET。
 
-    绝不清除历史流水；若摘要完全一致则零写入返回 (False, "")。
+    绝不清除历史流水；保留云端 primary_symbol/box/stop_loss 以消除幽灵 diff；一致时零写入返回 (False, "")。
     """
     remote = normalize_sync_state(remote_raw)
-    primary = remote["primary_symbol"] or getattr(store.config.settings, "cloud_primary_symbol", "sh588170")
+    s = store.config.settings
+    primary = remote["primary_symbol"] or getattr(s, "cloud_primary_symbol", "sh588170")
     local_now = build_local_sync_state(store, primary_symbol=primary)
     if canonical_digest(local_now) == canonical_digest(remote):
         return False, ""
@@ -77,37 +103,50 @@ def apply_remote_sync_state(store: Store, remote_raw: dict[str, Any]) -> Tuple[b
         h["code"]: h for h in remote["holdings"] if h.get("shares", 0) > 1e-6
     }
 
-    # 1) 新增或修改持仓
+    # 1) 新增或修改持仓（若股数未变仅成本对齐，保留当日做T买卖流水不被清零）
     for code, rh in remote_map.items():
         r_shares = float(rh["shares"])
         r_cost = float(rh["cost_price"])
         cur = local_map.get(code)
         if cur is None or abs(cur[0] - r_shares) > 1e-6 or abs(cur[1] - r_cost) > 0.0005:
+            same_shares = cur is not None and abs(cur[0] - r_shares) <= 1e-6
             store.set_position(
                 code,
                 r_shares,
                 r_cost,
                 name=str(rh.get("name") or store.name_of(code)),
                 note="云端同步对齐",
+                preserve_today_flows=same_shares,
             )
             changes.append(str(rh.get("name") or code[-6:]))
 
-    # 2) 云端已清仓/移除的持仓（防止仅当云端明确持有其他仓位或明确清仓时误删 -> remote_map 为最终持仓集合）
+    # 2) 云端已清仓/移除的持仓
     for code in list(local_map):
         if code not in remote_map:
             store.remove_position(code, name=store.name_of(code))
             changes.append(f"清仓{store.name_of(code)}")
 
-    # 3) 现金差 > 0.01 且云端显式给出非负现金时对齐
-    r_cash = float(remote.get("cash_available") or 0.0)
-    if (not store.state.cash_known and r_cash > 0) or (
-        store.state.cash_known and abs(float(store.state.cash) - r_cash) > 0.01
-    ):
-        store.set_account(cash=r_cash, note="云端同步对齐")
-        changes.append("现金")
+    # 3) 仅在云端显式提供非 None 现金且差值 > 0.01 时对齐
+    r_cash_raw = remote.get("cash_available")
+    if r_cash_raw is not None:
+        r_cash = float(r_cash_raw)
+        if (not store.state.cash_known and r_cash > 0) or (
+            store.state.cash_known and abs(float(store.state.cash) - r_cash) > 0.01
+        ):
+            store.set_account(cash=r_cash, note="云端同步对齐")
+            changes.append("现金")
 
-    # 4) 自选股与预警对齐
+    # 4) 策略元数据（主标的/箱体/止损线）、自选股与预警对齐
     cfg_dirty = False
+    if primary and getattr(s, "cloud_primary_symbol", "") != primary:
+        s.cloud_primary_symbol = primary
+        cfg_dirty = True
+    for attr, key in (("cloud_box_low", "box_low"), ("cloud_box_high", "box_high"), ("cloud_stop_loss", "stop_loss")):
+        rv = remote.get(key)
+        if rv is not None and getattr(s, attr, None) != rv:
+            setattr(s, attr, rv)
+            cfg_dirty = True
+
     if list(remote.get("watchlist") or []) != list(store.config.watchlist):
         store.config.watchlist = list(remote.get("watchlist") or [])
         cfg_dirty = True
@@ -123,7 +162,6 @@ def apply_remote_sync_state(store: Store, remote_raw: dict[str, Any]) -> Tuple[b
                 pct_limit=a.get("pct_limit"),
             )
         )
-    # 保证主标的参考线存在
     if primary and not any(x.code == primary for x in new_alerts):
         bh = float(remote.get("box_high") or 0) or None
         bl = float(remote.get("box_low") or 0) or None

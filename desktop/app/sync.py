@@ -44,17 +44,23 @@ class SyncChange:
 
 
 def _cells(line: str) -> List[str]:
-    """同花顺复制出来是 Tab 分隔；也认逗号（CSV）和空格分隔。"""
-    line = line.strip()
+    """同花顺复制出来是 Tab 分隔；也认逗号（CSV）和空格分隔。
+    Tab/CSV 保留空单元格（仅剔除尾部连续空列），防止中间空列导致后续列左移错位。"""
+    line = line.rstrip("\r\n")
     if "\t" in line:
-        parts = line.split("\t")
+        parts = [c.strip().strip('"').strip("=").strip('"') for c in line.split("\t")]
+        while parts and not parts[-1]:
+            parts.pop()
+        return parts
     elif "," in line:  # CSV：带引号的 "2,000" 当一格
         import csv
 
-        parts = next(csv.reader([line]))
+        parts = [c.strip().strip('"').strip("=").strip('"') for c in next(csv.reader([line.strip()]))]
+        while parts and not parts[-1]:
+            parts.pop()
+        return parts
     else:
-        parts = line.split()
-    return [c.strip().strip('"').strip("=").strip('"') for c in parts if c.strip()]
+        return [c.strip().strip('"').strip("=").strip('"') for c in line.split() if c.strip()]
 
 
 def _num(text: str) -> Optional[float]:
@@ -106,15 +112,22 @@ def parse_holdings_text(text: str) -> Tuple[List[SyncRow], List[str]]:
             start = next((i for i, c in enumerate(cells) if _CODE_CELL.match(c)), -1)
             nums: List[Tuple[str, float]] = []
             for c in cells[start + 1:]:
+                if not c:
+                    continue
                 v = _num(c)
                 if v is None:
                     if not name and re.search(r"[\u4e00-\u9fa5A-Za-z]", c):
                         name = c
                     continue
                 nums.append((c, v))
-            idx = next((i for i, (c, v) in enumerate(nums) if "." not in c and v > 0), -1)
+            idx = next(
+                (i for i, (c, v) in enumerate(nums) if v > 0 and ("." not in c or abs(v - round(v)) < 1e-6)),
+                -1,
+            )
             shares = nums[idx][1] if idx >= 0 else None
             cost = next((v for c, v in nums[idx + 1:] if "." in c), None) if idx >= 0 else None
+            if cost is None and idx >= 0 and idx + 1 < len(nums):
+                cost = nums[idx + 1][1]
         if code in seen:
             continue
         if shares is None or cost is None:

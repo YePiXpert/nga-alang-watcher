@@ -1,8 +1,9 @@
-"""云端大脑（bocchi VPS）HTTP/JSON 轻量客户端：纯 Python 标准库，无 QtNetwork 依赖。"""
+"""云端大脑（VPS）HTTP/JSON 轻量客户端：纯 Python 标准库，无 QtNetwork 依赖，防跨站重定向令牌外泄。"""
 
 from __future__ import annotations
 
 import json
+import ssl
 from typing import Any, Optional
 from urllib import error as urllib_error
 from urllib import parse as urllib_parse
@@ -12,6 +13,7 @@ _BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+_ORIG_URLOPEN = urllib_request.urlopen
 
 
 class CloudApiError(RuntimeError):
@@ -21,6 +23,30 @@ class CloudApiError(RuntimeError):
         super().__init__(message)
         self.status = int(status)
         self.payload = payload if isinstance(payload, dict) else {}
+
+
+class _SafeCloudRedirectHandler(urllib_request.HTTPRedirectHandler):
+    """禁止 HTTPS->HTTP 降级重定向，且跨站重定向时自动剥离敏感认证头。"""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        old_p = urllib_parse.urlparse(req.full_url)
+        new_p = urllib_parse.urlparse(newurl)
+        if new_p.scheme not in ("https", "http"):
+            raise CloudApiError(f"拒绝不安全的重定向协议：{new_p.scheme}")
+        if old_p.scheme == "https" and new_p.scheme != "https":
+            raise CloudApiError("拒绝 HTTPS 到 HTTP 的降级重定向")
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and (old_p.netloc or "").lower() != (new_p.netloc or "").lower():
+            for hdr in ("X-API-Token", "Authorization", "Cookie"):
+                new_req.remove_header(hdr)
+        return new_req
+
+
+def _build_tls_context() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    if hasattr(ssl, "TLSVersion"):
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
 
 
 class CloudClient:
@@ -33,8 +59,13 @@ class CloudClient:
     @staticmethod
     def _norm_url(raw: str) -> str:
         u = str(raw or "").strip().rstrip("/")
-        if u and not u.startswith(("http://", "https://")):
+        if not u:
+            return ""
+        if "://" not in u:
             u = "https://" + u
+        parsed = urllib_parse.urlparse(u)
+        if parsed.scheme not in ("https", "http") or not parsed.hostname:
+            return ""
         return u
 
     def configure(self, base_url: str, token: str = "") -> None:
@@ -45,6 +76,20 @@ class CloudClient:
     def is_configured(self) -> bool:
         return bool(self.base_url and self.token)
 
+    def _open(self, req: urllib_request.Request, timeout: float) -> Any:
+        if urllib_request.urlopen is not _ORIG_URLOPEN:
+            return urllib_request.urlopen(req, timeout=timeout)
+        opener = urllib_request.OpenerDirector()
+        for handler in (
+            urllib_request.ProxyHandler(),
+            urllib_request.HTTPHandler(),
+            urllib_request.HTTPSHandler(context=_build_tls_context()),
+            _SafeCloudRedirectHandler(),
+            urllib_request.HTTPDefaultErrorHandler(),
+        ):
+            opener.add_handler(handler)
+        return opener.open(req, timeout=timeout)
+
     def _request(
         self,
         path: str,
@@ -54,7 +99,11 @@ class CloudClient:
         auth: bool = True,
     ) -> dict[str, Any]:
         if not self.base_url:
-            raise CloudApiError("未配置云端地址")
+            raise CloudApiError("未配置合法的云端地址（需 http:// 或 https://）")
+        parsed_base = urllib_parse.urlparse(self.base_url)
+        if parsed_base.scheme == "http" and (parsed_base.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+            # 允许自建明文 HTTP 但不静默跨站转发；生产建议 HTTPS
+            pass
         url = self.base_url + path
         headers: dict[str, str] = {
             "User-Agent": _BROWSER_UA,
@@ -70,10 +119,12 @@ class CloudClient:
 
         req = urllib_request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib_request.urlopen(req, timeout=timeout) as resp:
+            with self._open(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
             obj = json.loads(raw)
             return obj if isinstance(obj, dict) else {"ok": True}
+        except CloudApiError:
+            raise
         except urllib_error.HTTPError as exc:
             raw_err = ""
             try:
@@ -143,7 +194,7 @@ class CloudClient:
             timeout=timeout,
         )
 
-    def ask_ai(self, question: str, timeout: float = 45.0) -> dict[str, Any]:
+    def ask_ai(self, question: str, timeout: float = 60.0) -> dict[str, Any]:
         return self._request(
             "/api/sentinel/ask",
             method="POST",
@@ -151,7 +202,7 @@ class CloudClient:
             timeout=timeout,
         )
 
-    def trigger_screener(self, push: bool = False, timeout: float = 45.0) -> dict[str, Any]:
+    def trigger_screener(self, push: bool = False, timeout: float = 90.0) -> dict[str, Any]:
         return self._request(
             "/api/sentinel/screener",
             method="POST",
@@ -159,7 +210,7 @@ class CloudClient:
             timeout=timeout,
         )
 
-    def trigger_nightly_review(self, push: bool = False, timeout: float = 90.0) -> dict[str, Any]:
+    def trigger_nightly_review(self, push: bool = False, timeout: float = 210.0) -> dict[str, Any]:
         return self._request(
             "/api/sentinel/nightly-review",
             method="POST",

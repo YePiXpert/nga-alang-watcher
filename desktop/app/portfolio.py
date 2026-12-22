@@ -105,14 +105,17 @@ class AppSettings:
     window_x: Optional[int] = None  # 球的位置
     window_y: Optional[int] = None
     auto_start: bool = False
-    # 云端大脑（bocchi VPS）统一协同配置
+    # 云端大脑（VPS）统一协同配置
     cloud_enabled: bool = True
-    cloud_url: str = "https://server.yep.li"
+    cloud_url: str = ""
     cloud_token: str = ""
     cloud_poll_seconds: int = 15
     cloud_last_event_id: int = 0
     cloud_state_revision: int = 0
     cloud_primary_symbol: str = "sh588170"
+    cloud_box_low: Optional[float] = None
+    cloud_box_high: Optional[float] = None
+    cloud_stop_loss: Optional[float] = None
     cloud_toast_categories: List[str] = field(
         default_factory=lambda: ["sentinel", "volume", "alang", "screener", "nightly"]
     )
@@ -186,6 +189,8 @@ def load_config(path: Optional[Path] = None) -> AppConfig:
     try:
         raw = json.loads(cfg_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
+        return AppConfig()
+    if not isinstance(raw, dict):
         return AppConfig()
 
     holdings: List[Holding] = []
@@ -307,6 +312,21 @@ def load_config(path: Optional[Path] = None) -> AppConfig:
         bond_min_commission=_fr("bond_min_commission", 0.5),
     )
 
+    def _opt_cfg_float(key: str) -> Optional[float]:
+        val = s_raw.get(key)
+        if val is None or val == "":
+            return None
+        try:
+            fv = float(val)
+            return round(fv, 4) if fv >= 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    if "cloud_toast_categories" in s_raw and isinstance(s_raw.get("cloud_toast_categories"), list):
+        toast_cats = [str(x).strip().lower() for x in s_raw["cloud_toast_categories"] if str(x).strip()]
+    else:
+        toast_cats = ["sentinel", "volume", "alang", "screener", "nightly"]
+
     dock = s_raw.get("dock_edge")
     settings = AppSettings(
         refresh_seconds=refresh_seconds,
@@ -340,17 +360,16 @@ def load_config(path: Optional[Path] = None) -> AppConfig:
         window_y=int(s_raw["window_y"]) if isinstance(s_raw.get("window_y"), (int, float)) else None,
         auto_start=bool(s_raw.get("auto_start", False)),
         cloud_enabled=bool(s_raw.get("cloud_enabled", True)),
-        cloud_url=str(s_raw.get("cloud_url", "https://server.yep.li")).strip() or "https://server.yep.li",
+        cloud_url=str(s_raw.get("cloud_url", "")).strip(),
         cloud_token=str(s_raw.get("cloud_token", "")).strip(),
         cloud_poll_seconds=max(5, min(120, int(s_raw.get("cloud_poll_seconds", 15) or 15))),
         cloud_last_event_id=max(0, int(s_raw.get("cloud_last_event_id", 0) or 0)),
         cloud_state_revision=max(0, int(s_raw.get("cloud_state_revision", 0) or 0)),
         cloud_primary_symbol=str(s_raw.get("cloud_primary_symbol", "sh588170")).strip().lower() or "sh588170",
-        cloud_toast_categories=[
-            str(x).strip().lower()
-            for x in (s_raw.get("cloud_toast_categories") or ["sentinel", "volume", "alang", "screener", "nightly"])
-            if str(x).strip()
-        ],
+        cloud_box_low=_opt_cfg_float("cloud_box_low"),
+        cloud_box_high=_opt_cfg_float("cloud_box_high"),
+        cloud_stop_loss=_opt_cfg_float("cloud_stop_loss"),
+        cloud_toast_categories=toast_cats,
         local_alerts_when_cloud_online=bool(s_raw.get("local_alerts_when_cloud_online", False)),
         today_closed_pnl=float(s_raw.get("today_closed_pnl", 0.0) or 0.0),
         today_closed_pnl_date=str(s_raw.get("today_closed_pnl_date", "")).strip(),
@@ -392,9 +411,7 @@ def save_config(config: AppConfig, path: Optional[Path] = None) -> Path:
     }
     if config.holdings:  # 只有迁移前的旧数据或导入的旧备份才会带持仓
         payload["holdings"] = [asdict(h) for h in config.holdings]
-    tmp_path = cfg_path.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    paths.replace_file(tmp_path, cfg_path)
+    paths.write_text_atomic(cfg_path, json.dumps(payload, ensure_ascii=False, indent=2), mode=0o600)
     return cfg_path
 
 

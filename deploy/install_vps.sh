@@ -23,8 +23,12 @@ PYTHON_BIN="$(command -v python3)"
 echo "检测到 Python: $(${PYTHON_BIN} --version)"
 
 mkdir -p "${APP_DIR}/logs"
-cp -f "${SRC_DIR}/watcher.py" "${APP_DIR}/watcher.py"
-cp -f "${SRC_DIR}/web_ui.py" "${APP_DIR}/web_ui.py"
+for item in core server watcher.py web_ui.py sentinel.py screener.py config.example.json; do
+  if [[ -e "${SRC_DIR}/${item}" ]]; then
+    rm -rf "${APP_DIR:?}/${item}"
+    cp -a "${SRC_DIR}/${item}" "${APP_DIR}/${item}"
+  fi
+done
 if [[ -f "${SRC_DIR}/state.json" && ! -f "${APP_DIR}/state.json" ]]; then
   cp -f "${SRC_DIR}/state.json" "${APP_DIR}/state.json"
 fi
@@ -82,6 +86,7 @@ WorkingDirectory=${APP_DIR}
 ExecStart=${PYTHON_BIN} ${APP_DIR}/web_ui.py --config ${APP_DIR}/config.json
 Restart=always
 RestartSec=5
+TimeoutStopSec=15
 Environment=PYTHONUNBUFFERED=1
 
 [Install]

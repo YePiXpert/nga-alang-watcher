@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 
-from app.paths import replace_file
+from app.paths import replace_file, write_text_atomic
 from app.portfolio import Holding, get_today_str
 from app.quote_service import BEIJING_TZ
 
@@ -201,9 +201,11 @@ def replay(entries: Iterable[Entry], aliases: Optional[Dict[str, str]] = None, t
                         p.buy_sh += e.shares
                         p.buy_amt += e.price * e.shares
         elif kind == POS_SET and p is not None:
-            p.shares = max(0.0, e.shares)
+            new_shares = max(0.0, e.shares)
+            preserve_flows = bool(e.flows and e.flows.get("preserve_today_flows")) and abs(p.shares - new_shares) < _EPS
+            p.shares = new_shares
             p.cost = e.price
-            if is_today:  # 手动改过之后，当日盈亏回到“按昨收算”，除非注明是今天买的
+            if is_today and not preserve_flows:  # 手动改过之后，当日盈亏回到“按昨收算”，除非注明是今天买的或云端成本对齐
                 p.buy_sh = p.buy_amt = p.sell_sh = p.sell_amt = 0.0
                 if e.today_flag and p.shares > 0:
                     p.buy_sh, p.buy_amt = p.shares, p.cost * p.shares
@@ -261,6 +263,7 @@ def replay(entries: Iterable[Entry], aliases: Optional[Dict[str, str]] = None, t
         elif kind == WITHDRAW:
             st.cash -= e.amount
             st.principal -= e.amount
+            st.cash_known = st.principal_known = True
             eff.cash_delta = -e.amount
             if is_today:
                 st.net_deposit_today -= e.amount
@@ -317,36 +320,71 @@ class Ledger:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self.entries: List[Entry] = []
+        self.recovered_from_backup = False
         self.load()
 
     @property
     def exists(self) -> bool:
         return self.path.exists()
 
+    @staticmethod
+    def _parse_raw_entries(raw: object) -> Optional[List[Entry]]:
+        if not isinstance(raw, dict):
+            return None
+        items = raw.get("entries", [])
+        if not isinstance(items, list):
+            return None
+        known = set(Entry.__dataclass_fields__)
+        parsed: List[Entry] = []
+        for item in items:
+            if isinstance(item, dict) and item.get("kind") in KIND_LABELS:
+                parsed.append(Entry(**{k: v for k, v in item.items() if k in known}))
+        return parsed
+
     def load(self) -> None:
         self.entries = []
+        self.recovered_from_backup = False
         if not self.path.exists():
             return
+        parsed: Optional[List[Entry]] = None
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
+            parsed = self._parse_raw_entries(raw)
         except (OSError, json.JSONDecodeError):
+            parsed = None
+        if parsed is not None:
+            self.entries = parsed
             return
-        known = set(Entry.__dataclass_fields__)
-        for item in raw.get("entries", []):
-            if isinstance(item, dict) and item.get("kind") in KIND_LABELS:
-                self.entries.append(Entry(**{k: v for k, v in item.items() if k in known}))
+
+        # 主文件损坏：隔离损坏文件并尝试从 .bak.json 自动恢复，避免下次 save() 把损坏内容覆写进 .bak.json
+        corrupt_dst = self.path.with_name(f"{self.path.stem}.corrupt.{int(datetime.now().timestamp())}.json")
+        try:
+            shutil.copy2(self.path, corrupt_dst)
+        except OSError:
+            pass
+        bak_path = self.path.with_suffix(".bak.json")
+        if bak_path.exists():
+            try:
+                bak_raw = json.loads(bak_path.read_text(encoding="utf-8"))
+                bak_parsed = self._parse_raw_entries(bak_raw)
+                if bak_parsed is not None:
+                    self.entries = bak_parsed
+                    self.recovered_from_backup = True
+            except (OSError, json.JSONDecodeError):
+                pass
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {"version": self.VERSION, "entries": [asdict(e) for e in self.entries]}
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
         if self.path.exists():
-            try:  # 复制而不是挪走：万一下面换文件失败，正式文件还在
-                shutil.copy2(self.path, self.path.with_suffix(".bak.json"))
-            except OSError:
+            # 仅当现有主文件是有效 JSON 字典时才更新 .bak.json，绝不把损坏文件覆盖掉好备份
+            try:
+                cur_raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(cur_raw, dict):
+                    shutil.copy2(self.path, self.path.with_suffix(".bak.json"))
+            except (OSError, json.JSONDecodeError):
                 pass
-        replace_file(tmp, self.path)
+        write_text_atomic(self.path, json.dumps(payload, ensure_ascii=False, indent=1))
 
     def add(self, entry: Entry) -> Entry:
         if not entry.id:
@@ -453,10 +491,7 @@ class DailyBook:
     def save(self) -> None:
         if not self._dirty:
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(dict(sorted(self.days.items())), ensure_ascii=False, indent=1), encoding="utf-8")
-        replace_file(tmp, self.path)
+        write_text_atomic(self.path, json.dumps(dict(sorted(self.days.items())), ensure_ascii=False, indent=1))
         self._dirty = False
 
     def month(self, year: int, month: int) -> Dict[int, dict]:

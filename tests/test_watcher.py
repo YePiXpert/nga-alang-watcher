@@ -151,7 +151,12 @@ class TestNgaWatcher(unittest.TestCase):
         self.assertEqual(rebuilt, "ngaPassportUid=999; ngaPassportCid=xyz; lastvisit=1")
 
     def test_load_config_autocreate_and_gui_import(self) -> None:
-        import gui  # noqa: F401
+        try:
+            import tkinter  # noqa: F401
+        except ImportError:
+            pass
+        else:
+            import gui  # noqa: F401
 
         with tempfile.TemporaryDirectory() as tmpdir:
             cfg_path = Path(tmpdir) / "config.json"

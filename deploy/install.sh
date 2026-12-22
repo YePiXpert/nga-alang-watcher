@@ -88,7 +88,7 @@ sync_source_code() {
   local extracted
   extracted="$(find "${tmp_dir}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
   # 仅覆盖代码与部署脚本，保留用户现有的 config.json / state.json / logs/
-  for item in watcher.py web_ui.py gui.py config.example.json README.md VPS_DEPLOY.md deploy tests; do
+  for item in core server watcher.py web_ui.py sentinel.py screener.py gui.py config.example.json README.md VPS_DEPLOY.md deploy tests; do
     if [[ -e "${extracted}/${item}" ]]; then
       rm -rf "${APP_DIR:?}/${item}"
       cp -a "${extracted}/${item}" "${APP_DIR}/${item}"
@@ -182,8 +182,6 @@ elif not str(web.get("password", "")).strip():
     web["password"] = secrets.token_urlsafe(12)
 
 watcher.save_config(cfg_path, cfg)
-print(f"CONFIG_PORT={web['port']}")
-print(f"CONFIG_PW={web['password']}")
 PY
 
 chmod 600 "${APP_DIR}/config.json"
@@ -200,6 +198,7 @@ WorkingDirectory=${APP_DIR}
 ExecStart=${PYTHON_BIN} ${APP_DIR}/web_ui.py --config ${APP_DIR}/config.json
 Restart=always
 RestartSec=5
+TimeoutStopSec=15
 Environment=PYTHONUNBUFFERED=1
 
 [Install]

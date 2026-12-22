@@ -1,13 +1,25 @@
-"""Windows 全局老板键监听与开机自启动工具。"""
+"""Windows 全局老板键监听与开机自启动工具（支持无 PySide6 环境的纯逻辑导入与测试）。"""
 
 from __future__ import annotations
 
 import ctypes
-import sys
 from ctypes import wintypes
+from pathlib import Path
+import sys
 from typing import Callable, Optional, Tuple
 
-from PySide6.QtCore import QAbstractNativeEventFilter, QObject, Signal
+try:
+    from PySide6.QtCore import QAbstractNativeEventFilter, QObject, Signal
+except ImportError:  # 无 GUI 服务端/CI 环境兜底，确保 parse_hotkey / SingleInstanceGuard 可正常测试
+    class QAbstractNativeEventFilter:  # type: ignore[no-redef]
+        pass
+
+    class QObject:  # type: ignore[no-redef]
+        pass
+
+    def Signal(*_args, **_kwargs):  # type: ignore[no-redef]
+        return None
+
 
 WM_HOTKEY = 0x0312
 MOD_ALT = 0x0001
@@ -160,31 +172,44 @@ class GlobalHotkeyManager(QAbstractNativeEventFilter):
 
 
 class SingleInstanceGuard:
-    """Windows 单实例互斥锁，避免重复双击启动多个悬浮窗。"""
+    """Windows 单实例互斥锁（使用 Local\\ 命名空间 + 64 位 HANDLE 声明 + use_last_error=True）。"""
 
-    def __init__(self, mutex_name: str = "Global\\StockFloaterAshareSingleInstanceMutex") -> None:
+    def __init__(self, mutex_name: str = "Local\\StockFloaterAshareSingleInstanceMutex") -> None:
         self._mutex_name = mutex_name
-        self._handle = None
+        self._handle: Optional[int] = None
+        self._kernel32 = None
 
     def acquire(self) -> bool:
         if sys.platform != "win32":
             return True
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        self._kernel32 = kernel32
+
         ERROR_ALREADY_EXISTS = 183
+        ERROR_ACCESS_DENIED = 5
         handle = kernel32.CreateMutexW(None, False, self._mutex_name)
-        last_err = kernel32.GetLastError()
+        last_err = ctypes.get_last_error()
         if not handle:
+            if last_err == ERROR_ACCESS_DENIED:
+                return False
             return True
         if last_err == ERROR_ALREADY_EXISTS:
             kernel32.CloseHandle(handle)
             return False
-        self._handle = handle
+        self._handle = int(handle)
         return True
 
     def release(self) -> None:
         if self._handle and sys.platform == "win32":
             try:
-                ctypes.windll.kernel32.CloseHandle(self._handle)
+                k32 = self._kernel32 or ctypes.WinDLL("kernel32", use_last_error=True)
+                k32.CloseHandle.argtypes = [wintypes.HANDLE]
+                k32.CloseHandle.restype = wintypes.BOOL
+                k32.CloseHandle(wintypes.HANDLE(self._handle))
             except Exception:
                 pass
             self._handle = None
@@ -195,7 +220,7 @@ _RUN_APP_NAME = "StockFloaterWidget"
 
 
 def set_windows_autostart(enabled: bool) -> Tuple[bool, str]:
-    """设置或取消 Windows 当前用户开机自启动。"""
+    """设置或取消 Windows 当前用户开机自启动（源码模式使用绝对路径与 pythonw.exe）。"""
     if sys.platform != "win32":
         return False, "仅 Windows 支持开机自启"
     try:
@@ -204,11 +229,13 @@ def set_windows_autostart(enabled: bool) -> Tuple[bool, str]:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
             if enabled:
                 if getattr(sys, "frozen", False):
-                    cmd = f'"{sys.executable}"'
+                    cmd = f'"{Path(sys.executable).resolve()}"'
                 else:
-                    script = str(sys.argv[0])
-                    pythonw = sys.executable.replace("python.exe", "pythonw.exe")
-                    cmd = f'"{pythonw}" "{script}"'
+                    script = str(Path(sys.argv[0]).resolve())
+                    exe_path = Path(sys.executable).resolve()
+                    pythonw = exe_path.with_name("pythonw.exe")
+                    launcher = str(pythonw if pythonw.exists() else exe_path)
+                    cmd = f'"{launcher}" "{script}"'
                 winreg.SetValueEx(key, _RUN_APP_NAME, 0, winreg.REG_SZ, cmd)
                 return True, "已开启开机自启"
             else:

@@ -94,8 +94,34 @@ class QuietBody(QWidget):
         self._flash_timer = QTimer(self)
         self._flash_timer.setInterval(33)
         self._flash_timer.timeout.connect(self._tick_flash)
+        self._snap_cache: Optional[dict] = None
         self.setMouseTracking(True)
         self.setFixedWidth(CARD_W)
+
+    def sync_snapshot(self) -> None:
+        """在刷新周期里预计算视图数据与价格闪烁状态，避免 paintEvent 高频重算与起定时器。"""
+        ctl = self.ctl
+        held_rows, watch_rows = ctl.unified_rows()
+        rows = held_rows + watch_rows
+        now = time.monotonic()
+        flashed = False
+        for r in rows:
+            if r.raw_price > 0:
+                old = self._last_price.get(r.code)
+                if old is not None and abs(old - r.raw_price) > 1e-9:
+                    self._flash[r.code] = (now, r.raw_price > old)
+                    flashed = True
+                self._last_price[r.code] = r.raw_price
+        if flashed and not self._flash_timer.isActive():
+            self._flash_timer.start()
+        self._snap_cache = {
+            "head": ctl.header_data(),
+            "hero_spark": ctl._hero_spark() if ctl.settings.quiet_curve else [],
+            "items": ctl.index_items(),
+            "mv": ctl.market_volume(),
+            "held_rows": held_rows,
+            "watch_rows": watch_rows,
+        }
 
     # ---------------------------------------------------------------- 尺寸
 
@@ -121,8 +147,10 @@ class QuietBody(QWidget):
 
     def fit(self, max_h: int) -> int:
         fixed, content = self.content_heights()
-        self._rows_view = max(ROW_H * 2.0, min(content, max_h - fixed))
-        self._scroll = max(0.0, min(self._scroll, content - self._rows_view))
+        room = max(0.0, float(max_h) - fixed)
+        min_rows = min(ROW_H * 2.0, room)
+        self._rows_view = max(min_rows, min(content, room))
+        self._scroll = max(0.0, min(self._scroll, max(0.0, content - self._rows_view)))
         h = int(fixed + self._rows_view)
         self.setFixedHeight(h)
         return h
@@ -197,8 +225,9 @@ class QuietBody(QWidget):
         self._marks = []
         y = 4.0
 
-        # 第一行：今日盈亏 + 图标
-        head = ctl.header_data()
+        # 第一行：今日盈亏 + 图标（优先读 refresh 预计算的快照，避免鼠标移动 60FPS 重算行情模型）
+        snap = self._snap_cache
+        head = snap["head"] if snap is not None else ctl.header_data()
         uf, nf = ui_font(11), num_font(13, QFont.DemiBold)
         base = y + 17
         x = float(PADX)
@@ -269,7 +298,7 @@ class QuietBody(QWidget):
         # 今日收益曲线（全部持仓加起来，今天每分钟赚亏多少）
         if s.quiet_curve:
             area = QRectF(PADX, y + 6, CARD_W - PADX * 2, CURVE_H - 16)
-            series = ctl._hero_spark()
+            series = snap["hero_spark"] if snap is not None else ctl._hero_spark()
             if len(series) >= 2:
                 geom = paint_sparkline(p, area, series, 0.0, _MutedPalette(pal), fill=True, min_span=1.0, nodes=True, dot=True)
                 if geom is not None:
@@ -291,7 +320,7 @@ class QuietBody(QWidget):
             p.drawLine(QPointF(PADX, y - 0.5), QPointF(CARD_W - PADX, y - 0.5))
 
         # 指数一行小字
-        items = ctl.index_items()
+        items = snap["items"] if snap is not None else ctl.index_items()
         if items:
             x = float(PADX)
             lf, vf = ui_font(10.5), num_font(10.5, QFont.Medium)
@@ -320,7 +349,7 @@ class QuietBody(QWidget):
             y += INDEX_H
 
         # 两市实时量能一行小字（放缩量 + 全天预估 + 风格强弱）
-        mv = ctl.market_volume()
+        mv = snap["mv"] if snap is not None else ctl.market_volume()
         if mv is not None:
             self._paint_market_vol_row(p, y, mv)
             y += MKT_VOL_H
@@ -330,7 +359,10 @@ class QuietBody(QWidget):
             y += INDEX_DETAIL_H
 
         # 列名（统一单列表：有持仓时顶部按持仓列名，自选区在分隔线右侧标“成交额”）
-        held_rows, watch_rows = ctl.unified_rows()
+        if snap is not None:
+            held_rows, watch_rows = snap["held_rows"], snap["watch_rows"]
+        else:
+            held_rows, watch_rows = ctl.unified_rows()
         rows = held_rows + watch_rows
         has_held = bool(held_rows)
         has_divider = bool(held_rows and watch_rows)
@@ -404,14 +436,7 @@ class QuietBody(QWidget):
                 if r.held and has_divider:  # 合并列表中给持仓行左侧一条极淡竖标，一眼区分持仓与自选
                     p.setBrush(mix(pal.accent, pal.bg, 0.52))
                     p.drawRoundedRect(QRectF(6.0, ry + 6.5, 2.0, ROW_H - 13), 1.0, 1.0)
-            # 价格变了：记下来，让现价底下轻轻闪一下
-            if r.raw_price > 0:
-                old = self._last_price.get(r.code)
-                if old is not None and abs(old - r.raw_price) > 1e-9:
-                    self._flash[r.code] = (now, r.raw_price > old)
-                    if not self._flash_timer.isActive():
-                        self._flash_timer.start()
-                self._last_price[r.code] = r.raw_price
+            # 价格闪烁由 sync_snapshot() 驱动，paintEvent 内仅做纯只读渲染
             fl = self._flash.get(r.code)
             if fl is not None and now - fl[0] < self.FLASH_S:
                 k = 1.0 - (now - fl[0]) / self.FLASH_S
@@ -936,6 +961,7 @@ class QuietPanel(QWidget):
     # ---------------------------------------------------------------- 内容与位置
 
     def refresh(self) -> None:
+        self.body.sync_snapshot()
         avail = self._avail()
         h = self.body.fit(avail.height() - 16 - TOP - BOTTOM)
         self.setFixedSize(CARD_W + SIDE * 2, h + TOP + BOTTOM)

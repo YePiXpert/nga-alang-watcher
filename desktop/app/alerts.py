@@ -51,18 +51,23 @@ class VolumeInflectionWatcher:
         stealth: bool = False,
         now: Optional[float] = None,
     ) -> List[Tuple[str, str]]:
+        if snap is None or snap.is_closed:
+            return []
         now = time.monotonic() if now is None else now
         key = "__market__"
-        state = snap.vol_trend if (snap is not None and not snap.is_closed) else ""
+        state = snap.vol_trend
         if key not in self._last_state:
             self._last_state[key] = state
             return []
         prev = self._last_state[key]
         self._last_state[key] = state
-        if not state or state == prev or snap is None:
+        if not state or state == prev:
             return []
 
+        prev_group = self._dir_group(prev)
         dgroup = self._dir_group(state)
+        if prev_group and prev_group == dgroup:
+            return []
         if now - self._last_fire.get((key, dgroup), -1e9) < self.COOLDOWN:
             return []
         self._last_fire[(key, dgroup)] = now
@@ -196,6 +201,7 @@ class MoveWatcher:
     def reset(self) -> None:
         self._samples.clear()
         self._last_fire.clear()
+        self._limits.clear()
 
     def check(
         self,
@@ -278,7 +284,10 @@ class AlertEngine:
             if not rule.enabled:
                 continue
             q = quotes.get(rule.code)
-            if q is None or q.price <= 0:
+            if q is None or q.price <= 0 or q.is_suspended:
+                continue
+            # 忽略昨日/历史日期陈旧行情，防止盘前或周末启动误触发并烧掉当日冷却名额
+            if q.date and q.date != today_str:
                 continue
 
             label = self._format_label(q, stealth)
@@ -292,7 +301,7 @@ class AlertEngine:
                 if key not in self._triggered:
                     self._triggered.add(key)
                     title = disguise_title or "价格提醒"
-                    if disguise_title or stealth:
+                    if stealth:
                         body = f"{label} 达到高阈值 {px_str} ({pct_str}) [≥{rule.high_price:g}]"
                     else:
                         body = f"{label} 涨破目标价 {rule.high_price:g}，现价 {px_str} ({pct_str})"
@@ -304,7 +313,7 @@ class AlertEngine:
                 if key not in self._triggered:
                     self._triggered.add(key)
                     title = disguise_title or "价格提醒"
-                    if disguise_title or stealth:
+                    if stealth:
                         body = f"{label} 达到低阈值 {px_str} ({pct_str}) [≤{rule.low_price:g}]"
                     else:
                         body = f"{label} 跌破目标价 {rule.low_price:g}，现价 {px_str} ({pct_str})"
@@ -317,7 +326,7 @@ class AlertEngine:
                 if key not in self._triggered:
                     self._triggered.add(key)
                     title = disguise_title or "波动提醒"
-                    if disguise_title or stealth:
+                    if stealth:
                         body = f"{label} 波动触发 {px_str} ({pct_str}) [±{rule.pct_limit:g}%]"
                     else:
                         verb = "涨幅" if q.change_pct >= 0 else "跌幅"

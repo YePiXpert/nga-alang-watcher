@@ -364,7 +364,7 @@ class OrbWindow(QWidget):
         self._dock = dock
 
     def restore(self, x: Optional[int], y: Optional[int], dock: str) -> None:
-        """启动时恢复上次的位置；没有记录就放在右下角。"""
+        """启动时恢复上次的位置；没有记录就放在右下角，并重新校验贴边是否仍为外边缘。"""
         screen = QGuiApplication.primaryScreen()
         avail = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
         if x is None or y is None:
@@ -372,11 +372,25 @@ class OrbWindow(QWidget):
         self._anchor = QPoint(x, y)
         if QGuiApplication.screenAt(self._anchor + QPoint(self.d // 2, self.d // 2)) is None:
             self._anchor = QPoint(avail.right() - self.d - 28, avail.bottom() - self.d - 120)
-        self._settle(self._anchor.x(), self._anchor.y(), dock if self.edge_hide_enabled else "")
+        safe_dock = dock if (self.edge_hide_enabled and dock in ("left", "right", "top") and self._is_outer_edge(dock)) else ""
+        self._settle(self._anchor.x(), self._anchor.y(), safe_dock)
         self._hidden = False
         self._apply_pos(False)
         if self._dock:
             QTimer.singleShot(1500, self._maybe_hide)
+
+    def ensure_on_screen(self) -> None:
+        """显示器热插拔或分辨率变化时把悬浮球重新约束回可见屏幕，并重新校验外边缘贴靠。"""
+        center = self._anchor + QPoint(self.d // 2, self.d // 2)
+        if QGuiApplication.screenAt(center) is None:
+            screen = QGuiApplication.primaryScreen()
+            avail = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+            self._anchor = QPoint(avail.right() - self.d - 28, avail.bottom() - self.d - 120)
+        safe_dock = self._dock if (self.edge_hide_enabled and self._dock and self._is_outer_edge(self._dock)) else ""
+        self._settle(self._anchor.x(), self._anchor.y(), safe_dock)
+        if not safe_dock:
+            self._hidden = False
+        self._apply_pos(False)
 
     def set_edge_hide(self, enabled: bool) -> None:
         self.edge_hide_enabled = enabled

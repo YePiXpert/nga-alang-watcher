@@ -59,6 +59,6 @@ def build_view(state: AccountState, quotes: Dict[str, Quote]) -> AccountView:
         base = total - view.daily_pnl - state.net_deposit_today  # 昨天收盘时的总资产
         if base > 0:
             view.daily_pct = view.daily_pnl / base * 100.0
-    denom = view.total_assets if view.total_assets else mv
+    denom = view.total_assets if (view.total_assets is not None and view.total_assets > 0) else mv
     view.weights = {p.holding.code: (p.market_value / denom if denom > 0 else 0.0) for p in summary.positions}
     return view

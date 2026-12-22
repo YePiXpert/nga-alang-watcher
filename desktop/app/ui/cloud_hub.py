@@ -308,9 +308,17 @@ class CloudHubDialog(CardDialog):
             f"</style>"
         )
 
+    @staticmethod
+    def _set_html_keep_scroll(widget: Any, html_text: str) -> None:
+        sb = widget.verticalScrollBar()
+        old_val = sb.value() if sb is not None else 0
+        widget.setHtml(html_text)
+        if sb is not None and old_val > 0:
+            sb.setValue(min(old_val, sb.maximum()))
+
     def _render_events(self, events: List[Dict[str, Any]]) -> None:
         if not events:
-            self.txt_events.setHtml(self._card_css() + "<p class='meta'>暂无云端事件，等待盘中信号或点击右上角刷新。</p>")
+            self._set_html_keep_scroll(self.txt_events, self._card_css() + "<p class='meta'>暂无云端事件，等待盘中信号或点击右上角刷新。</p>")
             return
         blocks: list[str] = [self._card_css()]
         for ev in events[:40]:
@@ -327,11 +335,11 @@ class CloudHubDialog(CardDialog):
                 + ai_html
                 + "</div>"
             )
-        self.txt_events.setHtml("".join(blocks))
+        self._set_html_keep_scroll(self.txt_events, "".join(blocks))
 
     def _render_alang(self, posts: List[Dict[str, Any]]) -> None:
         if not posts:
-            self.txt_alang.setHtml(self._card_css() + "<p class='meta'>暂无阿狼发言缓存。</p>")
+            self._set_html_keep_scroll(self.txt_alang, self._card_css() + "<p class='meta'>暂无阿狼发言缓存。</p>")
             return
         blocks = [self._card_css()]
         for p in posts[:25]:
@@ -347,28 +355,28 @@ class CloudHubDialog(CardDialog):
                 f"<div class='card'><div class='meta'>#{lou} · {pdate} · <span class='tag'>[{cat}]</span></div>"
                 f"{qt}<div class='body'>{body}</div></div>"
             )
-        self.txt_alang.setHtml("".join(blocks))
+        self._set_html_keep_scroll(self.txt_alang, "".join(blocks))
 
     def _render_screener(self, scr: Dict[str, Any]) -> None:
         if not scr or not scr.get("report_text"):
             self.lbl_scr_meta.setText("暂无筛选数据，可点右侧立即扫描")
-            self.txt_screener.setHtml(self._card_css() + "<p class='meta'>暂无双跌停筛选结果。</p>")
+            self._set_html_keep_scroll(self.txt_screener, self._card_css() + "<p class='meta'>暂无双跌停筛选结果。</p>")
             return
         cands = scr.get("candidates") or []
         sent = scr.get("sentiment") or {}
         s_txt = f" | {sent['summary']}" if sent.get("summary") else ""
         self.lbl_scr_meta.setText(f"{scr.get('date', '')} · 跌停{scr.get('pool_total', 0)} · 入围{len(cands)}{s_txt}")
-        self.txt_screener.setHtml(self._card_css() + f"<pre>{_esc(scr.get('report_text') or '')}</pre>")
+        self._set_html_keep_scroll(self.txt_screener, self._card_css() + f"<pre>{_esc(scr.get('report_text') or '')}</pre>")
 
     def _render_nightly(self, rev: Dict[str, Any]) -> None:
         if not rev or not rev.get("content"):
             self.lbl_ng_meta.setText("暂无复盘剧本（交易日 20:30 生成）")
-            self.txt_nightly.setHtml(self._card_css() + "<p class='meta'>暂无晚间复盘剧本。</p>")
+            self._set_html_keep_scroll(self.txt_nightly, self._card_css() + "<p class='meta'>暂无晚间复盘剧本。</p>")
             return
         self.lbl_ng_meta.setText(
             f"{rev.get('date', '')} · {rev.get('model', '')} · 阿狼{rev.get('alang_count', 0)}条"
         )
-        self.txt_nightly.setHtml(self._card_css() + f"<pre>{_esc(rev.get('content') or '')}</pre>")
+        self._set_html_keep_scroll(self.txt_nightly, self._card_css() + f"<pre>{_esc(rev.get('content') or '')}</pre>")
 
     def _render_ask(self) -> None:
         if not self._qa_history:

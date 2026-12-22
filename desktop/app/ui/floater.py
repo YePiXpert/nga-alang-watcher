@@ -23,6 +23,7 @@ from app.cloud_client import CloudApiError, CloudClient
 from app.hotkey import GlobalHotkeyManager, HotkeySignalBridge, set_windows_autostart
 from app.portfolio import ORB_STYLES, SORT_MODES, PositionMetrics, get_today_str
 from app.sync_bridge import apply_remote_sync_state, build_local_sync_state
+from concurrent.futures import ThreadPoolExecutor
 from app.quote_service import (
     BEIJING_TZ,
     INDEX_LABEL_MAP,
@@ -45,6 +46,7 @@ from app.quote_service import (
     fetch_quotes,
     get_market_status,
     hhmm_to_slot,
+    is_continuous_trading,
     should_poll_quotes_fast,
 )
 from app.store import Store
@@ -70,7 +72,7 @@ MKLINE_STALE = 180  # 交易中 15m/60m 分钟 K 线多久刷新一次
 
 
 class _Worker(QObject):
-    """常驻后台线程：拉实时行情、分时、日 K、分钟 K 与两市昨日分时基准。"""
+    """常驻后台行情工作器：1 秒实时报价独享主槽，慢速分时/K线走并发子线程池，杜绝队头阻塞。"""
 
     quotes_ready = Signal(dict, str)
     intraday_ready = Signal(str, object)
@@ -78,103 +80,180 @@ class _Worker(QObject):
     mkline_ready = Signal(str, object)
     market_vol_ready = Signal(object)
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._slow_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="sf-slow")
+        self._closing = False
+
+    def shutdown(self) -> None:
+        self._closing = True
+        self._slow_pool.shutdown(wait=False, cancel_futures=True)
+
     @Slot(list)
     def fetch_quotes(self, codes: List[str]) -> None:
+        if self._closing:
+            return
         try:
             quotes, err = fetch_quotes(codes, timeout=3.5)
         except Exception as exc:  # 网络层出什么错都不能打断轮询
             quotes, err = {}, str(exc)
-        self.quotes_ready.emit(quotes, err or "")
+        if not self._closing:
+            self.quotes_ready.emit(quotes, err or "")
 
     @Slot(list)
     def fetch_intraday(self, codes: List[str]) -> None:
-        for code in codes:
+        def _one(code: str) -> None:
+            if self._closing:
+                return
             try:
                 data = fetch_intraday_minute(code, timeout=4.0)
             except Exception:
                 data = None
-            self.intraday_ready.emit(code, data)
+            if not self._closing:
+                self.intraday_ready.emit(code, data)
+
+        for code in codes:
+            if self._closing:
+                break
+            self._slow_pool.submit(_one, code)
 
     @Slot(str)
     def fetch_kline(self, code: str) -> None:
-        try:
-            bars = fetch_kline_daily(code, count=60, timeout=4.0)
-        except Exception:
-            bars = []
-        self.kline_ready.emit(code, bars)
+        def _run() -> None:
+            if self._closing:
+                return
+            try:
+                bars = fetch_kline_daily(code, count=60, timeout=4.0)
+            except Exception:
+                bars = []
+            if not self._closing:
+                self.kline_ready.emit(code, bars)
+
+        if not self._closing:
+            self._slow_pool.submit(_run)
 
     @Slot(list)
     def fetch_mkline(self, codes: List[str]) -> None:
-        for code in codes:
+        def _one(code: str) -> None:
+            if self._closing:
+                return
             out: Dict[str, List[MinBar]] = {}
             for period in ("m15", "m60"):
+                if self._closing:
+                    return
                 try:
                     out[period] = fetch_kline_minutes(code, period=period, count=80, timeout=4.0)
                 except Exception:
                     out[period] = []
-            self.mkline_ready.emit(code, out)
+            if not self._closing:
+                self.mkline_ready.emit(code, out)
+
+        for code in codes:
+            if self._closing:
+                break
+            self._slow_pool.submit(_one, code)
 
     @Slot()
     def fetch_market_vol(self) -> None:
-        try:
-            baseline = fetch_market_volume_baseline(timeout=4.5)
-        except Exception:
-            baseline = None
-        self.market_vol_ready.emit(baseline)
+        def _run() -> None:
+            if self._closing:
+                return
+            try:
+                baseline = fetch_market_volume_baseline(timeout=4.5)
+            except Exception:
+                baseline = None
+            if not self._closing:
+                self.market_vol_ready.emit(baseline)
+
+        if not self._closing:
+            self._slow_pool.submit(_run)
 
 
 class _CloudWorker(QObject):
-    """独立云端协同后台线程：轮询事件流、聚合同步与 AI 提问，绝不阻塞 1 秒本地行情。"""
+    """独立云端协同后台：15 秒轮询/同步走快通道，耗时 AI 问答/选股/复盘走独立线程池避免阻塞。"""
 
-    poll_ready = Signal(bool, str, dict)
+    poll_ready = Signal(bool, int, str, dict)
     hub_ready = Signal(bool, str, dict)
     push_ready = Signal(bool, int, str, dict)
     action_ready = Signal(str, bool, str, dict)
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._action_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="sf-cloud-act")
+        self._closing = False
+
+    def shutdown(self) -> None:
+        self._closing = True
+        self._action_pool.shutdown(wait=False, cancel_futures=True)
+
     @Slot(str, str, int, int)
     def poll(self, base_url: str, token: str, since_id: int, state_rev: int) -> None:
+        if self._closing:
+            return
         cli = CloudClient(base_url, token)
         try:
             res = cli.poll(since_id=since_id, state_rev=state_rev, timeout=8.0)
-            self.poll_ready.emit(True, "", res)
+            if not self._closing:
+                self.poll_ready.emit(True, 200, "", res)
+        except CloudApiError as exc:
+            if not self._closing:
+                self.poll_ready.emit(False, exc.status, str(exc), exc.payload)
         except Exception as exc:
-            self.poll_ready.emit(False, str(exc), {})
+            if not self._closing:
+                self.poll_ready.emit(False, 0, str(exc), {})
 
     @Slot(str, str)
     def fetch_hub(self, base_url: str, token: str) -> None:
+        if self._closing:
+            return
         cli = CloudClient(base_url, token)
         try:
             res = cli.fetch_hub(timeout=10.0)
-            self.hub_ready.emit(True, "", res)
+            if not self._closing:
+                self.hub_ready.emit(True, "", res)
         except Exception as exc:
-            self.hub_ready.emit(False, str(exc), {})
+            if not self._closing:
+                self.hub_ready.emit(False, str(exc), {})
 
     @Slot(str, str, dict, int, bool)
     def push_state(self, base_url: str, token: str, state: dict, base_rev: int, force: bool) -> None:
+        if self._closing:
+            return
         cli = CloudClient(base_url, token)
         try:
             res = cli.push_state(state, base_revision=base_rev, force=force, timeout=10.0)
-            self.push_ready.emit(True, 200, str(res.get("message") or ""), res)
+            if not self._closing:
+                self.push_ready.emit(True, 200, str(res.get("message") or ""), res)
         except CloudApiError as exc:
-            self.push_ready.emit(False, exc.status, str(exc), exc.payload)
+            if not self._closing:
+                self.push_ready.emit(False, exc.status, str(exc), exc.payload)
         except Exception as exc:
-            self.push_ready.emit(False, 0, str(exc), {})
+            if not self._closing:
+                self.push_ready.emit(False, 0, str(exc), {})
 
     @Slot(str, str, str, str, dict)
     def run_action(self, req_id: str, base_url: str, token: str, kind: str, payload: dict) -> None:
-        cli = CloudClient(base_url, token)
-        try:
-            if kind == "ask":
-                res = cli.ask_ai(str((payload or {}).get("question") or ""), timeout=45.0)
-            elif kind == "screener":
-                res = cli.trigger_screener(push=bool((payload or {}).get("push", False)), timeout=45.0)
-            elif kind == "nightly":
-                res = cli.trigger_nightly_review(push=bool((payload or {}).get("push", False)), timeout=90.0)
-            else:
-                res = {}
-            self.action_ready.emit(req_id, bool(res.get("ok", True)), str(res.get("message") or ""), res)
-        except Exception as exc:
-            self.action_ready.emit(req_id, False, str(exc), {})
+        def _run() -> None:
+            if self._closing:
+                return
+            cli = CloudClient(base_url, token)
+            try:
+                if kind == "ask":
+                    res = cli.ask_ai(str((payload or {}).get("question") or ""), timeout=60.0)
+                elif kind == "screener":
+                    res = cli.trigger_screener(push=bool((payload or {}).get("push", False)), timeout=90.0)
+                elif kind == "nightly":
+                    res = cli.trigger_nightly_review(push=bool((payload or {}).get("push", False)), timeout=210.0)
+                else:
+                    res = {}
+                if not self._closing:
+                    self.action_ready.emit(req_id, bool(res.get("ok", True)), str(res.get("message") or ""), res)
+            except Exception as exc:
+                if not self._closing:
+                    self.action_ready.emit(req_id, False, str(exc), {})
+
+        if not self._closing:
+            self._action_pool.submit(_run)
 
 
 def _orb_money(v: float) -> str:
@@ -262,8 +341,13 @@ class FloaterApp(QObject):
         self._cloud_action_seq = 0
         self._cloud_poll_busy = False
         self._cloud_push_busy = False
+        self._cloud_dirty = False
+        self._cloud_pending_push_after_poll = False
+        self._cloud_auth_failed = False
         self._cloud_last_digest = ""
         self._cloud_push_timer = self._single_shot(800, self._flush_cloud_push)
+        self._orb_save_timer = self._single_shot(400, self.store.save_config)
+        self._cleaned_up = False
         self._hotkey_tried = ""
         self._started = False
         self._peek_mode = ""  # 临时切到的面板（full / quiet），收起后清空
@@ -291,9 +375,10 @@ class FloaterApp(QObject):
         self.tray: Optional[QSystemTrayIcon] = None
         self._hotkey_mgr: Optional[GlobalHotkeyManager] = None
         if live:
-            self._thread = QThread(self)
+            self._thread = QThread()
             self._worker = _Worker()
             self._worker.moveToThread(self._thread)
+            self._thread.finished.connect(self._worker.deleteLater)
             self._sig_quotes.connect(self._worker.fetch_quotes, Qt.QueuedConnection)
             self._sig_intraday.connect(self._worker.fetch_intraday, Qt.QueuedConnection)
             self._sig_kline.connect(self._worker.fetch_kline, Qt.QueuedConnection)
@@ -316,6 +401,8 @@ class FloaterApp(QObject):
             self._hotkey_bridge.triggered.connect(self.toggle_visible)
             self._hotkey_mgr = GlobalHotkeyManager()
             app.installNativeEventFilter(self._hotkey_mgr)
+            app.screenRemoved.connect(lambda _s: self.orb.ensure_on_screen())
+            app.screenAdded.connect(lambda _s: self.orb.ensure_on_screen())
 
             self._poll_timer = QTimer(self)
             self._poll_timer.timeout.connect(self._on_poll)
@@ -326,9 +413,10 @@ class FloaterApp(QObject):
             self._minute_timer.setInterval(60_000)
             self._minute_timer.timeout.connect(self._on_minute)
 
-            self._cloud_thread = QThread(self)
+            self._cloud_thread = QThread()
             self._cloud_worker = _CloudWorker()
             self._cloud_worker.moveToThread(self._cloud_thread)
+            self._cloud_thread.finished.connect(self._cloud_worker.deleteLater)
             self._sig_cloud_poll.connect(self._cloud_worker.poll, Qt.QueuedConnection)
             self._sig_cloud_hub.connect(self._cloud_worker.fetch_hub, Qt.QueuedConnection)
             self._sig_cloud_push.connect(self._cloud_worker.push_state, Qt.QueuedConnection)
@@ -597,16 +685,41 @@ class FloaterApp(QObject):
         )
 
     def _check_alerts(self) -> None:
-        if self.is_cloud_authoritative():
-            return
         s = self.settings
-        fired = self.alerts.evaluate(self.quotes, self.store.config.alerts, disguise_title=s.alert_disguise_title, stealth=self.palette.stealth)
-        if s.move_alert and should_poll_quotes_fast():  # 只在交易时间盯异动
-            fired += self.moves.check(self.quotes, self._move_codes(), self.name_of, stealth=self.palette.stealth)
-            if not self._session_dim():
-                fired += self.vol_watcher.check_market(self.market_volume(), stealth=self.palette.stealth)
-                watch_ma55 = [SH_INDEX] + [h.code for h in self.store.holdings if h.code != SH_INDEX]
-                fired += self._check_ma55_alerts(watch_ma55)
+        cloud_auth = self.is_cloud_authoritative()
+        fired: List[Tuple[str, str]] = []
+        trading_now = is_continuous_trading()
+
+        # 仅在连续竞价交易时段评估价格与异动预警（避免非交易时段昨日收盘价或 09:15 虚拟竞价烧掉当日冷却）
+        if trading_now:
+            if cloud_auth:
+                # 云端仅监控主标的箱体高/低价，其余非主标的价格预警及全部涨跌幅预警仍由桌面端本地兜底
+                primary = str(getattr(s, "cloud_primary_symbol", "sh588170") or "sh588170").strip().lower()
+                local_rules = []
+                for rule in self.store.config.alerts:
+                    if not rule.enabled:
+                        continue
+                    if rule.code == primary:
+                        if rule.pct_limit is not None:
+                            local_rules.append(PriceAlert(code=rule.code, enabled=True, pct_limit=rule.pct_limit))
+                    else:
+                        local_rules.append(rule)
+            else:
+                local_rules = self.store.config.alerts
+
+            fired += self.alerts.evaluate(
+                self.quotes,
+                local_rules,
+                disguise_title=s.alert_disguise_title,
+                stealth=self.palette.stealth,
+            )
+            if s.move_alert:
+                # 服务端不监测多股急涨急跌/涨跌停，云端在线时仍保留 MoveWatcher
+                fired += self.moves.check(self.quotes, self._move_codes(), self.name_of, stealth=self.palette.stealth)
+                if not cloud_auth and not self._session_dim():
+                    fired += self.vol_watcher.check_market(self.market_volume(), stealth=self.palette.stealth)
+                    watch_ma55 = [SH_INDEX] + [h.code for h in self.store.holdings if h.code != SH_INDEX]
+                    fired += self._check_ma55_alerts(watch_ma55)
         for title, body in fired:
             self.toast(s.alert_disguise_title or title, body, 8000)
         if fired and s.alert_sound:
@@ -1251,7 +1364,7 @@ class FloaterApp(QObject):
         s = self.settings
         a = self.orb.anchor()
         s.window_x, s.window_y, s.dock_edge = a.x(), a.y(), self.orb.dock()
-        self.store.save_config()
+        self._orb_save_timer.start()
         if self.panel.isVisible():
             self.panel.reposition()
 
@@ -1651,34 +1764,52 @@ class FloaterApp(QObject):
             int(s.cloud_state_revision or 0),
         )
 
-    @Slot(bool, str, dict)
-    def _on_cloud_poll(self, ok: bool, err: str, data: dict) -> None:
+    @Slot(bool, int, str, dict)
+    def _on_cloud_poll(self, ok: bool, status: int, err: str, data: dict) -> None:
         self._cloud_poll_busy = False
         was_online = self.cloud_online
         self.cloud_online = bool(ok)
         s = self.settings
         if not ok:
+            if status == 401:
+                # Token 已失效或轮换：暂停 15 秒轮询风暴并提醒用户重新授权
+                if self.live and hasattr(self, "_cloud_timer"):
+                    self._cloud_timer.stop()
+                if not self._cloud_auth_failed:
+                    self._cloud_auth_failed = True
+                    self.toast("云端认证失效", "Token 已失效或密码已修改，请在「设置 → 云端」重新连接授权。", 8000)
             if self._cloud_hub is not None:
                 self._cloud_hub.set_connection_state(False, int(s.cloud_state_revision or 0), text=f"○ {err[:24]}")
             if was_online:
                 self._render()
+            self._cloud_pending_push_after_poll = False
             return
 
+        self._cloud_auth_failed = False
         cfg_dirty = False
         latest_id = int(data.get("latest_event_id") or 0)
-        if int(s.cloud_last_event_id or 0) <= 0 and latest_id > 0:
+        prev_last_id = int(s.cloud_last_event_id or 0)
+        if prev_last_id <= 0 and latest_id > 0:
             # 首次连上只建立游标，不轰炸历史事件
             s.cloud_last_event_id = latest_id
             cfg_dirty = True
+        elif 0 < latest_id < prev_last_id:
+            # 服务端 events.jsonl 重置（如重装或清空）导致 ID 回退：自动重建游标防止永久失联
+            s.cloud_last_event_id = latest_id
+            cfg_dirty = True
         else:
-            cats = set(s.cloud_toast_categories or [])
+            cats = {str(x).strip().lower() for x in (s.cloud_toast_categories or []) if str(x).strip()}
+            new_toasts: List[Tuple[str, str, str]] = []
             for ev in data.get("events") or []:
                 eid = int(ev.get("id") or 0)
+                if eid <= prev_last_id:
+                    continue
                 if eid > int(s.cloud_last_event_id or 0):
                     s.cloud_last_event_id = eid
                     cfg_dirty = True
                 cat = str(ev.get("category") or "system").lower()
-                if cats and cat not in cats:
+                # 空列表 [] 表示全部静音，严格判定成员关系
+                if cat not in cats:
                     continue
                 tab_map = {"alang": "alang", "screener": "screener", "nightly": "nightly"}
                 target_tab = tab_map.get(cat, "events")
@@ -1688,16 +1819,39 @@ class FloaterApp(QObject):
                 body = raw_body[:140] + ("…" if len(raw_body) > 140 else "")
                 if ai_b and ai_b not in body:
                     body = (body + f"\n🤖 {ai_b[:90]}") if body else ai_b[:140]
-                self.toast(title, body, 8000, on_click=lambda t=target_tab: self.open_cloud_hub(t))
+                new_toasts.append((title, body, target_tab))
+            if len(new_toasts) > 3:
+                head_t = new_toasts[-1][0]
+                self.toast(
+                    f"云端新增 {len(new_toasts)} 条提醒",
+                    f"最新：{head_t}\n点击打开云端大脑查看完整事件流",
+                    8000,
+                    on_click=lambda: self.open_cloud_hub("events"),
+                )
+                if s.alert_sound:
+                    QApplication.beep()
+            elif new_toasts:
+                for title, body, target_tab in new_toasts:
+                    self.toast(title, body, 8000, on_click=lambda t=target_tab: self.open_cloud_hub(t))
                 if s.alert_sound:
                     QApplication.beep()
 
         remote_state = data.get("state")
+        local_rev = int(s.cloud_state_revision or 0)
         remote_rev = int(data.get("state_revision") or (remote_state.get("revision") if isinstance(remote_state, dict) else 0) or 0)
-        if isinstance(remote_state, dict) and remote_rev >= int(s.cloud_state_revision or 0):
+        # 严格用 > 判断远端领先（防止首次连上空 VPS 时 remote_rev==0 >= local_rev==0 清空本地持仓！）
+        # 仅当本地完全空仓而云端已有持仓时，允许在 rev==0 时拉取初始化
+        can_bootstrap_from_remote = (
+            remote_rev == 0
+            and local_rev == 0
+            and not self.store.holdings
+            and isinstance(remote_state, dict)
+            and bool(remote_state.get("holdings"))
+        )
+        if isinstance(remote_state, dict) and (remote_rev > local_rev or can_bootstrap_from_remote):
             changed, sync_msg = apply_remote_sync_state(self.store, remote_state)
             self._cloud_last_digest = canonical_digest(build_local_sync_state(self.store, s.cloud_primary_symbol))
-            if remote_rev != int(s.cloud_state_revision or 0):
+            if remote_rev != local_rev:
                 self.settings.cloud_state_revision = remote_rev
                 cfg_dirty = True
             if changed:
@@ -1720,11 +1874,18 @@ class FloaterApp(QObject):
             if data.get("events") and self._cloud_hub.isVisible():
                 self.refresh_cloud_hub(force=True)
 
+        should_push = False
+        if self._cloud_pending_push_after_poll:
+            self._cloud_pending_push_after_poll = False
+            should_push = True
+        if self._cloud_dirty:
+            should_push = True
         if not was_online:
             self._render()
-            # 刚上线若云端还没有同步记录，可尝试把本地账本状态与云端对齐一次
-            if remote_rev == 0:
-                self.schedule_cloud_push()
+            if remote_rev == 0 and (self.store.holdings or self.store.config.watchlist):
+                should_push = True
+        if should_push:
+            self.schedule_cloud_push()
 
     def schedule_cloud_push(self) -> None:
         if not self.live:
@@ -1732,6 +1893,7 @@ class FloaterApp(QObject):
         s = self.settings
         if not s.cloud_enabled or not s.cloud_url or not s.cloud_token:
             return
+        self._cloud_dirty = True
         self._cloud_push_timer.start()
 
     def _flush_cloud_push(self, force: bool = False) -> None:
@@ -1743,8 +1905,10 @@ class FloaterApp(QObject):
         local_st = build_local_sync_state(self.store, s.cloud_primary_symbol)
         dig = canonical_digest(local_st)
         if not force and dig == self._cloud_last_digest and int(s.cloud_state_revision or 0) > 0:
+            self._cloud_dirty = False
             return
         self._cloud_push_busy = True
+        self._cloud_dirty = False
         self._sig_cloud_push.emit(s.cloud_url, s.cloud_token, local_st, int(s.cloud_state_revision or 0), force)
 
     @Slot(bool, int, str, dict)
@@ -1758,9 +1922,12 @@ class FloaterApp(QObject):
             self.store.save_config()
             if self._cloud_hub is not None:
                 self._cloud_hub.set_connection_state(True, new_rev)
+            # 若推送期间本地又有新修改，立即补推一次
+            if self._cloud_dirty:
+                self._cloud_push_timer.start()
             return
         if status == 409 and isinstance(data.get("state"), dict):
-            # 云端更新版本领先，优先无损合并云端版本以免静默覆盖手机网页端修改
+            # 云端更新版本领先：同步云端最新持仓并刷新行情/账本界面
             remote = data["state"]
             changed, sync_msg = apply_remote_sync_state(self.store, remote)
             self.settings.cloud_state_revision = int(data.get("revision") or remote.get("revision") or 0)
@@ -1769,17 +1936,31 @@ class FloaterApp(QObject):
             if changed:
                 self._recompute()
                 self._render()
+                self.refresh_quotes(force=True)
+                if self._ledger is not None and self._ledger.isVisible() and hasattr(self._ledger, "refresh"):
+                    self._ledger.refresh()
                 self.toast("云端版本领先", sync_msg or "已自动合并云端最新持仓", 5000)
+            return
+        # 临时断网/5xx 失败保留脏标记，下次轮询上线自动重推；401 提示重新授权
+        if status == 401:
+            self._cloud_auth_failed = True
+            self.toast("云端同步失败", "认证已失效，请在「设置 → 云端」重新连接授权。", 6000)
+        else:
+            self._cloud_dirty = True
 
     def sync_cloud_now(self) -> None:
+        # 先 poll 拉取云端最新版本号，再在 _on_cloud_poll 完成后串联 push，彻底消除竞态 409
+        self._cloud_auth_failed = False
+        self._cloud_pending_push_after_poll = True
         self._poll_cloud()
-        self._flush_cloud_push(force=False)
         self.toast("云端协同", "已触发双向同步", 2500)
 
     def open_cloud_web(self) -> None:
-        url = str(self.settings.cloud_url or "https://server.yep.li").strip()
+        url = str(self.settings.cloud_url or "").strip()
         if url:
             QDesktopServices.openUrl(QUrl(url))
+        else:
+            self.toast("云端地址未配置", "请先在「设置 → 云端」填写服务地址。", 3500)
 
     def open_cloud_hub(self, tab: str = "events") -> None:
         from app.ui.cloud_hub import CloudHubDialog
@@ -1857,6 +2038,7 @@ class FloaterApp(QObject):
         if accepted and cfg is not None:
             self.store.replace_config(cfg)
             self.alerts.reset()
+            self._cloud_auth_failed = False
             if self.live and self.settings.auto_start != old_autostart:
                 ok, msg = set_windows_autostart(self.settings.auto_start)
                 if not ok:
@@ -1864,31 +2046,78 @@ class FloaterApp(QObject):
         self._apply_settings()  # 取消时也要调：把预览的主题、透明度撤回来
         self._recompute()
         self._render()
-        self.refresh_quotes(force=True)
-        self.refresh_market_vol()
-        if self.live:
-            self._schedule_poll()
-            self._schedule_cloud_poll()
-            self._poll_cloud()
-            self.schedule_cloud_push()
+        if accepted and cfg is not None:
+            self.refresh_quotes(force=True)
+            self.refresh_market_vol()
+            if self.live:
+                self._schedule_poll()
+                self._schedule_cloud_poll()
+                self._poll_cloud()
+                self.schedule_cloud_push()
 
     # ================================================================ 退出
 
-    def quit(self) -> None:
+    def cleanup(self) -> None:
+        """幂等资源清理（供 quit() 与 QApplication.aboutToQuit 共同调用，避免 QThread 析构崩溃）。"""
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+        orb_save_pending = False
+        try:
+            orb_save_pending = self._orb_save_timer.isActive()
+        except Exception:
+            orb_save_pending = False
+        for timer in (
+            self._render_timer,
+            self._expand_timer,
+            self._collapse_timer,
+            self._cloud_push_timer,
+            self._orb_save_timer,
+        ):
+            try:
+                timer.stop()
+            except Exception:
+                pass
+        if orb_save_pending:
+            try:
+                self.store.save_config()
+            except Exception:
+                pass
         if self.live:
-            self._poll_timer.stop()
-            self._intraday_timer.stop()
-            self._minute_timer.stop()
-            self._cloud_timer.stop()
-            self._cloud_push_timer.stop()
+            for attr in ("_poll_timer", "_intraday_timer", "_minute_timer", "_cloud_timer"):
+                t = getattr(self, attr, None)
+                if t is not None:
+                    try:
+                        t.stop()
+                    except Exception:
+                        pass
             if self._hotkey_mgr is not None:
                 self._hotkey_mgr.unregister()
+                try:
+                    self.app.removeNativeEventFilter(self._hotkey_mgr)
+                except Exception:
+                    pass
         self.toasts.close_all()
+        for win in (self._ledger, self._cloud_hub, self.full, self.quiet, self.orb):
+            if win is not None:
+                try:
+                    win.close()
+                except Exception:
+                    pass
         if self.tray is not None:
             self.tray.hide()
         if self.live:
-            self._thread.quit()
-            self._thread.wait(1500)
-            self._cloud_thread.quit()
-            self._cloud_thread.wait(1500)
+            for worker in (getattr(self, "_worker", None), getattr(self, "_cloud_worker", None)):
+                if worker is not None and hasattr(worker, "shutdown"):
+                    try:
+                        worker.shutdown()
+                    except Exception:
+                        pass
+            for th in (getattr(self, "_thread", None), getattr(self, "_cloud_thread", None)):
+                if th is not None and th.isRunning():
+                    th.quit()
+                    th.wait(1500)
+
+    def quit(self) -> None:
+        self.cleanup()
         self.app.quit()

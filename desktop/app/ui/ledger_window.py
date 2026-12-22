@@ -1191,8 +1191,11 @@ class LedgerWindow(CardDialog):
 
     def edit_entry(self, entry_id: str) -> None:
         dlg = EntryDialog(self.store, self.pal, entry_id, self)
-        if dlg.exec():
-            self._after_change(dlg.message)
+        try:
+            if dlg.exec():
+                self._after_change(dlg.message)
+        finally:
+            dlg.deleteLater()
 
     def delete_entry(self, entry_id: str) -> None:
         e = self.store.ledger.get(entry_id)
@@ -1200,8 +1203,11 @@ class LedgerWindow(CardDialog):
             self.refresh()
             return
         dlg = ConfirmDialog(self.pal, "删除这笔流水", "删掉以后，持仓和成本会按剩下的流水重新算。", "删除", True, self, entry=self._entry_card(e))
-        if not dlg.exec():
-            return
+        try:
+            if not dlg.exec():
+                return
+        finally:
+            dlg.deleteLater()
         try:
             self.store.delete_entry(entry_id)
         except (ValueError, OSError) as exc:
@@ -1214,8 +1220,11 @@ class LedgerWindow(CardDialog):
         if last is None:
             return
         dlg = ConfirmDialog(self.pal, "撤销最近一笔", "这是最近录入的一笔。撤销后，持仓和成本会自动重算。", "撤销", True, self, entry=self._entry_card(last))
-        if not dlg.exec():
-            return
+        try:
+            if not dlg.exec():
+                return
+        finally:
+            dlg.deleteLater()
         try:
             self.store.undo_last()
         except (ValueError, OSError) as exc:

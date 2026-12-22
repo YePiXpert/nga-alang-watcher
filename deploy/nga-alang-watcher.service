@@ -9,6 +9,7 @@ WorkingDirectory=/opt/nga-alang-watcher
 ExecStart=/usr/bin/python3 /opt/nga-alang-watcher/web_ui.py --config /opt/nga-alang-watcher/config.json
 Restart=always
 RestartSec=5
+TimeoutStopSec=15
 Environment=PYTHONUNBUFFERED=1
 
 [Install]

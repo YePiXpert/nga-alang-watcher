@@ -10,6 +10,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from core.storage import write_text_atomic
+
 BEIJING_TZ = timezone(timedelta(hours=8))
 
 VALID_CATEGORIES = ("sentinel", "volume", "alang", "crowd", "screener", "nightly", "system")
@@ -56,17 +58,18 @@ def infer_event_category(group: str = "", title: str = "", explicit: str = "") -
             "[低吸区]",
             "[高抛区]",
             "[止损破位]",
+            "[风控红线]",
             "[防跳水",
             "[放转缩]",
             "[异动",
             "[B反风向标]",
             "[指数预警]",
             "[风向标",
-            "55]",
             "m1555",
             "m6055",
             "15m55",
             "60m55",
+            "55线",
         )
     ):
         return "sentinel"
@@ -82,7 +85,7 @@ def infer_event_level(level: str = "", title: str = "") -> str:
     if lv == "timesensitive":
         return "urgent"
     t = str(title or "")
-    if any(k in t for k in ("[止损", "[防跳水", "[重点", "[高抛区]", "[低吸区]")):
+    if any(k in t for k in ("[止损", "[风控红线]", "[防跳水", "[重点", "[高抛区]", "[低吸区]")):
         return "important"
     return "normal"
 
@@ -138,14 +141,17 @@ class EventBus:
         self._events = loaded
         self._next_id = max_id + 1
 
-    def _rewrite_locked(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".jsonl.tmp")
-        text = "\n".join(json.dumps(e, ensure_ascii=False) for e in self._events)
+    @staticmethod
+    def _clone_event(ev: dict[str, Any]) -> dict[str, Any]:
+        out = dict(ev)
+        out["channels"] = list(ev.get("channels") or [])
+        return out
+
+    def _rewrite_events(self, events: list[dict[str, Any]]) -> None:
+        text = "\n".join(json.dumps(e, ensure_ascii=False) for e in events)
         if text:
             text += "\n"
-        tmp.write_text(text, encoding="utf-8")
-        tmp.replace(self.path)
+        write_text_atomic(self.path, text)
 
     def publish(
         self,
@@ -161,7 +167,7 @@ class EventBus:
         channels: Optional[list[str]] = None,
         ts: Optional[float] = None,
     ) -> dict[str, Any]:
-        """写入一条事件并持久化，超过阈值时自动裁剪保留最新 max_keep 条。"""
+        """写入一条事件并持久化（先落盘再更新内存，超过阈值时原子裁剪保留最新 max_keep 条）。"""
         now_ts = float(ts) if ts is not None else time.time()
         dt_bj = datetime.fromtimestamp(now_ts, BEIJING_TZ)
         cat = infer_event_category(group=group, title=title, explicit=category)
@@ -180,16 +186,19 @@ class EventBus:
                 url=str(url or "").strip()[:400],
                 channels=[str(c) for c in (channels or []) if str(c).strip()],
             ).to_dict()
-            self._next_id += 1
-            self._events.append(ev)
-            if len(self._events) >= self.trim_threshold:
-                self._events = self._events[-self.max_keep :]
-                self._rewrite_locked()
+            next_events = [*self._events, ev]
+            if len(next_events) >= self.trim_threshold:
+                trimmed = next_events[-self.max_keep :]
+                self._rewrite_events(trimmed)
+                self._events = trimmed
             else:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 with self.path.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(ev, ensure_ascii=False) + "\n")
-            return dict(ev)
+                    f.flush()
+                self._events.append(ev)
+            self._next_id += 1
+            return self._clone_event(ev)
 
     def latest_id(self) -> int:
         with self._lock:
@@ -201,17 +210,17 @@ class EventBus:
         limit: int = 50,
         categories: Optional[set[str]] = None,
     ) -> list[dict[str, Any]]:
-        """返回 id > since_id 的增量事件（按 id 升序）。"""
+        """返回 id > since_id 的增量事件（按 id 升序分页，从最早未读开始，不跳漏中间事件）。"""
         lim = max(1, min(200, int(limit or 50)))
         sid = max(0, int(since_id or 0))
         cats = {c.strip().lower() for c in categories if c and c.strip()} if categories else None
         with self._lock:
             out = [
-                dict(e)
+                self._clone_event(e)
                 for e in self._events
                 if int(e.get("id") or 0) > sid and (cats is None or str(e.get("category") or "").lower() in cats)
             ]
-        return out[-lim:]
+        return out[:lim]
 
     def recent(self, limit: int = 50, categories: Optional[set[str]] = None) -> list[dict[str, Any]]:
         """返回最近若干条事件（按时间倒序，最新在前）。"""
@@ -219,7 +228,7 @@ class EventBus:
         cats = {c.strip().lower() for c in categories if c and c.strip()} if categories else None
         with self._lock:
             items = [
-                dict(e)
+                self._clone_event(e)
                 for e in self._events
                 if (cats is None or str(e.get("category") or "").lower() in cats)
             ]

@@ -366,7 +366,16 @@ class Store:
 
     # ================================================================ 直接改持仓
 
-    def set_position(self, code: str, shares: float, cost: float, name: str = "", today_flag: bool = False, note: str = "") -> str:
+    def set_position(
+        self,
+        code: str,
+        shares: float,
+        cost: float,
+        name: str = "",
+        today_flag: bool = False,
+        note: str = "",
+        preserve_today_flows: bool = False,
+    ) -> str:
         """录入一只已有的持仓，或直接把持仓改成指定的股数和成本（不动现金）。"""
         if shares < 0:
             raise ValueError("股数不能为负数")
@@ -374,7 +383,17 @@ class Store:
         if existing is None and shares <= 0:
             raise ValueError("股数必须大于 0")
         kind = OPEN if existing is None else POS_SET
-        entry = Entry(kind=kind, code=code, name=name or self.state.names.get(code, ""), price=cost, shares=shares, today_flag=today_flag, note=note)
+        flows = {"preserve_today_flows": True} if (preserve_today_flows and kind == POS_SET) else None
+        entry = Entry(
+            kind=kind,
+            code=code,
+            name=name or self.state.names.get(code, ""),
+            price=cost,
+            shares=shares,
+            today_flag=today_flag,
+            flows=flows,
+            note=note,
+        )
         self._mutate(lambda: self.ledger.add(entry).id)
         if existing is None:
             return f"已录入 {fmt_shares(shares)} 股，成本 {cost:g}"
@@ -465,19 +484,26 @@ class Store:
     def export_ledger(self, dest: Path) -> int:
         return export_csv(self.ledger.entries, self.state, dest)
 
-    def export_backup(self, dest: Path) -> None:
-        """把设置、账本、每日快照打包成一个 JSON 备份文件。"""
+    def export_backup(self, dest: Path, *, include_secrets: bool = False) -> None:
+        """把设置、账本、每日快照打包成一个 JSON 备份文件（默认剥离明文 cloud_token，防桌面备份泄漏）。"""
         self.save_config()
         self.ledger.save()
         self.daily.save()
-        bundle = {"app": "StockFloater", "version": 4}
+        bundle: dict = {"app": "StockFloater", "version": 4}
         for key, path in (("portfolio", self.config_path), ("ledger", self.ledger.path), ("daily", self.daily.path)):
             bundle[key] = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-        Path(dest).write_text(json.dumps(bundle, ensure_ascii=False, indent=1), encoding="utf-8")
+        if not include_secrets and isinstance(bundle.get("portfolio"), dict):
+            settings_node = bundle["portfolio"].get("settings")
+            if isinstance(settings_node, dict) and settings_node.get("cloud_token"):
+                settings_node = dict(settings_node)
+                settings_node["cloud_token"] = ""
+                bundle["portfolio"] = dict(bundle["portfolio"], settings=settings_node)
+        paths.write_text_atomic(Path(dest), json.dumps(bundle, ensure_ascii=False, indent=1))
 
     def import_backup(self, src: Path) -> str:
-        """导入备份并整体替换当前数据（当前数据先另存一份）。返回说明文字；格式不对抛 ValueError。
-        既认 v4 的备份包，也认 v3 及以前导出的 portfolio.json。"""
+        """导入备份并原子替换当前数据（导入前先校验结构并生成带时间戳的自动备份）。"""
+        from datetime import datetime
+
         try:
             raw = json.loads(Path(src).read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
@@ -485,14 +511,28 @@ class Store:
         if not isinstance(raw, dict) or not ({"ledger", "portfolio"} <= set(raw) or "holdings" in raw or "settings" in raw):
             raise ValueError("这不是 StockFloater 的备份文件")
 
-        self.export_backup(self.dir / "导入前自动备份.json")
         if "ledger" in raw:
-            self.config_path.write_text(json.dumps(raw.get("portfolio") or {}, ensure_ascii=False, indent=1), encoding="utf-8")
-            self.ledger.path.write_text(json.dumps(raw.get("ledger") or {}, ensure_ascii=False, indent=1), encoding="utf-8")
-            self.daily.path.write_text(json.dumps(raw.get("daily") or {}, ensure_ascii=False, indent=1), encoding="utf-8")
+            port_obj = raw.get("portfolio") if raw.get("portfolio") is not None else {}
+            led_obj = raw.get("ledger") if raw.get("ledger") is not None else {}
+            day_obj = raw.get("daily") if raw.get("daily") is not None else {}
+            if not (isinstance(port_obj, dict) and isinstance(led_obj, dict) and isinstance(day_obj, dict)):
+                raise ValueError("备份文件内部结构损坏，已取消导入")
+            if "entries" in led_obj and not isinstance(led_obj.get("entries"), list):
+                raise ValueError("备份账本 entries 字段格式不正确，已取消导入")
+
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        latest_bak = self.dir / "导入前自动备份.json"
+        self.export_backup(latest_bak, include_secrets=False)
+        stamped_bak = self.dir / f"导入前自动备份_{stamp}.json"
+        if stamped_bak != latest_bak:
+            paths.write_text_atomic(stamped_bak, latest_bak.read_text(encoding="utf-8"))
+        if "ledger" in raw:
+            paths.write_text_atomic(self.config_path, json.dumps(port_obj, ensure_ascii=False, indent=1), mode=0o600)
+            paths.write_text_atomic(self.ledger.path, json.dumps(led_obj, ensure_ascii=False, indent=1))
+            paths.write_text_atomic(self.daily.path, json.dumps(day_obj, ensure_ascii=False, indent=1))
             kind = "备份"
         else:  # 旧版的 portfolio.json：按迁移流程转成期初流水
-            self.config_path.write_text(json.dumps(raw, ensure_ascii=False, indent=1), encoding="utf-8")
+            paths.write_text_atomic(self.config_path, json.dumps(raw, ensure_ascii=False, indent=1), mode=0o600)
             for path in (self.ledger.path, self.daily.path):
                 if path.exists():
                     path.unlink()

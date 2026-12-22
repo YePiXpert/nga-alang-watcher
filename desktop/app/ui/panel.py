@@ -1252,8 +1252,9 @@ class PanelWindow(QWidget):
                 content += WatchDivider.HEIGHT
             if self._detail_code:
                 content += self.detail.sizeHint().height()
-            room = avail.height() - 16 - fixed
-            self.scroll.setFixedHeight(int(max(ROW_H * 2, min(content, room))))
+            room = max(0.0, avail.height() - 16 - fixed)
+            min_scroll = min(float(ROW_H * 2), room)
+            self.scroll.setFixedHeight(int(max(min_scroll, min(content, room))))
             fixed += self.scroll.height()
         else:
             fixed += self.empty.sizeHint().height()

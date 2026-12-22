@@ -39,6 +39,7 @@ def main() -> int:
     errlog.install(paths.data_dir())
     try:
         floater = FloaterApp(app)
+        app.aboutToQuit.connect(floater.cleanup)
         floater.start()
         return app.exec()
     finally:

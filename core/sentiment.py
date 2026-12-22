@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import json
 from typing import Any
 from urllib import request as urllib_request
 
@@ -14,28 +15,66 @@ DEFAULT_UA = (
 )
 
 
-def _fetch_push2ex_pool(endpoint: str, date_yyyymmdd: str, timeout: float = 8.0) -> tuple[str, list[dict[str, Any]]]:
+def fetch_push2ex_pool(
+    endpoint: str,
+    date_yyyymmdd: str,
+    timeout: float = 8.0,
+    page_size: int = 200,
+    max_pages: int = 5,
+) -> tuple[str, list[dict[str, Any]]]:
+    """分页拉取东方财富 push2ex 股池（自动翻页避免极端行情 >200 只静默截断）。"""
     sort_param = "fund%3Aasc" if endpoint == "getTopicDTPool" else "fbt%3Aasc"
-    url = (
-        f"https://push2ex.eastmoney.com/{endpoint}"
-        f"?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt"
-        f"&Pageindex=0&pagesize=200&sort={sort_param}&date={date_yyyymmdd}"
-    )
-    req = urllib_request.Request(
-        url,
-        headers={
-            "User-Agent": DEFAULT_UA,
-            "Referer": "https://quote.eastmoney.com/ztb/detail",
-            "Connection": "close",
-        },
-        method="GET",
-    )
-    with urllib_request.urlopen(req, timeout=timeout) as resp:
-        payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-    data = payload.get("data") or {}
-    qdate = str(data.get("qdate") or date_yyyymmdd or "")
-    pool = data.get("pool") or []
-    return qdate, (pool if isinstance(pool, list) else [])
+    ps = max(20, min(200, int(page_size or 200)))
+    pages = max(1, min(10, int(max_pages or 5)))
+    qdate = ""
+    all_rows: list[dict[str, Any]] = []
+    seen_codes: set[str] = set()
+
+    for page_idx in range(pages):
+        url = (
+            f"https://push2ex.eastmoney.com/{endpoint}"
+            f"?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt"
+            f"&Pageindex={page_idx}&pagesize={ps}&sort={sort_param}&date={date_yyyymmdd}"
+        )
+        req = urllib_request.Request(
+            url,
+            headers={
+                "User-Agent": DEFAULT_UA,
+                "Referer": "https://quote.eastmoney.com/ztb/detail",
+                "Connection": "close",
+            },
+            method="GET",
+        )
+        with urllib_request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        data = payload.get("data") or {}
+        qd = str(data.get("qdate") or "")
+        if qd and not qdate:
+            qdate = qd
+        pool = data.get("pool") or []
+        if not isinstance(pool, list) or not pool:
+            break
+        for row in pool:
+            if not isinstance(row, dict):
+                continue
+            code = str(row.get("c") or "").strip()
+            if code and code in seen_codes:
+                continue
+            if code:
+                seen_codes.add(code)
+            all_rows.append(row)
+        try:
+            total_cnt = int(data.get("tc") or 0)
+        except (TypeError, ValueError):
+            total_cnt = 0
+        if len(pool) < ps or (total_cnt > 0 and len(all_rows) >= total_cnt):
+            break
+
+    return (qdate or date_yyyymmdd or ""), all_rows
+
+
+# 保持向后兼容别名
+_fetch_push2ex_pool = fetch_push2ex_pool
 
 
 def compute_sentiment_metrics(
@@ -43,12 +82,15 @@ def compute_sentiment_metrics(
     zt_pool: list[dict[str, Any]],
     zb_pool: list[dict[str, Any]],
     dt_pool: list[dict[str, Any]],
+    *,
+    partial: bool = False,
 ) -> dict[str, Any]:
-    """根据涨停/炸板/跌停池列表计算短线情绪温度（0..100）与连板高度。"""
+    """根据涨停/炸板/跌停池列表计算短线情绪温度（0..100）与连板高度（三池统一过滤 ST）。"""
     zt_non_st = [x for x in zt_pool if "ST" not in str(x.get("n") or "").upper()]
+    zb_non_st = [x for x in zb_pool if "ST" not in str(x.get("n") or "").upper()]
     dt_non_st = [x for x in dt_pool if "ST" not in str(x.get("n") or "").upper()]
     zt_count = len(zt_non_st)
-    zb_count = len(zb_pool)
+    zb_count = len(zb_non_st)
     dt_count = len(dt_non_st)
 
     denom = zt_count + zb_count
@@ -99,10 +141,12 @@ def compute_sentiment_metrics(
 
     fmt_date = f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:]}" if len(date_str) == 8 else date_str
     top_txt = f" 最高{max_boards}板" if max_boards > 0 else ""
-    summary = f"情绪{score_int}分({label}) | 涨停{zt_count} 跌停{dt_count} 炸板{zb_count}({zb_rate:.0f}%){top_txt}"
+    partial_tag = " [部分缺失]" if partial else ""
+    summary = f"情绪{score_int}分({label}) | 涨停{zt_count} 跌停{dt_count} 炸板{zb_count}({zb_rate:.0f}%){top_txt}{partial_tag}"
 
     return {
         "ok": True,
+        "partial": partial,
         "date": fmt_date,
         "zt_count": zt_count,
         "dt_count": dt_count,
@@ -116,35 +160,58 @@ def compute_sentiment_metrics(
     }
 
 
-def fetch_market_sentiment(date_yyyymmdd: str = "", timeout: float = 8.0) -> dict[str, Any]:
-    """拉取东财当日涨停/炸板/跌停池并计算短线情绪温度；任意子接口异常时优雅降级。"""
+def fetch_market_sentiment(
+    date_yyyymmdd: str = "",
+    timeout: float = 8.0,
+    prefetched_dt: tuple[str, list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """并发拉取东财当日涨停/炸板/跌停池并计算短线情绪温度；支持复用已抓跌停池，关键池缺失不伪造假分数。"""
     target = (date_yyyymmdd or "").strip().replace("-", "")
     if not target:
         target = datetime.now(BEIJING_TZ).strftime("%Y%m%d")
 
-    zt_pool: list[dict[str, Any]] = []
-    zb_pool: list[dict[str, Any]] = []
-    dt_pool: list[dict[str, Any]] = []
-    resolved_date = target
-    ok_cnt = 0
-
-    for ep, box in (("getTopicZTPool", zt_pool), ("getTopicZBPool", zb_pool), ("getTopicDTPool", dt_pool)):
+    def _run_ep(ep: str) -> tuple[bool, str, list[dict[str, Any]]]:
         try:
-            qd, rows = _fetch_push2ex_pool(ep, target, timeout=timeout)
-            if qd:
-                resolved_date = qd
-            box.extend(rows)
-            ok_cnt += 1
+            qd, rows = fetch_push2ex_pool(ep, target, timeout=timeout)
+            return True, qd, rows
         except Exception:
-            continue
+            return False, "", []
 
-    if ok_cnt == 0:
+    endpoints = ["getTopicZTPool", "getTopicZBPool"]
+    if prefetched_dt is None:
+        endpoints.append("getTopicDTPool")
+
+    results: dict[str, tuple[bool, str, list[dict[str, Any]]]] = {}
+    with ThreadPoolExecutor(max_workers=len(endpoints)) as pool_exec:
+        futs = {ep: pool_exec.submit(_run_ep, ep) for ep in endpoints}
+        for ep, fut in futs.items():
+            results[ep] = fut.result()
+
+    if prefetched_dt is not None:
+        results["getTopicDTPool"] = (True, str(prefetched_dt[0] or ""), list(prefetched_dt[1] or []))
+
+    zt_ok, zt_qd, zt_pool = results["getTopicZTPool"]
+    zb_ok, zb_qd, zb_pool = results["getTopicZBPool"]
+    dt_ok, dt_qd, dt_pool = results["getTopicDTPool"]
+
+    qdates = [d for d in (zt_qd, dt_qd, zb_qd) if d]
+    resolved_date = qdates[0] if qdates else target
+    date_mismatch = len(set(qdates)) > 1
+
+    # 涨停池或跌停池任一失败时不能伪造完整打分（避免崩溃日 dt=0 虚高或大涨日 zt=0 虚低）
+    if not (zt_ok and dt_ok):
+        fmt_date = (
+            f"{resolved_date[:4]}-{resolved_date[4:6]}-{resolved_date[6:]}"
+            if len(resolved_date) == 8
+            else resolved_date
+        )
         return {
             "ok": False,
-            "date": f"{target[:4]}-{target[4:6]}-{target[6:]}" if len(target) == 8 else target,
-            "zt_count": 0,
-            "dt_count": 0,
-            "zb_count": 0,
+            "partial": bool(zt_ok or zb_ok or dt_ok),
+            "date": fmt_date,
+            "zt_count": len([x for x in zt_pool if "ST" not in str(x.get("n") or "").upper()]) if zt_ok else 0,
+            "dt_count": len([x for x in dt_pool if "ST" not in str(x.get("n") or "").upper()]) if dt_ok else 0,
+            "zb_count": len([x for x in zb_pool if "ST" not in str(x.get("n") or "").upper()]) if zb_ok else 0,
             "zb_rate": 0.0,
             "max_boards": 0,
             "top_leaders": [],
@@ -153,4 +220,10 @@ def fetch_market_sentiment(date_yyyymmdd: str = "", timeout: float = 8.0) -> dic
             "summary": "情绪数据暂不可用",
         }
 
-    return compute_sentiment_metrics(resolved_date, zt_pool, zb_pool, dt_pool)
+    return compute_sentiment_metrics(
+        resolved_date,
+        zt_pool,
+        zb_pool if zb_ok else [],
+        dt_pool,
+        partial=(not zb_ok) or date_mismatch,
+    )

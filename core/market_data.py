@@ -9,10 +9,13 @@ import re
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+import time
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from urllib import request as urllib_request
 
 BEIJING_TZ = timezone(timedelta(hours=8))
+SLOT_LUNCH = 120
+SLOT_CLOSE = 241
 
 # 支持的大盘指数列表：(规范代码, 展示简称, 素色隐蔽代号)
 AVAILABLE_INDICES: List[Tuple[str, str, str]] = [
@@ -33,22 +36,37 @@ _DEFAULT_UA = (
 )
 
 
+class _HttpStatusError(RuntimeError):
+    """非 200 HTTP 状态码异常，不触发长连接断链重试。"""
+
+    def __init__(self, status: int) -> None:
+        super().__init__(f"HTTP {status}")
+        self.status = int(status)
+
+
 class _KeepAliveHostClient:
-    """线程安全的 HTTPS Keep-Alive 长连接客户端，大幅降低高频拉取握手耗时。"""
+    """线程隔离的 HTTPS Keep-Alive 长连接客户端：无全局锁争用、支持代理回退与超时同步。"""
 
     def __init__(self, host: str, referer: str) -> None:
         self._host = host
         self._referer = referer
-        self._lock = threading.Lock()
-        self._conn: Optional[http.client.HTTPSConnection] = None
+        self._local = threading.local()
 
     def _close_conn(self) -> None:
-        if self._conn is not None:
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
             try:
-                self._conn.close()
+                conn.close()
             except Exception:
                 pass
-            self._conn = None
+            self._local.conn = None
+
+    def _has_https_proxy(self) -> bool:
+        try:
+            proxies = urllib_request.getproxies()
+        except Exception:
+            return False
+        return bool(proxies.get("https") or proxies.get("all"))
 
     def get_bytes(self, path: str, timeout: float = 3.5) -> bytes:
         headers = {
@@ -56,25 +74,44 @@ class _KeepAliveHostClient:
             "Referer": self._referer,
             "Connection": "keep-alive",
         }
-        with self._lock:
-            last_exc: Optional[Exception] = None
-            for _ in range(2):
-                try:
-                    if self._conn is None:
-                        self._conn = http.client.HTTPSConnection(self._host, timeout=timeout)
-                    else:
-                        self._conn.timeout = timeout
-                    self._conn.request("GET", path, headers=headers)
-                    resp = self._conn.getresponse()
-                    data = resp.read()
-                    if resp.status != 200:
-                        raise http.client.HTTPException(f"HTTP {resp.status}")
-                    return data
-                except (http.client.HTTPException, OSError) as exc:
-                    last_exc = exc
-                    self._close_conn()
-            assert last_exc is not None
-            raise last_exc
+        if self._has_https_proxy():
+            req = urllib_request.Request(
+                f"https://{self._host}{path}",
+                headers={**headers, "Connection": "close"},
+                method="GET",
+            )
+            with urllib_request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            conn = getattr(self._local, "conn", None)
+            reused = conn is not None
+            try:
+                if conn is None:
+                    conn = http.client.HTTPSConnection(self._host, timeout=timeout)
+                    self._local.conn = conn
+                else:
+                    conn.timeout = timeout
+                    if conn.sock is not None:
+                        conn.sock.settimeout(timeout)
+                conn.request("GET", path, headers=headers)
+                resp = conn.getresponse()
+                data = resp.read()
+                if resp.status != 200:
+                    if resp.status >= 500:
+                        self._close_conn()
+                    raise _HttpStatusError(resp.status)
+                return data
+            except _HttpStatusError:
+                raise
+            except (http.client.HTTPException, OSError) as exc:
+                last_exc = exc
+                self._close_conn()
+                if not reused and attempt >= 1:
+                    break
+        assert last_exc is not None
+        raise last_exc
 
 
 _TENCENT_CLIENT = _KeepAliveHostClient("qt.gtimg.cn", "https://gu.qq.com/")
@@ -82,9 +119,13 @@ _SINA_CLIENT = _KeepAliveHostClient("hq.sinajs.cn", "https://finance.sina.com.cn
 # 彻底弃用易 501 的 web.ifzq.gtimg.cn，统一走 ifzq.gtimg.cn（主）+ proxy.finance.qq.com（备）
 _IFZQ_CLIENT = _KeepAliveHostClient("ifzq.gtimg.cn", "https://gu.qq.com/")
 _QQ_PROXY_CLIENT = _KeepAliveHostClient("proxy.finance.qq.com", "https://gu.qq.com/")
-_INTRADAY_CLIENT = _IFZQ_CLIENT
-_MKLINE_CLIENT = _IFZQ_CLIENT
 _SEARCH_CLIENT = _KeepAliveHostClient("smartbox.gtimg.cn", "https://gu.qq.com/")
+
+# 短周期负缓存：避免自选里有退市/无效代码时每 2 秒触发一次新浪兜底请求
+_MISSING_QUOTE_LOCK = threading.Lock()
+_MISSING_QUOTE_UNTIL: Dict[str, float] = {}
+_MISSING_QUOTE_TTL_SEC = 300.0
+_QUOTE_BATCH_SIZE = 50
 
 # 显式前缀匹配：sh600519 / 600519.SH / SH600519 等
 _PREFIX_CODE_RE = re.compile(r"^(sh|sz|bj)[._-]?(\d{6})$", re.IGNORECASE)
@@ -187,9 +228,15 @@ def _detect_precision(code: str, *raw_price_strs: str) -> int:
     return 2
 
 
+def _to_beijing_dt(now: Optional[datetime] = None) -> datetime:
+    if now is None:
+        return datetime.now(BEIJING_TZ)
+    return now.replace(tzinfo=BEIJING_TZ) if now.tzinfo is None else now.astimezone(BEIJING_TZ)
+
+
 def get_market_status(now: Optional[datetime] = None) -> Tuple[str, bool]:
     """返回当前 A 股市场界面状态文本及是否处于正式交易/竞价活跃期（精确到秒）。"""
-    dt = now.astimezone(BEIJING_TZ) if now else datetime.now(BEIJING_TZ)
+    dt = _to_beijing_dt(now)
     if dt.weekday() >= 5:
         return "休市", False
 
@@ -209,9 +256,18 @@ def get_market_status(now: Optional[datetime] = None) -> Tuple[str, bool]:
     return "已收盘", False
 
 
+def is_continuous_trading(now: Optional[datetime] = None) -> bool:
+    """是否处于 A 股连续竞价正式交易时段（不含 09:15-09:25 虚拟集合竞价与午休）。"""
+    dt = _to_beijing_dt(now)
+    if dt.weekday() >= 5:
+        return False
+    hms = dt.hour * 10000 + dt.minute * 100 + dt.second
+    return (93000 <= hms <= 113000) or (130000 <= hms <= 150000)
+
+
 def should_poll_quotes_fast(now: Optional[datetime] = None) -> bool:
     """后台是否应按高频刷新行情（含早盘集合竞价与收盘 30 秒补抓窗口）。"""
-    dt = now.astimezone(BEIJING_TZ) if now else datetime.now(BEIJING_TZ)
+    dt = _to_beijing_dt(now)
     if dt.weekday() >= 5:
         return False
 
@@ -221,7 +277,8 @@ def should_poll_quotes_fast(now: Optional[datetime] = None) -> bool:
 
 def _safe_float(val: str, default: float = 0.0) -> float:
     try:
-        return float(val)
+        v = float(val)
+        return v if math.isfinite(v) else default
     except (TypeError, ValueError):
         return default
 
@@ -233,6 +290,7 @@ def _parse_json_with_prefix(raw_bytes: bytes) -> dict[str, Any]:
         eq_idx = raw_text.find("=")
         if eq_idx != -1 and (brace_idx == -1 or eq_idx < brace_idx):
             raw_text = raw_text[eq_idx + 1 :].lstrip()
+    raw_text = raw_text.rstrip("; \t\r\n")
     data = json.loads(raw_text)
     return data if isinstance(data, dict) else {}
 
@@ -241,10 +299,12 @@ def _fetch_json_with_fallback(
     urls: Tuple[str, ...],
     timeout: float = 5.0,
     opener: Any = None,
+    validator: Optional[Callable[[dict[str, Any]], bool]] = None,
 ) -> dict[str, Any]:
-    """按顺序请求多个 JSON 接口（兼容前导 JS 变量），任一成功即返回。"""
+    """按顺序请求多个 JSON 接口（兼容前导 JS 变量），支持校验有效载荷后再短路返回。"""
     open_fn = opener or urllib_request.urlopen
     last_exc: Optional[Exception] = None
+    last_data: Optional[dict[str, Any]] = None
     for url in urls:
         req = urllib_request.Request(
             url,
@@ -257,175 +317,185 @@ def _fetch_json_with_fallback(
         )
         try:
             with open_fn(req, timeout=timeout) as resp:
-                return _parse_json_with_prefix(resp.read())
+                data = _parse_json_with_prefix(resp.read())
+            last_data = data
+            if validator is None or validator(data):
+                return data
         except Exception as exc:
             last_exc = exc
+    if last_data is not None:
+        return last_data
     if last_exc is not None:
         raise last_exc
     return {}
 
 
 def fetch_quotes_tencent(codes: List[str], timeout: float = 3.5) -> Dict[str, Quote]:
-    """通过腾讯财经接口批量拉取实时行情（Keep-Alive 复用连接）。"""
+    """通过腾讯财经接口批量拉取实时行情（分批 + Keep-Alive 复用连接）。"""
     if not codes:
         return {}
 
-    query = ",".join(codes)
-    raw_bytes = _TENCENT_CLIENT.get_bytes(f"/q={query}", timeout=timeout)
-
-    text = raw_bytes.decode("gbk", errors="replace")
     result: Dict[str, Quote] = {}
+    for start in range(0, len(codes), _QUOTE_BATCH_SIZE):
+        batch = codes[start : start + _QUOTE_BATCH_SIZE]
+        query = ",".join(batch)
+        raw_bytes = _TENCENT_CLIENT.get_bytes(f"/q={query}", timeout=timeout)
+        text = raw_bytes.decode("gb18030", errors="replace")
 
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or not line.startswith("v_") or '="' not in line:
-            continue
-        left, right = line.split('="', 1)
-        code = left[2:].lower()
-        payload = right.rstrip('";')
-        if not payload:
-            continue
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or not line.startswith("v_") or '="' not in line:
+                continue
+            left, right = line.split('="', 1)
+            code = left[2:].lower()
+            payload = right.rstrip('";')
+            if not payload:
+                continue
 
-        parts = payload.split("~")
-        if len(parts) < 35:
-            continue
+            parts = payload.split("~")
+            if len(parts) < 35:
+                continue
 
-        name = parts[1].strip()
-        raw_code = parts[2].strip() or code[2:]
-        price_str = parts[3].strip()
-        prev_close_str = parts[4].strip()
-        open_str = parts[5].strip()
+            name = parts[1].strip()
+            raw_code = parts[2].strip() or code[2:]
+            price_str = parts[3].strip()
+            prev_close_str = parts[4].strip()
+            open_str = parts[5].strip()
 
-        raw_price = _safe_float(price_str)
-        prev_close = _safe_float(prev_close_str)
-        open_price = _safe_float(open_str)
+            raw_price = _safe_float(price_str)
+            prev_close = _safe_float(prev_close_str)
+            open_price = _safe_float(open_str)
 
-        is_suspended = False
-        if raw_price <= 0 and prev_close > 0:
-            price = prev_close
-            is_suspended = True
-            change = 0.0
-            change_pct = 0.0
-        else:
-            price = raw_price
-            if prev_close > 0:
-                change = price - prev_close
-                change_pct = (change / prev_close) * 100.0
+            is_suspended = False
+            if raw_price <= 0 and prev_close > 0:
+                price = prev_close
+                is_suspended = True
+                change = 0.0
+                change_pct = 0.0
             else:
-                change = _safe_float(parts[31])
-                change_pct = _safe_float(parts[32])
+                price = raw_price
+                if prev_close > 0:
+                    change = price - prev_close
+                    change_pct = (change / prev_close) * 100.0
+                else:
+                    change = _safe_float(parts[31])
+                    change_pct = _safe_float(parts[32])
 
-        ts = parts[30].strip() if len(parts) > 30 else ""
-        if len(ts) == 14 and ts.isdigit():
-            updated_at = f"{ts[8:10]}:{ts[10:12]}:{ts[12:14]}"
-        else:
-            updated_at = datetime.now(BEIJING_TZ).strftime("%H:%M:%S")
+            ts = parts[30].strip() if len(parts) > 30 else ""
+            if len(ts) == 14 and ts.isdigit():
+                updated_at = f"{ts[8:10]}:{ts[10:12]}:{ts[12:14]}"
+            else:
+                updated_at = datetime.now(BEIJING_TZ).strftime("%H:%M:%S")
 
-        precision = _detect_precision(code, price_str, prev_close_str)
+            precision = _detect_precision(code, price_str, prev_close_str)
 
-        def _f(idx: int) -> float:
-            return max(0.0, _safe_float(parts[idx])) if len(parts) > idx else 0.0
+            def _f(idx: int) -> float:
+                return max(0.0, _safe_float(parts[idx])) if len(parts) > idx else 0.0
 
-        result[code] = Quote(
-            code=code,
-            raw_code=raw_code,
-            name=name,
-            price=price,
-            prev_close=prev_close,
-            open_price=open_price,
-            change=change,
-            change_pct=change_pct,
-            precision=precision,
-            updated_at=updated_at,
-            is_suspended=is_suspended,
-            source="tencent",
-            high=_f(33),
-            low=_f(34),
-            volume=_f(36),
-            amount=_f(37) * 10000.0,
-            turnover=_f(38),
-            volume_ratio=_f(49),
-            limit_up=_f(47),
-            limit_down=_f(48),
-            date=f"{ts[0:4]}-{ts[4:6]}-{ts[6:8]}" if len(ts) == 14 and ts.isdigit() else "",
-        )
+            result[code] = Quote(
+                code=code,
+                raw_code=raw_code,
+                name=name,
+                price=price,
+                prev_close=prev_close,
+                open_price=open_price,
+                change=change,
+                change_pct=change_pct,
+                precision=precision,
+                updated_at=updated_at,
+                is_suspended=is_suspended,
+                source="tencent",
+                high=_f(33),
+                low=_f(34),
+                volume=_f(36),
+                amount=_f(37) * 10000.0,
+                turnover=_f(38),
+                volume_ratio=_f(49),
+                limit_up=_f(47),
+                limit_down=_f(48),
+                date=f"{ts[0:4]}-{ts[4:6]}-{ts[6:8]}" if len(ts) == 14 and ts.isdigit() else "",
+            )
 
     return result
 
 
 def fetch_quotes_sina(codes: List[str], timeout: float = 3.5) -> Dict[str, Quote]:
-    """通过新浪财经接口批量拉取实时行情（Keep-Alive 备用源）。"""
+    """通过新浪财经接口批量拉取实时行情（分批 + Keep-Alive 备用源）。"""
     if not codes:
         return {}
 
-    query = ",".join(codes)
-    raw_bytes = _SINA_CLIENT.get_bytes(f"/list={query}", timeout=timeout)
-
-    text = raw_bytes.decode("gbk", errors="replace")
     result: Dict[str, Quote] = {}
+    for start in range(0, len(codes), _QUOTE_BATCH_SIZE):
+        batch = codes[start : start + _QUOTE_BATCH_SIZE]
+        query = ",".join(batch)
+        raw_bytes = _SINA_CLIENT.get_bytes(f"/list={query}", timeout=timeout)
+        text = raw_bytes.decode("gb18030", errors="replace")
 
-    for line in text.splitlines():
-        line = line.strip()
-        if not line.startswith("var hq_str_") or '="' not in line:
-            continue
-        left, right = line.split('="', 1)
-        code = left.replace("var hq_str_", "", 1).lower()
-        payload = right.rstrip('";')
-        if not payload:
-            continue
+        for line in text.splitlines():
+            line = line.strip()
+            if not line.startswith("var hq_str_") or '="' not in line:
+                continue
+            left, right = line.split('="', 1)
+            code = left.replace("var hq_str_", "", 1).lower()
+            payload = right.rstrip('";')
+            if not payload:
+                continue
 
-        parts = payload.split(",")
-        if len(parts) < 4:
-            continue
+            parts = payload.split(",")
+            if len(parts) < 4:
+                continue
 
-        name = parts[0].strip()
-        open_price = _safe_float(parts[1])
-        prev_close_str = parts[2].strip()
-        price_str = parts[3].strip()
+            name = parts[0].strip()
+            open_price = _safe_float(parts[1])
+            prev_close_str = parts[2].strip()
+            price_str = parts[3].strip()
 
-        prev_close = _safe_float(prev_close_str)
-        raw_price = _safe_float(price_str)
+            prev_close = _safe_float(prev_close_str)
+            raw_price = _safe_float(price_str)
 
-        is_suspended = False
-        if raw_price <= 0 and prev_close > 0:
-            price = prev_close
-            is_suspended = True
-            change = 0.0
-            change_pct = 0.0
-        else:
-            price = raw_price
-            if prev_close > 0:
-                change = price - prev_close
-                change_pct = (change / prev_close) * 100.0
-            else:
+            is_suspended = False
+            if raw_price <= 0 and prev_close > 0:
+                price = prev_close
+                is_suspended = True
                 change = 0.0
                 change_pct = 0.0
+            else:
+                price = raw_price
+                if prev_close > 0:
+                    change = price - prev_close
+                    change_pct = (change / prev_close) * 100.0
+                else:
+                    change = 0.0
+                    change_pct = 0.0
 
-        updated_at = (
-            parts[31].strip()
-            if len(parts) > 31 and parts[31].strip()
-            else datetime.now(BEIJING_TZ).strftime("%H:%M:%S")
-        )
-        precision = _detect_precision(code, price_str, prev_close_str)
-        result[code] = Quote(
-            code=code,
-            raw_code=code[2:],
-            name=name,
-            price=price,
-            prev_close=prev_close,
-            open_price=open_price,
-            change=change,
-            change_pct=change_pct,
-            precision=precision,
-            updated_at=updated_at,
-            is_suspended=is_suspended,
-            source="sina",
-            high=_safe_float(parts[4]) if len(parts) > 4 else 0.0,
-            low=_safe_float(parts[5]) if len(parts) > 5 else 0.0,
-            volume=_safe_float(parts[8]) / 100.0 if len(parts) > 8 else 0.0,
-            amount=_safe_float(parts[9]) if len(parts) > 9 else 0.0,
-            date=parts[30].strip() if len(parts) > 30 else "",
-        )
+            updated_at = (
+                parts[31].strip()
+                if len(parts) > 31 and parts[31].strip()
+                else datetime.now(BEIJING_TZ).strftime("%H:%M:%S")
+            )
+            precision = _detect_precision(code, price_str, prev_close_str)
+            raw_vol = _safe_float(parts[8]) if len(parts) > 8 else 0.0
+            # 新浪沪市指数成交量原字段即为手，其余证券为股（需除以 100）
+            vol_lots = raw_vol if (code.startswith("sh") and code in INDEX_LABEL_MAP) else (raw_vol / 100.0)
+            result[code] = Quote(
+                code=code,
+                raw_code=code[2:],
+                name=name,
+                price=price,
+                prev_close=prev_close,
+                open_price=open_price,
+                change=change,
+                change_pct=change_pct,
+                precision=precision,
+                updated_at=updated_at,
+                is_suspended=is_suspended,
+                source="sina",
+                high=_safe_float(parts[4]) if len(parts) > 4 else 0.0,
+                low=_safe_float(parts[5]) if len(parts) > 5 else 0.0,
+                volume=vol_lots,
+                amount=_safe_float(parts[9]) if len(parts) > 9 else 0.0,
+                date=parts[30].strip() if len(parts) > 30 else "",
+            )
 
     return result
 
@@ -726,9 +796,12 @@ def _fetch_day_query_with_fallback(code: str, timeout: float = 4.5) -> dict[str,
     path_main = f"/appstock/app/day/query?code={code}"
     path_bak = f"/ifzqgtimg/appstock/app/day/query?_var=&code={code}"
     try:
-        return _parse_json_with_prefix(_IFZQ_CLIENT.get_bytes(path_main, timeout=timeout))
+        payload = _parse_json_with_prefix(_IFZQ_CLIENT.get_bytes(path_main, timeout=timeout))
+        if parse_five_day_volume_payload(code, payload):
+            return payload
     except Exception:
-        return _parse_json_with_prefix(_QQ_PROXY_CLIENT.get_bytes(path_bak, timeout=timeout))
+        pass
+    return _parse_json_with_prefix(_QQ_PROXY_CLIENT.get_bytes(path_bak, timeout=timeout))
 
 
 def fetch_market_volume_baseline(timeout: float = 4.5) -> Optional[MarketVolumeBaseline]:
@@ -760,7 +833,7 @@ def compute_market_volume_trend(
     slot: int,
 ) -> Tuple[str, str, Optional[float]]:
     """计算两市实时量能拐点（缩量转放量 / 放量转缩量），优先用昨日同窗口成交额归一化。"""
-    if slot < 10 or slot >= 240 or not today_slots:
+    if slot < 10 or slot >= SLOT_CLOSE or not today_slots:
         return "", "", None
 
     keys = today_slots.keys()
@@ -825,11 +898,18 @@ def compute_stock_volume_trend(data: Optional[IntradayData]) -> VolumeTrend:
         return pt.amount if use_amount else pt.volume
 
     last_slot = items[-1][0]
-    if len(items) >= 16 and last_slot != 120 and last_slot < 240:
+    if len(items) >= 16 and last_slot != SLOT_LUNCH and last_slot < SLOT_CLOSE:
         prev5_avg = sum(_val(pt) for _sl, pt in items[-6:-1]) / 5.0
         if prev5_avg > 0 and _val(items[-1][1]) < prev5_avg * 0.60:
             items = items[:-1]
     if len(items) < 15:
+        return VolumeTrend()
+
+    win_slots = [sl for sl, _pt in items[-20:]]
+    # 跨越午休（11:30 -> 13:00）或存在长时间停顿缺口时不发量能拐点，避免 13:01 误报放量
+    if win_slots and win_slots[0] <= SLOT_LUNCH < win_slots[-1]:
+        return VolumeTrend()
+    if len(win_slots) >= 2 and (win_slots[-1] - win_slots[0]) > 35:
         return VolumeTrend()
 
     recent_pts = [pt for _sl, pt in items[-5:]]
@@ -879,8 +959,8 @@ def compute_market_volume_snapshot(
     ts = sh_quote.updated_at or sz_quote.updated_at or ""
     slot = hhmm_to_slot(ts)
     if slot is None:
-        slot = 241
-    is_closed = slot >= 240
+        slot = SLOT_CLOSE
+    is_closed = slot >= SLOT_CLOSE
     quote_date = sh_quote.date or sz_quote.date
 
     style_diff: Optional[float] = None
@@ -1073,11 +1153,17 @@ def compute_daily_technicals_from_rows(
             continue
 
     if live_price is not None and live_price > 0:
-        d_str = today_str.strip() or datetime.now(BEIJING_TZ).strftime("%Y-%m-%d")
-        if closes and closes[-1][0] == d_str:
-            closes[-1] = (d_str, float(live_price))
-        else:
-            closes.append((d_str, float(live_price)))
+        d_str = today_str.strip()
+        if not d_str:
+            now_bj = datetime.now(BEIJING_TZ)
+            # 周末或盘前未开盘时不把昨日收盘价重复追加成新交易日
+            if now_bj.weekday() < 5 and (now_bj.hour, now_bj.minute) >= (9, 25):
+                d_str = now_bj.strftime("%Y-%m-%d")
+        if d_str:
+            if closes and closes[-1][0] == d_str:
+                closes[-1] = (d_str, float(live_price))
+            elif not closes or d_str > closes[-1][0]:
+                closes.append((d_str, float(live_price)))
 
     vals = [c for _, c in closes if c > 0]
     out: dict[str, Any] = {
@@ -1182,24 +1268,32 @@ def fetch_minute_kline_rows(
         f"https://ifzq.gtimg.cn/appstock/app/kline/mkline?param={norm},{p},,{n}",
         f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/kline/mkline?_var=&param={norm},{p},,{n}",
     )
-    data = _fetch_json_with_fallback(urls, timeout=timeout, opener=opener)
+
+    def _has_rows(obj: dict[str, Any]) -> bool:
+        node = (obj.get("data") or {}).get(norm) or {}
+        rows = node.get(p) or []
+        return isinstance(rows, list) and len(rows) > 0
+
+    data = _fetch_json_with_fallback(urls, timeout=timeout, opener=opener, validator=_has_rows)
     node = (data.get("data") or {}).get(norm) or {}
     rows = node.get(p) or []
     return rows if isinstance(rows, list) else []
 
 
 def fetch_kline_minutes(code: str, period: str = "m15", count: int = 80, timeout: float = 4.0) -> List[MinBar]:
-    """抓最近 count 根分钟 MinBar 列表。"""
+    """抓最近 count 根分钟 MinBar 列表（ifzq 主源失败或空数据时直接降级到 proxy.finance.qq.com）。"""
     norm = normalize_a_share_code(code)
+    p = str(period).strip().lower() or "m15"
+    n = max(56, min(240, int(count)))
     try:
-        raw_bytes = _IFZQ_CLIENT.get_bytes(f"/appstock/app/kline/mkline?param={norm},{period},,{int(count)}", timeout=timeout)
-        bars = parse_mkline_payload(norm, period, _parse_json_with_prefix(raw_bytes))
+        raw_bytes = _IFZQ_CLIENT.get_bytes(f"/appstock/app/kline/mkline?param={norm},{p},,{n}", timeout=timeout)
+        bars = parse_mkline_payload(norm, p, _parse_json_with_prefix(raw_bytes))
         if bars:
             return bars
     except Exception:
         pass
-    rows = fetch_minute_kline_rows(norm, period=period, count=count, timeout=timeout)
-    return parse_mkline_payload(norm, period, {"data": {norm: {period: rows}}})
+    raw_bytes = _QQ_PROXY_CLIENT.get_bytes(f"/ifzqgtimg/appstock/app/kline/mkline?_var=&param={norm},{p},,{n}", timeout=timeout)
+    return parse_mkline_payload(norm, p, _parse_json_with_prefix(raw_bytes))
 
 
 def _parse_mkline_dt(ts: str) -> Optional[datetime]:
@@ -1227,9 +1321,17 @@ def compute_ma55_snapshot(
     closes = [b.close for b in valid]
     vols = [max(0.0, b.volume) for b in valid]
     cur_low = valid[-1].low
+    end_dt = _parse_mkline_dt(valid[-1].time_str)
+    cur_dt = _to_beijing_dt(now_bj) if now_bj is not None else None
     if live_price > 0:
-        closes[-1] = float(live_price)
-        cur_low = min(cur_low, float(live_price)) if cur_low > 0 else float(live_price)
+        lp = float(live_price)
+        # 若最后一根 K 线已收盘且当前时间明显晚于该根（如缓存未刷新或次日开盘首根未出），不篡改已收盘旧 K 线
+        if end_dt is not None and cur_dt is not None and cur_dt > end_dt + timedelta(seconds=30):
+            closes.append(lp)
+            cur_low = lp
+        else:
+            closes[-1] = lp
+            cur_low = min(cur_low, lp) if cur_low > 0 else lp
 
     cur_price = closes[-1]
     prev_close = closes[-2]
@@ -1242,10 +1344,6 @@ def compute_ma55_snapshot(
     vol_ratio: Optional[float] = None
     avg5 = (sum(vols[-6:-1]) / 5.0) if len(vols) >= 6 else 0.0
     if avg5 > 0:
-        end_dt = _parse_mkline_dt(valid[-1].time_str)
-        cur_dt = now_bj
-        if cur_dt is not None:
-            cur_dt = cur_dt.astimezone(BEIJING_TZ) if cur_dt.tzinfo else cur_dt.replace(tzinfo=BEIJING_TZ)
         if end_dt is not None and cur_dt is not None and end_dt.date() == cur_dt.date():
             bar_start = end_dt - timedelta(minutes=period_min)
             if bar_start <= cur_dt < end_dt:
@@ -1381,11 +1479,27 @@ def fetch_quotes(codes: Iterable[str], timeout: float = 3.5) -> Tuple[Dict[str, 
     except Exception as exc:
         errors.append(f"腾讯接口异常: {exc}")
 
-    missing = [c for c in unique_codes if c not in quotes]
+    now_mono = time.monotonic()
+    with _MISSING_QUOTE_LOCK:
+        # 若腾讯本次成功拿到报价则清除负缓存
+        for c in quotes:
+            _MISSING_QUOTE_UNTIL.pop(c, None)
+        missing = [c for c in unique_codes if c not in quotes and _MISSING_QUOTE_UNTIL.get(c, 0.0) <= now_mono]
     if missing:
         try:
             fallback = fetch_quotes_sina(missing, timeout=timeout)
             quotes.update(fallback)
+            # 仅在腾讯和新浪均正常响应且都查无此代码时记入短周期负缓存
+            if not errors:
+                still_missing = [c for c in missing if c not in fallback]
+                if still_missing:
+                    with _MISSING_QUOTE_LOCK:
+                        for c in still_missing:
+                            _MISSING_QUOTE_UNTIL[c] = now_mono + _MISSING_QUOTE_TTL_SEC
+                        if len(_MISSING_QUOTE_UNTIL) > 500:
+                            expired = [k for k, v in _MISSING_QUOTE_UNTIL.items() if v <= now_mono]
+                            for k in expired:
+                                _MISSING_QUOTE_UNTIL.pop(k, None)
         except Exception as exc:
             errors.append(f"新浪接口异常: {exc}")
 
