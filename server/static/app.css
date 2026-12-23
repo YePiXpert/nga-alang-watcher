@@ -673,6 +673,7 @@ input[aria-invalid="true"] {
   margin-bottom: 12px;
 }
 
+.head h1,
 .head h2 {
   margin: 0;
   font-size: 17px;
@@ -1457,6 +1458,249 @@ input[aria-invalid="true"] {
   background: var(--down);
 }
 
+/* 指数对比：宽屏是一张表，窄屏每个指数占两三行 */
+.idx-lead {
+  margin-bottom: 12px;
+  font-size: 16px;
+}
+
+.idx-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-bottom: 10px;
+}
+
+.idx-bar .seg {
+  background: var(--bg);
+}
+
+.idx-pick {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--t2);
+  font-size: 14px;
+}
+
+.idx-pick select {
+  min-height: var(--ctl);
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-s);
+  background: var(--bg);
+  color: var(--t1);
+  font-size: 16px;
+}
+
+.idx-row {
+  display: grid;
+  grid-template-columns: minmax(118px, 1fr) 80px 76px minmax(170px, 1.7fr) 66px 66px 72px 88px 46px 92px;
+  gap: 0 10px;
+  align-items: center;
+  min-height: 44px;
+  margin: 0 -10px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: 15px;
+  text-align: right;
+}
+
+#idxRows .idx-row:last-child {
+  border-bottom: 0;
+}
+
+.idx-row b {
+  font-weight: 600;
+}
+
+.idx-row.is-base {
+  border-radius: var(--r-s);
+  background: var(--raised);
+}
+
+.idx-head {
+  min-height: 0;
+  padding-block: 0 6px;
+  color: var(--t3);
+  font-size: 13px;
+}
+
+.idx-head > :first-child,
+.idx-name {
+  text-align: left;
+}
+
+.idx-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+}
+
+.idx-row.is-base .tag {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.idx-price {
+  border-radius: 4px;
+}
+
+.idx-gap {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 52px;
+  gap: 10px;
+  align-items: center;
+}
+
+.idx-row.is-base .q-bar {
+  visibility: hidden;
+}
+
+.idx-more {
+  display: contents;
+}
+
+.idx-more em,
+.idx-gap em {
+  display: none;
+}
+
+.idx-more b {
+  font-weight: 400;
+}
+
+.idx + .fold {
+  margin-top: 8px;
+}
+
+/* 指数基金异动 */
+[data-view="indices"] .panel + .panel {
+  margin-top: 20px;
+}
+
+.burst-lead {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: var(--r-s);
+  background: var(--warn-soft);
+  font-size: 15px;
+}
+
+.burst-lead b:first-child {
+  margin-right: 8px;
+}
+
+.bursts {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bursts li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 104px 112px 210px 116px 104px;
+  gap: 0 16px;
+  align-items: center;
+  min-height: 44px;
+  padding: 6px 0;
+  color: var(--t2);
+  font-size: 15px;
+}
+
+.bursts li + li {
+  border-top: 1px solid var(--line);
+}
+
+.bursts b {
+  font-weight: 600;
+}
+
+.bursts b:not(.up, .down) {
+  color: var(--t1);
+}
+
+.bursts em {
+  margin-right: 6px;
+  color: var(--t3);
+  font-size: 13px;
+  font-style: normal;
+}
+
+.burst-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+}
+
+.burst-more {
+  display: contents;
+}
+
+.burst-times,
+.burst-amount,
+.burst-move {
+  text-align: right;
+}
+
+.burst-side {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  white-space: nowrap;
+}
+
+.share {
+  height: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--raised-hover);
+}
+
+.share i {
+  display: block;
+  width: var(--w, 0%);
+  height: 100%;
+  background: var(--t2);
+}
+
+.bursts + .fold {
+  margin-top: 6px;
+}
+
+.burst-push {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 52px;
+  border-top: 1px solid var(--line);
+  font-size: 15px;
+}
+
+.burst-push label {
+  padding: 10px 0;
+  cursor: pointer;
+}
+
+.fold .chips {
+  padding-bottom: 14px;
+}
+
+.tick-up {
+  animation: tick-up 0.9s ease-out;
+}
+
+.tick-down {
+  animation: tick-down 0.9s ease-out;
+}
+
 .kv {
   display: grid;
   grid-template-columns: 6em minmax(0, 1fr);
@@ -2202,6 +2446,62 @@ input[aria-invalid="true"] {
   }
 }
 
+@media (max-width: 1039px) {
+  .idx-row {
+    grid-template-columns: minmax(96px, 1fr) 80px 76px minmax(150px, 1.4fr);
+    gap: 4px 12px;
+    padding-block: 9px;
+  }
+
+  .idx-head .idx-more,
+  .idx-head > :last-child,
+  .idx-set {
+    display: none;
+  }
+
+  .idx-more {
+    display: flex;
+    flex-wrap: wrap;
+    grid-column: 1 / -1;
+    gap: 2px 14px;
+    color: var(--t3);
+    font-size: 13px;
+    text-align: left;
+  }
+
+  .idx-more em {
+    display: inline;
+    margin-right: 4px;
+    font-style: normal;
+  }
+
+  .bursts li {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 3px 12px;
+    padding: 9px 0;
+  }
+
+  .burst-amount {
+    grid-row: 1;
+    grid-column: 2;
+  }
+
+  .burst-more {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 12px;
+    font-size: 14px;
+  }
+
+  .burst-side {
+    display: block;
+  }
+
+  .share {
+    display: none;
+  }
+}
+
 @media (max-width: 960px) {
   .cols {
     grid-template-columns: minmax(0, 1fr);
@@ -2460,6 +2760,47 @@ input[aria-invalid="true"] {
     gap: 8px;
   }
 
+  .idx-row {
+    grid-template-columns: minmax(0, 1fr) 76px 72px;
+    row-gap: 2px;
+    padding-block: 7px;
+  }
+
+  .idx-gap {
+    grid-column: 1 / -1;
+    grid-template-columns: auto minmax(0, 1fr) 72px;
+  }
+
+  .idx-gap em {
+    display: block;
+    color: var(--t3);
+    font-size: 13px;
+    font-style: normal;
+  }
+
+  .idx-more {
+    column-gap: 10px;
+  }
+
+  .burst-more {
+    column-gap: 10px;
+    font-size: 13px;
+  }
+
+  .bursts em {
+    display: none;
+  }
+
+  .burst-push {
+    justify-content: space-between;
+  }
+
+  .idx-head #idxGapHead,
+  .idx-row.is-base .idx-gap,
+  .idx-more > :nth-child(4) {
+    display: none;
+  }
+
   .sig-body {
     padding-left: 0;
   }
@@ -2589,6 +2930,18 @@ input[aria-invalid="true"] {
 @keyframes spin {
   to {
     rotate: 360deg;
+  }
+}
+
+@keyframes tick-up {
+  from {
+    background: color-mix(in srgb, var(--up) 32%, transparent);
+  }
+}
+
+@keyframes tick-down {
+  from {
+    background: color-mix(in srgb, var(--down) 32%, transparent);
   }
 }
 

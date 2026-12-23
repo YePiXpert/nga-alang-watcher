@@ -18,6 +18,7 @@
   <script defer src="{{static:js/core.js}}"></script>
   <script defer src="{{static:js/posts.js}}"></script>
   <script defer src="{{static:js/market.js}}"></script>
+  <script defer src="{{static:js/indices.js}}"></script>
   <script defer src="{{static:js/crowd.js}}"></script>
   <script defer src="{{static:js/settings.js}}"></script>
   <script defer src="{{static:js/main.js}}"></script>
@@ -46,6 +47,7 @@
         <nav class="nav" aria-label="主导航">
           <a href="#/posts" data-nav="posts"><svg class="icon" data-icon="posts" aria-hidden="true"></svg>发言<i class="badge" id="postsBadge" hidden><span class="sr-only">有新发言</span></i></a>
           <a href="#/market" data-nav="market"><svg class="icon" data-icon="market" aria-hidden="true"></svg>盘面</a>
+          <a href="#/indices" data-nav="indices"><svg class="icon" data-icon="indices" aria-hidden="true"></svg>指数</a>
           <a href="#/crowd" data-nav="crowd"><svg class="icon" data-icon="crowd" aria-hidden="true"></svg>全楼</a>
           <a href="#/settings" data-nav="settings"><svg class="icon" data-icon="settings" aria-hidden="true"></svg>设置</a>
         </nav>
@@ -147,6 +149,41 @@
             <p id="docMeta" class="note"></p>
             <div id="docBody"></div>
           </section>
+        </div>
+      </section>
+
+      <section data-view="indices" aria-labelledby="hIndices" hidden>
+        <div class="panel">
+          <div class="head"><h1 id="hIndices">指数实时对比</h1><span id="idxNote" class="note"></span></div>
+          <p id="idxLead" class="idx-lead"></p>
+          <p id="burstLead" class="burst-lead" hidden></p>
+          <div class="idx-bar">
+            <label class="idx-pick">基准<select id="idxBase"></select></label>
+            <div class="seg" id="idxSort" role="group" aria-label="排列顺序">
+              <button type="button" data-value="list" aria-pressed="true">原顺序</button>
+              <button type="button" data-value="strength" aria-pressed="false">按强弱</button>
+            </div>
+          </div>
+          <div class="idx" role="table" aria-labelledby="hIndices">
+            <div class="idx-row idx-head" role="row">
+              <span role="columnheader">指数</span>
+              <span role="columnheader">点位</span>
+              <span role="columnheader">今日</span>
+              <span role="columnheader" id="idxGapHead">比基准</span>
+              <span class="idx-more" role="presentation"><span role="columnheader">5日</span><span role="columnheader">20日</span><span role="columnheader">今年</span><span role="columnheader">成交额</span><span role="columnheader">量比</span></span>
+              <span role="columnheader"><span class="sr-only">操作</span></span>
+            </div>
+            <div id="idxRows" role="rowgroup"></div>
+          </div>
+          <details class="fold"><summary>选指数<svg class="icon icon-s" data-icon="down" aria-hidden="true"></svg></summary><div id="idxPool" class="chips"></div></details>
+          <p class="note">「比基准」是今日涨跌幅减去基准的涨跌幅，单位是百分点。中证2000 取自中证指数公司官网，约 15 秒一跳，其余约 3 秒。</p>
+        </div>
+        <div class="panel">
+          <div class="head"><h2 id="hBursts">指数基金异动</h2><span id="burstNote" class="note"></span></div>
+          <ul id="burstRows" class="bursts" aria-labelledby="hBursts"></ul>
+          <details class="fold" id="burstFold" hidden><summary><span id="burstMore"></span><svg class="icon icon-s" data-icon="down" aria-hidden="true"></svg></summary><ul id="burstOld" class="bursts"></ul></details>
+          <div class="burst-push"><label for="burstPush">一段满 10 亿就推送到手机</label><input id="burstPush" class="switch" type="checkbox" role="switch"></div>
+          <p class="note">一分钟的成交达到平时同一时段的 10 倍、且不少于 5000 万，算突然放量；一段合计满 2 亿才列出来。主动买占六成以上标「爆买」，四成以下标「爆卖」。这几个数是本页自定的。买卖方向由行情推断，看不出是谁在买。</p>
         </div>
       </section>
 

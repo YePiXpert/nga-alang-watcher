@@ -158,6 +158,11 @@ class Quote:
     limit_up: float = 0.0  # 涨停价（指数为 0）
     limit_down: float = 0.0  # 跌停价
     date: str = ""  # 行情日期 YYYY-MM-DD
+    chg_5d: Optional[float] = None  # 近 5 日涨跌幅（%），备用源不提供
+    chg_20d: Optional[float] = None  # 近 20 日
+    chg_ytd: Optional[float] = None  # 今年以来
+    buy_lots: Optional[float] = None  # 外盘：主动买成交量（手），备用源不提供
+    sell_lots: Optional[float] = None  # 内盘：主动卖成交量（手）
 
 
 def normalize_a_share_code(raw: str) -> str:
@@ -392,6 +397,9 @@ def fetch_quotes_tencent(codes: List[str], timeout: float = 3.5) -> Dict[str, Qu
             def _f(idx: int) -> float:
                 return max(0.0, _safe_float(parts[idx])) if len(parts) > idx else 0.0
 
+            def _pct(idx: int) -> Optional[float]:
+                return _safe_float(parts[idx]) if len(parts) > idx and parts[idx].strip() else None
+
             result[code] = Quote(
                 code=code,
                 raw_code=raw_code,
@@ -414,6 +422,11 @@ def fetch_quotes_tencent(codes: List[str], timeout: float = 3.5) -> Dict[str, Qu
                 limit_up=_f(47),
                 limit_down=_f(48),
                 date=f"{ts[0:4]}-{ts[4:6]}-{ts[6:8]}" if len(ts) == 14 and ts.isdigit() else "",
+                chg_5d=_pct(63),
+                chg_20d=_pct(70),
+                chg_ytd=_pct(62),
+                buy_lots=_pct(7),
+                sell_lots=_pct(8),
             )
 
     return result

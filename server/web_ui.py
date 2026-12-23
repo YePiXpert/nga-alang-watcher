@@ -37,8 +37,8 @@ from typing import Any
 from urllib import parse as urllib_parse
 import zlib
 
-from core import ai_text, event_bus, market_view, sync_schema
-from server import security as server_security, web_static
+from core import ai_text, event_bus, market_data, market_view, sync_schema
+from server import etf_burst, index_compare, security as server_security, web_static
 import watcher
 import sentinel
 import screener
@@ -149,6 +149,8 @@ class MonitorManager:
         self.sentinel_snapshot: dict[str, Any] = sentinel.load_sentinel_snapshot(self.sentinel_snapshot_path)
         self.latest_nightly_review: dict[str, Any] = sentinel.load_nightly_review(self.nightly_review_path)
         self.latest_screen: dict[str, Any] = screener.load_latest_screen(self.screener_path)
+        self.index_board = index_compare.IndexBoard(self.logger)
+        self.burst_watch = etf_burst.BurstWatch(self.logger)
         self.event_bus = event_bus.EventBus(self.logs_dir / "events.jsonl")
         self._event_sink = self._on_watcher_event
         watcher.set_event_sink(self._event_sink)
@@ -161,6 +163,7 @@ class MonitorManager:
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._burst_stop = threading.Event()
         self._bg_jobs = ThreadPoolExecutor(max_workers=2, thread_name_prefix="nga-bg")
         self._nightly_future: Future[Any] | None = None
         self._screener_future: Future[Any] | None = None
@@ -695,6 +698,10 @@ class MonitorManager:
             self.status_mode = "trading"
             self._thread = threading.Thread(target=self._loop, daemon=True, name="nga-main-loop")
             self._thread.start()
+            # 每次启动换一个停止信号：上一个线程就算还没退干净，也不会和新的一起跑下去
+            self._burst_stop.set()
+            self._burst_stop = threading.Event()
+            threading.Thread(target=self._burst_loop, args=(self._burst_stop,), daemon=True, name="etf-burst-alert").start()
             return True, "高频监控已启动"
 
     def stop(self) -> tuple[bool, str]:
@@ -702,6 +709,7 @@ class MonitorManager:
         with self._lock:
             self.is_running = False
             self._stop_event.set()
+            self._burst_stop.set()
             self._wake_event.set()
             self.next_check_ts = 0.0
             self.status_text = "已停止"
@@ -965,6 +973,64 @@ class MonitorManager:
                 "screener": dict(self.latest_screen),
                 "screener_config": self.get_screener_config(),
             }
+
+    def get_index_board(self) -> dict[str, Any]:
+        """指数实时对比；取行情时不占全局锁，慢了也不拖累监控。"""
+        with self._lock:
+            conf = index_compare.clean_config(self.cfg.get("index_compare"))
+        return self._index_payload(conf)
+
+    def _index_payload(self, conf: dict[str, Any]) -> dict[str, Any]:
+        self.burst_watch.kick()
+        with self._lock:
+            push = etf_burst.push_on(self.cfg)
+        return {**self.index_board.payload(conf), "bursts": {**self.burst_watch.payload(), "push": push}}
+
+    def update_index_board(self, payload: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+        codes = payload.get("codes")
+        if codes is not None and not (isinstance(codes, list) and any(c in codes for c in index_compare.NAMES)):
+            return False, "至少留一个指数。", {}
+        change = {k: payload[k] for k in ("codes", "base") if payload.get(k)}
+        with self._lock:
+            conf = index_compare.clean_config({**index_compare.clean_config(self.cfg.get("index_compare")), **change})
+            self.cfg["index_compare"] = conf
+            if isinstance(payload.get("burst_push"), bool):
+                self.cfg["etf_burst"] = {"push": payload["burst_push"]}
+            watcher.save_config(self.config_path, self.cfg)
+        return True, "", self._index_payload(conf)
+
+    def _burst_loop(self, stop: threading.Event) -> None:
+        """盘中盯着指数基金；和发言监控分开跑，互不拖累。"""
+        wait = etf_burst.POLL_SEC
+        while not stop.wait(wait):
+            try:
+                self._check_bursts()
+                wait = etf_burst.POLL_SEC
+            except Exception as exc:
+                self.logger.warning("基金异动提醒异常（不影响其他监控）：%s", exc)
+                wait = 60.0
+
+    def _check_bursts(self, now: datetime | None = None) -> None:
+        """有基金放量满 10 亿就推送；先记下再推，宁可漏一条也不重复响。"""
+        now = now or datetime.now(watcher.BEIJING_TZ)
+        with self._lock:
+            push = etf_burst.push_on(self.cfg)
+        if not push or not market_data.is_continuous_trading(now):
+            return
+        self.burst_watch.update(now)
+        board = self.burst_watch.payload(now)
+        with self._lock:
+            due, sent = etf_burst.alerts_due(board, self.state.get("etf_burst"))
+            if not due:
+                return
+            self.state["etf_burst"] = sent
+            watcher.save_state(self.state_path, self.state)
+            notify_cfg = dict(self.cfg.get("notify") or {})
+        for row in due:
+            title, body, url = etf_burst.alert_text(row)
+            # 桌面端按「量能」弹窗，标题里的方括号会显示成类型
+            channels = watcher.send_notifications(title, body, url, notify_cfg, self.logger, group="NGA-ETF", category="volume", symbol=row["code"])
+            self.logger.info("基金异动已推送至：%s | %s", ", ".join(channels) or "无渠道", title)
 
     def get_revs(self) -> dict[str, str]:
         """各数据块的内容指纹：前端只在指纹变化时才拉取对应的大包。"""
@@ -1792,6 +1858,11 @@ class _HardenedThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 32
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # 手机切走页面时连接会断在半路，不算错误，不往日志里写一大段
+        if not isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError)):
+            super().handle_error(request, client_address)
+
 
 def make_handler(manager: MonitorManager) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
@@ -2007,6 +2078,10 @@ def make_handler(manager: MonitorManager) -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, body, compress=name != "config")
                 return
 
+            if path == "/api/index-compare":
+                self._send_json(200, {"ok": True, "board": manager.get_index_board()}, compress=True)
+                return
+
             if path == "/api/logs":
                 self._send_json(200, {"ok": True, "logs": manager.log_buffer.snapshot()}, compress=True)
                 return
@@ -2163,6 +2238,11 @@ def make_handler(manager: MonitorManager) -> type[BaseHTTPRequestHandler]:
             if path == "/api/crowd/ai-summary":
                 ok, msg, crowd = manager.run_ai_crowd_summary(push=bool(body.get("push", False)))
                 self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "crowd": crowd}, compress=True)
+                return
+
+            if path == "/api/index-compare":
+                ok, msg, board = manager.update_index_board(body)
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "board": board}, compress=True)
                 return
 
             if path == "/api/sentinel/refresh":
