@@ -323,15 +323,16 @@
     h(
       'dl',
       { class: 'checks' },
-      rows.map(([k, v, miss]) => h('div', { class: miss ? 'is-miss' : '' }, h('dt', null, k), h('dd', null, miss && h('span', { class: 'tag tag-warn' }, '没对上'), v)))
+      rows.map(([k, v, tag]) => h('div', null, h('dt', null, k), h('dd', null, tag && h('span', { class: 'tag tag-warn' }, tag), v)))
     );
 
   const foldList = (title, body) => h('details', { class: 'fold' }, h('summary', null, title, icon('down')), body);
 
-  function candList(title, items) {
+  function candList(title, items, note) {
     if (!items.length) return null;
     return [
       h('h3', { class: 'cands-title' }, `${title} ${items.length} 只`),
+      note && h('p', { class: 'note' }, note),
       h(
         'ul',
         { class: 'cands' },
@@ -342,7 +343,7 @@
             h('h4', null, c.name, h('span', { class: 'num muted' }, c.short_code), c.days && h('span', { class: 'tag' }, `等第${c.days === 1 ? '二' : '三'}天开板`)),
             h('p', { class: 'num lead' }, `收盘 ${fixed(c.close)}，次日跌停价 ${fixed(c.next_dt_price)}`),
             pairList([
-              ...listOf(c.checks).map((k) => [k.label, k.text, k.ok === false]),
+              ...listOf(c.checks).map((k, i) => [`${i + 1} ${k.label}`, k.text, k.ok === null && '你来定']),
               ['参考', [`换手 ${fixed(c.turnover)}%`, c.kind].filter(Boolean).join('，')],
               ...(c.lhb_brief ? [['龙虎榜', c.lhb_brief]] : []),
             ])
@@ -354,10 +355,11 @@
 
   function screenerDoc(r) {
     const full = listOf(r.candidates);
-    const near = listOf(r.near_misses);
+    const ask = listOf(r.to_judge);
     const others = listOf(r.others);
-    const unread = others.filter((c) => c.shrunk === null).map((c) => c.name);
+    const unread = others.filter((c) => c.unread).map((c) => c.name);
     const playbook = (r.playbook || []).filter(Array.isArray);
+    const original = r.original || [];
     const env = pick(r.sentiment);
     const out = Object.entries(pick(r.rejected)).sort((a, b) => b[1] - a[1]);
     return [
@@ -365,14 +367,15 @@
         'p',
         null,
         `跌停池 ${r.pool_total || 0} 只，`,
-        full.length + near.length ? `四条都对上 ${full.length} 只，差一条 ${near.length} 只。剩下的你自己筛。` : `没有四条全对上的，也没有只差一条的${unread.length ? '' : '，次日不用盯'}。`
+        `${full.length ? `符合 ${full.length} 只` : '没有符合的'}${ask.length ? `，要你定 ${ask.length} 只` : ''}。`,
+        full.length + ask.length + unread.length === 0 && '次日不用盯。'
       ),
       unread.length > 0 && h('p', { class: 'flag' }, `日K没取到，没核对，自己看一眼：${unread.join('、')}`),
       r.partial_day && h('p', { class: 'flag' }, '还没收盘，今天的量没走完，缩量看着会比实际好，收盘后再看一遍。'),
       env.summary && h('p', { class: 'muted' }, env.summary),
-      candList('四条都对上', full),
-      candList('差一条', near),
-      full.length + near.length > 0 && playbook.length > 0 && [h('h3', { class: 'cands-title' }, '怎么做，他的原话'), pairList(playbook)],
+      candList('符合', full),
+      candList('你来定', ask, '标出来的那条程序判不了，你看过再决定。其余几条都对上了。'),
+      full.length + ask.length > 0 && playbook.length > 0 && [h('h3', { class: 'cands-title' }, '怎么做，他的原话'), pairList(playbook)],
       h(
         'div',
         { class: 'folds' },
@@ -381,7 +384,8 @@
             `没列出来的 ${others.length} 只，各差在哪`,
             h('ul', { class: 'whynot' }, others.map((c) => h('li', null, h('b', null, c.name), h('span', { class: 'num muted' }, c.short_code), h('span', { class: 'num' }, c.gap))))
           ),
-        (r.basis || []).length > 0 && foldList('这些条件从哪来', r.basis.map((t) => h('p', null, t)))
+        original.length > 0 && foldList('阿狼的原文', original.map((t, i) => h('p', null, `${i + 1}　${t}`))),
+        (r.basis || []).length > 0 && foldList('程序怎么判的', r.basis.map((t) => h('p', null, t)))
       ),
       out.length > 0 && h('div', { class: 'tally' }, out.map(([k, n]) => h('span', null, `${k} `, h('span', { class: 'num' }, `${n} 只`)))),
       h('p', { class: 'note' }, '边缘打野模块，不计入主仓权限。只做机械核对，不构成投资建议。'),

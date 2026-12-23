@@ -190,8 +190,8 @@ class TestHtml(unittest.TestCase):
             hub_html.crowd_page([post], {"hot_topics": [{"topic": e, "count": e}]}, {"content": e, "generated_at": e}, TODAY),
             hub_html.events_page([{"title": e, "body": e, "ai_brief": e, "time_str": e, "category": "system"}], TODAY),
             hub_html.screener_page({
-                "generated_at": "x", "candidates": [cand], "near_misses": [cand], "others": [{"name": e, "gap": e}], "rejected": {e: 1},
-                "sentiment": {"summary": e}, "playbook": [[e, e], e], "basis": [e],
+                "generated_at": "x", "candidates": [cand], "to_judge": [cand], "others": [{"name": e, "gap": e}, {"name": e, "unread": True}], "rejected": {e: 1},
+                "sentiment": {"summary": e}, "playbook": [[e, e], e], "original": [e], "basis": [e],
             }),
             hub_html.nightly_page({"content": f"【{e}】\n{e}\n• {e}：{e}"}),
             hub_html.ask_page([{"q": e, "a": e, "model": e}, {"q": e, "error": e}, {"q": e}]),
@@ -228,28 +228,30 @@ class TestHtml(unittest.TestCase):
         self.assertIn("收起", full)
 
     def test_screener_with_and_without_candidates(self) -> None:
-        base = {"generated_at": "x", "pool_total": 23, "rejected": {"差两条以上": 3, "没缩量": 9}, "playbook": [["买", "「开板的时候买入」"]]}
+        base = {"generated_at": "x", "pool_total": 23, "rejected": {"个股在跌": 3, "没缩量": 9}, "playbook": [["买", "「开板的时候买入」"]]}
         none = hub_html.screener_page(base)
-        self.assertIn("没有四条全对上的", none)
+        self.assertIn("跌停池 23 只，没有符合的<", none)
         self.assertNotIn("开板的时候买入", none, "没有票的日子不用讲怎么买")
-        self.assertLess(none.index("没缩量"), none.index("差两条以上"), "淘汰原因按数量从多到少")
+        self.assertLess(none.index("没缩量"), none.index("个股在跌"), "淘汰原因按数量从多到少")
 
         def stock(**kw):
-            checks = [{"label": "缩量", "ok": kw.pop("ok"), "text": "量是 12/21 红K的 0.27 倍"}, {"label": "板块", "ok": None, "text": "走势没取到，自己看一眼"}]
+            checks = [{"label": "板块", "ok": kw.pop("ok"), "text": "物流 20 日 -3.9%"}, {"label": "个股", "ok": True, "text": "10 日涨 107%"}]
             return {"name": "某某股份", "code": "sz002001", "days": 1, "close": 9.9, "next_dt_price": None, "turnover": 10.4, "kind": "一字跌停", "checks": checks, **kw}
 
         page = hub_html.screener_page({
-            **base, "partial_day": True, "basis": ["条件出自原文"], "candidates": [stock(ok=True)], "near_misses": [stock(ok=False, name="另一只", days=2)],
+            **base, "partial_day": True, "original": ["板块曾经走出上涨行情"], "basis": ["程序只列数字"],
+            "candidates": [stock(ok=True)], "to_judge": [stock(ok=None, name="另一只", days=2)],
             "others": [{"name": "第三只", "gap": "前一天是黑K"}],
         })
         for text in (
-            "四条都对上 1 只，差一条 1 只", "还没收盘", "002001", "等第二天开板", "等第三天开板", "收盘 9.90，次日跌停价 --", "<div class='sub'>缩量：量是 12/21",
-            "<div class='warn'>没对上，缩量：量是 12/21", "<div class='sub'>板块：走势没取到", "参考：换手 10.40%，一字跌停", "开板的时候买入", "第三只", "前一天是黑K", "条件出自原文",
+            "跌停池 23 只，符合 1 只，要你定 1 只<", "还没收盘", "002001", "等第二天开板", "等第三天开板", "收盘 9.90，次日跌停价 --",
+            "<div class='sub'>1 板块：物流", "<div class='warn'>1 板块（你来定）：物流", "<div class='sub'>2 个股：10 日涨 107%", "参考，原文没有：换手 10.40%，一字跌停",
+            "开板的时候买入", "第三只", "前一天是黑K", "1　板块曾经走出上涨行情", "程序只列数字",
         ):
             self.assertIn(text, page)
         self.assertLess(page.index("某某股份"), page.index("另一只"))
 
-        unread = hub_html.screener_page({**base, "others": [{"name": "拉不到", "gap": "日K没取到，没核对", "shrunk": None}]})
+        unread = hub_html.screener_page({**base, "others": [{"name": "拉不到", "gap": "日K没取到，没核对", "unread": True}]})
         self.assertIn("自己看一眼：拉不到", unread)
         self.assertNotIn("次日不用盯", unread)
         self.assertIn("次日不用盯", none)

@@ -59,6 +59,23 @@ class TestCoreMarketData(unittest.TestCase):
         self.assertEqual(len(fb_urls), 2)
         self.assertIn("proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get", fb_urls[1])
 
+        # 主源只给当天一根时，历史改从备源拿；备源也不行，就先用这一根
+        history = [["2026-12-15", "0.800", "0.811", "0.815", "0.799", "90000"]] + sample_rows
+
+        def stub_urlopen(backup):
+            def fake(req, timeout=6.0):
+                if "proxy.finance.qq.com" not in req.full_url:
+                    return _Resp(json.dumps({"code": 0, "data": {"pt01801223": {"day": sample_rows}}}).encode("utf-8"))
+                if backup is None:
+                    raise TimeoutError("down")
+                return _Resp(json.dumps({"code": 0, "data": {"pt01801223": {"day": backup}}}).encode("utf-8"))
+
+            return fake
+
+        for backup, want in ((history, history), (None, sample_rows), ([], sample_rows)):
+            with mock.patch.object(market_data.urllib_request, "urlopen", side_effect=stub_urlopen(backup)):
+                self.assertEqual(market_data.fetch_daily_kline_rows("pt01801223", count=30), want)
+
     def test_ma55_snapshot_and_volume_trends(self) -> None:
         bars = [
             market_data.MinBar(

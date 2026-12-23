@@ -1700,7 +1700,8 @@ input[aria-invalid="true"] {
   font-size: 17px;
 }
 
-.cands-title + .cands {
+.cands-title + .cands,
+.note + .cands {
   margin-top: 8px;
 }
 
@@ -1713,8 +1714,8 @@ input[aria-invalid="true"] {
 
 .checks > div {
   display: grid;
-  grid-template-columns: 56px minmax(0, 1fr);
-  gap: 10px;
+  grid-template-columns: 62px minmax(0, 1fr);
+  gap: 8px;
 }
 
 .checks dt {

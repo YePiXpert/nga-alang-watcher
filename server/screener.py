@@ -20,30 +20,38 @@ import sentinel
 BEIJING_TZ = sentinel.BEIJING_TZ
 DEFAULT_USER_AGENT = sentinel.DEFAULT_USER_AGENT
 
-# 条件照阿狼主楼「狼大焚诀 · 双跌停战法」原文。原文给了数字的直接用；没给数字的（标 *）拿他举例、点名或买过的
-# 10 只票去量（2025-11 至 2026-06 的真实日 K，见 tests/fixtures/double_limit_down.json），取比它们都宽的整数。
-RED_VOL_LINE = 1 / 3  # 缩量跌停的量能要小于最后一根红K的 1/3，甚至是 1/4，越小越好
-RED_VOL_CAP = 1 / 2  # * 他买过的圣阳股份是 0.49；0.51 的一鸣食品，他回「你这不符合」
-RALLY_DAYS = 10  # * 个股近期有一波强势上涨，如果是连板行情更好
-RALLY_PCT = 30.0  # * 那 10 只里涨得最少的，10 日也有 38%
-SECTOR_DAYS = 20  # * 近期内板块曾经走出上涨行情，不能选下跌行情的板块；只有行业指数可查，炒概念的会误判
-LAST_DAY = 2  # 第二天或第三天的打开跌停板的时候买入，所以只看第一、第二个跌停日
-VOLUME_DAYS = 20  # * 前一天是放量红K：不低于 20 日均量
+# 条件照阿狼主楼「狼大焚诀 · 双跌停战法」原文，不加不减。他明说的由程序判：前一天是放量红K、不能是黑K（第 3 条），
+# 量小于那根红K的 1/3（第 4 条），第二天或第三天买（第 5 条）。他没给数字的（第 1、2 条）只列数字，看着不像的标成
+# 「你来定」，不替他编标准。他自己破例做过的票，也不拿来放宽规则：「我不是列了条件了？你还自己总结缩减？」
+ORIGINAL = (
+    "近期内板块曾经走出上涨行情 不能选下跌行情的板块和下跌行情的个股",
+    "个股近期有一波强势上涨 如果是连扳行情更好",
+    "缩量跌停前一天是放量红K，有没有上影无所谓 当然上影越小越好 不能是黑K",
+    "缩量跌停的量能要小于最后一根红K的1/3甚至是1/4 越小越好。",
+    "第二天或第三天的打开跌停板的时候买入",
+    "当板块龙头持续反弹时持有，板块弱化或板块龙头反弹遇阻力时卖出，放在个股反弹第一笔减仓在最近的一根上方压力均线或者第二根黑K的一半跌幅，"
+    "第二笔是如果板块龙头遇阻停止反弹则个股清仓。",
+)
+RED_VOL_LINE = 1 / 3  # 第 4 条
+LAST_DAY = 2  # 第 5 条：第三天还能买，所以只看第一、第二个跌停日
+RALLY_DAYS = 10  # 个股的「近期」
+SECTOR_DAYS = 20  # 板块的「近期」，也用来算平时的量
+WEAKEST_PICK = 38  # 他举例、点名或买过的 10 只票里，10 日涨得最少的一只也有 38%
 LISTED = 8  # 推送里每组最多逐只列几只，其余只报数
 LHB_FAILED = "这次没取到"  # 不能留空，留空的意思是近期没上过榜
 
-# 原文第五、六条要人盯盘，连同他后来补的几句，一字不改地跟在名单后面
+# 第五、六条要人盯盘，连同他后来补的几句，一字不改地跟在名单后面
 PLAYBOOK = (
-    ("买", "「第二天或第三天的打开跌停板的时候买入」「最好上午开板 证明资金比较急切」「如果板块都没反弹 那就没有达到条件」"),
-    ("卖", "「当板块龙头持续反弹时持有」「第一笔减仓在最近的一根上方压力均线或者第二根黑K的一半跌幅，第二笔是如果板块龙头遇阻停止反弹则个股清仓」"),
-    ("分寸", "「不要买太多了 这种吃一口就行」「本来也就是吃5%而已」「这种东西追就是死 大仓位博弈也是死」「超过三个不解封……这种我不参与」"),
+    ("买", f"「{ORIGINAL[4]}」「最好上午开板 证明资金比较急切」「如果板块都没反弹 那就没有达到条件」"),
+    ("卖", f"「{ORIGINAL[5]}」「如果明天板块继续弱就不留 如果强就等一等」"),
+    ("分寸", "「不要买太多了 这种吃一口就行」「正常收益就是3-5个点」「这种东西追就是死 大仓位博弈也是死」「超过三个不解封证明里面抛压过大或者有重大利空。这种我不参与」"),
 )
 BASIS = (
-    "条件出自阿狼主楼「双跌停战法」原文。换手率和板块当天的涨跌，原文没有要求，只列出来给你参考。",
-    "原文没给数字的地方，拿他举例、点名或买过的 10 只票去量，取得比它们都宽："
-    "强势上涨算 10 日涨 30% 以上（那 10 只最少也有 38%），放量算不低于 20 日均量。",
-    "板块走强算行业指数 20 日是涨的。他举例的龙州股份炒的是概念，当时行业指数也在跌，所以这条没对上时，去看它炒的那个概念。",
-    "只看主板、不看 ST，是这个工具自己的设定，原文没提。",
+    "第 3、4、5 条他说得明确，程序直接判。放量按高于 20 日均量算。",
+    f"第 1、2 条他没给数字，程序只列数字。板块在跌、个股在跌，或者个股没有连板、涨得又比他选过的 10 只票都少（最少的 10 日也涨了 {WEAKEST_PICK}%），就标「你来定」。个股在跌又没有一波强势上涨的，算不符合。",
+    "板块只查得到行业指数。他举例的龙州股份炒的是概念，当时行业指数在跌，遇到这种要看它炒的那个概念。",
+    "他做过或想做的票里，圣阳、再升、中曼、洲际也没完全对上这几条。照原文筛，这种票不会列出来。",
+    "ST 不看，他说过「我建议任何人都不要做任何ST」。换手、开板次数和龙虎榜原文没有，只给你参考。",
 )
 
 
@@ -65,10 +73,16 @@ def _parse_days_dt(pool_item: dict[str, Any]) -> int:
         return 1
 
 
-def _calc_limit_down_price(close_p: float) -> float:
-    """按 A 股交易所规则（ROUND_HALF_UP 四舍五入到分）计算次日 10% 跌停价。"""
-    val = (Decimal(f"{close_p:.2f}") * Decimal("0.90")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    return float(val)
+def _limit_ratio(short_code: str) -> Decimal:
+    """跌停后剩几成：主板 10%，创业板和科创板 20%，北交所 30%。"""
+    if short_code.startswith(("30", "68")):
+        return Decimal("0.8")
+    return Decimal("0.7") if short_code.startswith(("4", "8", "92")) else Decimal("0.9")
+
+
+def _calc_limit_down_price(close_p: float, ratio: Decimal = Decimal("0.9")) -> float:
+    """按 A 股交易所规则（ROUND_HALF_UP 四舍五入到分）计算次日跌停价。"""
+    return float((Decimal(f"{close_p:.2f}") * ratio).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 def load_latest_screen(path: Path) -> dict[str, Any]:
@@ -281,12 +295,14 @@ def sector_trend(rows: list[list[Any]] | None, day_iso: str, days: int = 1) -> d
     }
 
 
-def _is_main_board(short_code: str, name: str) -> bool:
-    return "ST" not in name.upper() and "退" not in name and not short_code.startswith(("30", "68", "4", "8", "9"))
+def _is_st(name: str) -> bool:
+    return "ST" in name.upper() or "退" in name
 
 
 def _full_code(pool_item: dict[str, Any]) -> str:
     short_code = str(pool_item.get("c") or "").strip()
+    if short_code.startswith(("4", "8", "92")):
+        return "bj" + short_code
     is_sh = str(pool_item.get("m") or "") == "1" or short_code.startswith("6")
     return ("sh" if is_sh else "sz") + short_code
 
@@ -297,15 +313,17 @@ def check_double_limit_down(
     sector_rows: list[list[Any]] | None = None,
     day_iso: str = "",
 ) -> tuple[dict[str, Any] | None, str]:
-    """拿原文前四条核对一只跌停股，返回 (核对结果, 跳过原因)，两者必有一个为空。
+    """拿原文前四条逐条核对一只跌停股，返回 (核对结果, 跳过原因)，两者必有一个为空。
 
-    结果里的 checks 是四条各自的结论和实际数字：ok 为 True 对上、False 没对上、None 没取到数据。
-    shrunk 为 False 表示根本谈不上缩量，其余条件再好也不列。
+    checks 按原文的顺序排：ok 为 True 对上、False 不符合、None 他没给数字而且看着不像，要人来定。
+    verdict 是整只票的结论：有一条不符合就是 miss，有要人定的是 ask，其余是 match。
     """
     short_code = str(pool_item.get("c") or "").strip()
     name = str(pool_item.get("n") or "").strip()
-    if not short_code or not name or not _is_main_board(short_code, name):
-        return None, "ST/非主板"
+    if not short_code or not name:
+        return None, "资料不全"
+    if _is_st(name):
+        return None, "ST"
     days = _parse_days_dt(pool_item)
     if days > LAST_DAY:
         return None, "跌停已满三天"
@@ -323,7 +341,51 @@ def check_double_limit_down(
     red = next((i for i in range(prev, -1, -1) if _is_red(bars, i)), None)
     if red is None:
         return None, "前面没有红K"
+    ratio = _limit_ratio(short_code)
+    month_ago = max(0, prev - SECTOR_DAYS)
 
+    # 第 1 条：板块。行业指数在跌也不判死，它炒的可能是别的概念
+    sector_name = str(pool_item.get("hybk") or "").strip()
+    trend = sector_trend(sector_rows, bars[today]["date"], days)
+    if trend is None:
+        sector_text = f"{sector_name or '行业'}走势没取到，自己看一眼"
+    else:
+        sector_text = f"{sector_name} 20 日 {trend['rise']:+.1f}%，跌停当天 {trend['today']:+.1f}%"
+        if trend["rise"] <= 0:
+            sector_text += "。板块在跌就不能选，除非它炒的是别的概念"
+    sector = {"key": "sector", "label": "板块", "ok": True if trend and trend["rise"] > 0 else None, "text": sector_text}
+
+    # 第 2 条：个股。连板他说更好，直接算强；没有连板就和他选过的票比
+    rally = _change(bars[prev]["close"], min(b["close"] for b in bars[prev - RALLY_DAYS : prev + 1]))
+    month = _change(bars[prev]["close"], bars[month_ago]["close"])
+    limit_up = float(1 - ratio) * 100 - 0.5
+    streak = longest = boards = 0
+    for i in range(prev - RALLY_DAYS + 1, prev + 1):
+        streak = streak + 1 if _change(bars[i]["close"], bars[i - 1]["close"]) >= limit_up else 0
+        boards += streak > 0
+        longest = max(longest, streak)
+    falling, weak = month <= 0, longest < 2 and rally < WEAKEST_PICK
+    rise_text = f"10 日涨 {rally:.0f}%，" + (f"{boards} 个涨停" + (f"，最长 {longest} 连板" if longest > 1 else "") if boards else "没有涨停")
+    if falling:
+        rise_text += f"。20 日 {month:+.0f}%，还在跌"
+    elif weak:
+        rise_text += f"。他选过的票最少也涨了 {WEAKEST_PICK}%"
+    rise = {"key": "rally", "label": "个股", "ok": False if falling and weak else None if falling or weak else True, "text": rise_text, "gap": f"个股 20 日 {month:+.0f}%", "tally": "个股在跌"}
+
+    # 第 3 条：前一天是放量红K，不能是黑K
+    bar, before = bars[prev], [b["vol"] for b in bars[month_ago:prev]]
+    times = bar["vol"] / (sum(before) / len(before))
+    prev_pct = _change(bar["close"], bars[prev - 1]["close"])
+    shadow = _change(bar["high"], bar["close"])
+    is_red = _is_red(bars, prev)
+    if not is_red:
+        candle_text, candle_gap = f"黑K {prev_pct:+.1f}%", "前一天是黑K"
+    else:
+        candle_text = f"{'放量' if times >= 1 else ''}红K {prev_pct:+.1f}%，量是 20 日均量的 {times:.1f} 倍，" + (f"上影 {shadow:.1f}%" if shadow >= 0.05 else "没有上影")
+        candle_gap = "前一天红K没放量"
+    candle = {"key": "candle", "label": "前一天", "ok": is_red and times >= 1, "text": candle_text, "gap": candle_gap, "tally": candle_gap}
+
+    # 第 4 条：每个跌停日的量都要小于最后一根红K的 1/3
     ratios = [bars[i]["vol"] / bars[red]["vol"] for i in limit_downs]
     worst = max(ratios)
     ratio_text = "、".join(f"{r:.2f}" for r in ratios)
@@ -332,56 +394,14 @@ def check_double_limit_down(
         "key": "volume",
         "label": "缩量",
         "ok": worst < RED_VOL_LINE,
-        "text": f"{'两天的量分别' if days == 2 else '量'}是 {red_day} 红K的 {ratio_text} 倍",
-        "brief": f"量是红K的 {ratio_text} 倍",
-    }
-    if not volume["ok"]:
-        volume["text"] += "，要小于 1/3"
-
-    prev_pct = _change(bars[prev]["close"], bars[prev - 1]["close"])
-    before = [b["vol"] for b in bars[max(0, prev - VOLUME_DAYS) : prev]]
-    times = bars[prev]["vol"] / (sum(before) / len(before))
-    if not _is_red(bars, prev):
-        candle_ok, candle_text, candle_brief = False, f"黑K {prev_pct:+.1f}%，不能是黑K", "前一天是黑K"
-    else:
-        candle_ok = times >= 1.0
-        candle_text = f"红K {prev_pct:+.1f}%，量是 20 日均量的 {times:.1f} 倍" + ("" if candle_ok else "，没放量")
-        candle_brief = "前一天红K没放量"
-    candle = {"key": "candle", "label": "前一天", "ok": candle_ok, "text": candle_text, "brief": candle_brief}
-
-    rally = _change(bars[prev]["close"], min(b["close"] for b in bars[prev - RALLY_DAYS : prev + 1]))
-    streak = longest = boards = 0
-    for i in range(prev - RALLY_DAYS + 1, prev + 1):
-        streak = streak + 1 if _change(bars[i]["close"], bars[i - 1]["close"]) >= 9.5 else 0
-        boards += streak > 0
-        longest = max(longest, streak)
-    board_text = f"{boards} 个涨停" + (f"，最长 {longest} 连板" if longest > 1 else "") if boards else "没有涨停"
-    rise = {
-        "key": "rally",
-        "label": "个股",
-        "ok": rally >= RALLY_PCT,
-        "text": f"10 日{'' if rally >= RALLY_PCT else '只'}涨 {rally:.0f}%，{board_text}",
-        "brief": f"10 日只涨 {rally:.0f}%",
+        "text": f"{'两天的量分别' if days == 2 else '量'}是 {red_day} 红K的 {ratio_text} 倍" + ("，不到 1/4" if worst < 1 / 4 else ""),
+        "gap": f"量是红K的 {ratio_text} 倍",
+        "tally": "没缩量",
     }
 
-    sector_name = str(pool_item.get("hybk") or "").strip()
-    trend = sector_trend(sector_rows, bars[today]["date"], days)
-    if trend is None:
-        sector_text = f"{sector_name or '行业'}走势没取到，自己看一眼"
-    else:
-        sector_text = f"{sector_name} 20 日 {trend['rise']:+.1f}%，跌停当天 {trend['today']:+.1f}%"
-        if trend["rise"] <= 0:
-            sector_text += "；要是炒的是别的概念，以那个概念为准"
-    sector = {
-        "key": "sector",
-        "label": "板块",
-        "ok": None if trend is None else trend["rise"] > 0,
-        "text": sector_text,
-        "brief": "" if trend is None else f"板块 20 日 {trend['rise']:+.1f}%",
-    }
-
-    checks = [volume, candle, rise, sector]
-    missed = [c for c in checks if c["ok"] is False]
+    checks = [sector, rise, candle, volume]
+    missed = [c for c in (volume, candle, rise) if c["ok"] is False]
+    unsure = [c["label"] for c in checks if c["ok"] is None]
     cur = bars[today]
     try:
         opened = max(0, int(pool_item.get("oc") or 0))
@@ -399,13 +419,14 @@ def check_double_limit_down(
         "name": name,
         "days": days,
         "close": close_p,
-        "next_dt_price": _calc_limit_down_price(close_p),
+        "next_dt_price": _calc_limit_down_price(close_p, ratio),
         "kind": "一字跌停" if one_line else f"盘中开过 {opened} 次板" if opened else "封住后没开过",
-        "checks": checks,
+        "verdict": "miss" if missed else "ask" if unsure else "match",
+        "checks": [{k: c[k] for k in ("key", "label", "ok", "text")} for c in checks],
+        "gap": "、".join(c["gap"] for c in missed),
         "misses": len(missed),
-        "shrunk": worst < RED_VOL_CAP,
-        "reason": missed[0]["label"] if missed else "",
-        "gap": "、".join(c["brief"] for c in missed),
+        "tally": missed[0]["tally"] if missed else "",
+        "unsure": "、".join(unsure),
         "vol_ratio": round(worst, 3),
         "vol_basis": f"对比 {red_day} 红K",
         "turnover": round(turnover, 2) if math.isfinite(turnover) else 0.0,
@@ -421,49 +442,51 @@ def check_double_limit_down(
 
 def _report_stock(i: int, c: dict[str, Any]) -> str:
     lines = [f"{i}. {c['name']} {c['short_code']}　收盘 {c['close']:.2f}，次日跌停价 {c['next_dt_price']:.2f}，等第{'二' if c['days'] == 1 else '三'}天开板"]
-    for check in sorted(c["checks"], key=lambda x: x["ok"] is not False):
-        lines.append(f"   {'差在' if check['ok'] is False else ''}{check['label']}：{check['text']}")
-    lines.append(f"   参考：换手 {c['turnover']:.2f}%，{c['kind']}")
+    for n, check in enumerate(c["checks"], 1):
+        lines.append(f"   {n} {check['label']}{'（你来定）' if check['ok'] is None else ''}：{check['text']}")
+    lines.append(f"   参考，原文没有：换手 {c['turnover']:.2f}%，{c['kind']}")
     if c["lhb_brief"]:
         lines.append(f"   近7日龙虎榜：{c['lhb_brief']}")
     return "\n".join(lines)
 
 
 def _build_report(result: dict[str, Any]) -> str:
-    full, near = result["candidates"], result["near_misses"]
+    full, ask, others = result["candidates"], result["to_judge"], result["others"]
+    unread = [c["name"] for c in others if c.get("unread")]
     day = result["date"][5:].replace("-", "/")
     lines = [
-        f"【缩量双跌停·{day}】四条都对上 {len(full)} 只，差一条 {len(near)} 只",
-        f"跌停池 {result['pool_total']} 只，照阿狼原文逐条核对，剩下的你自己筛。",
+        f"【缩量双跌停·{day}】" + (f"符合 {len(full)} 只" if full else "没有符合的"),
+        f"跌停池 {result['pool_total']} 只，按阿狼主楼原文逐条核对。",
     ]
     if result["partial_day"]:
         lines.append("还没收盘，今天的量没走完，缩量看着会比实际好，收盘后再看一遍。")
     if result["sentiment"].get("ok") and result["sentiment"].get("summary"):
         lines.append(f"短线生态：{result['sentiment']['summary']}")
-    for title, group in (("四条都对上", full), ("差一条", near)):
+    for title, group in (("符合", full), ("你来定，标出来的那条程序判不了，其余都对上了", ask)):
         if not group:
             continue
         lines.append(f"\n{title}")
         lines += [_report_stock(i, c) for i, c in enumerate(group[:LISTED], 1)]
         if len(group) > LISTED:
             lines.append(f"另有 {len(group) - LISTED} 只，在网页「盘面」里看")
-    unread = [c["name"] for c in result["others"] if c["shrunk"] is None]
     if unread:
         lines.append(f"\n日K没取到，没核对，自己看一眼：{'、'.join(unread[:LISTED])}{'等' if len(unread) > LISTED else ''}")
-    spare = [c["name"] for c in result["others"] if c["shrunk"]]
-    if spare:
-        lines.append(f"\n差两条以上，只报名字：{'、'.join(spare[:LISTED])}{'等' if len(spare) > LISTED else ''}")
-    if full or near:
+    if full or ask:
         lines.append("\n怎么做，他的原话")
         lines += [f"{label}：{text}" for label, text in PLAYBOOK]
-    else:
-        lines.append("\n没有四条全对上的，也没有只差一条的" + ("。" if unread else "，次日不用盯。"))
     if result["rejected"]:
-        lines.append("\n没列出来：" + "、".join(f"{k} {n} 只" for k, n in result["rejected"].items()))
-        if result["others"]:
+        lines.append("\n不符合：" + "、".join(f"{k} {n} 只" for k, n in result["rejected"].items()))
+        if others:
             lines.append("每只差在哪，网页「盘面」里有。")
     lines.append("\n这是边缘打野模块，不计入主仓权限。只做机械核对，不构成投资建议。")
     return "\n".join(lines)
+
+
+def method_notes() -> list[dict[str, Any]]:
+    """把原文六条和他后来补的话整理成发言的样子，问 AI 时一起给它，免得它自己编条件。"""
+    said = [f"双跌停战法原文第 {i} 条：{text}" for i, text in enumerate(ORIGINAL, 1)]
+    said += [f"双跌停补充（{label}）：「{line}」" for label, text in PLAYBOOK for line in re.findall(r"「([^」]+)」", text) if line not in ORIGINAL]
+    return [{"lou": "主楼", "post_date": "", "body_text": text} for text in said]
 
 
 def run_double_limit_down_screen(
@@ -472,7 +495,7 @@ def run_double_limit_down_screen(
     date_yyyymmdd: str = "",
     now_bj: datetime | None = None,
 ) -> dict[str, Any]:
-    """拿全市场跌停池逐只核对「双跌停战法」前四条，并生成手机上能直接看的报告。"""
+    """拿全市场跌停池逐只核对「双跌停战法」原文，并生成手机上能直接看的报告。"""
     ref_now = now_bj or datetime.now(BEIJING_TZ)
     s_cfg = dict(default_screener_config())
     if isinstance(cfg.get("screener"), dict):
@@ -480,7 +503,7 @@ def run_double_limit_down_screen(
 
     today_yyyymmdd = ref_now.strftime("%Y%m%d")
     d_req = re.sub(r"[^0-9]", "", str(date_yyyymmdd or ""))[:8] or today_yyyymmdd
-    qdate, pool = fetch_limit_down_pool(d_req, timeout=8.0)
+    qdate, pool = _twice(lambda: fetch_limit_down_pool(d_req, timeout=8.0))
     eff_yyyymmdd = (qdate if len(qdate) == 8 else d_req) if not date_yyyymmdd else d_req
     target_iso = f"{eff_yyyymmdd[:4]}-{eff_yyyymmdd[4:6]}-{eff_yyyymmdd[6:8]}"
     is_historical = bool(date_yyyymmdd and eff_yyyymmdd < today_yyyymmdd)
@@ -519,8 +542,8 @@ def run_double_limit_down_screen(
     # 光看名字和天数就能排除的，不用拉 K 线
     to_check: list[dict[str, Any]] = []
     for item in pool:
-        if not _is_main_board(str(item.get("c") or "").strip(), str(item.get("n") or "").strip()):
-            _reject("ST/非主板")
+        if _is_st(str(item.get("n") or "")):
+            _reject("ST")
         elif _parse_days_dt(item) > LAST_DAY:
             _reject("跌停已满三天")
         else:
@@ -537,29 +560,27 @@ def run_double_limit_down_screen(
         with ThreadPoolExecutor(max_workers=min(6, len(wanted))) as ex:
             bars_of = dict(zip(wanted, ex.map(_daily, wanted)))
 
-    full: list[dict[str, Any]] = []
-    near: list[dict[str, Any]] = []
-    others: list[dict[str, Any]] = []
+    groups: dict[str, list[dict[str, Any]]] = {"match": [], "ask": [], "miss": []}
     unread: list[dict[str, Any]] = []
     for item in to_check:
         rows = bars_of.get(_full_code(item))
         if not rows:
             _reject("日K没取到")
             code = str(item.get("c") or "")
-            unread.append({"name": str(item.get("n") or code), "short_code": code, "days": _parse_days_dt(item), "shrunk": None, "gap": "日K没取到，没核对"})
+            unread.append({"name": str(item.get("n") or code), "short_code": code, "days": _parse_days_dt(item), "gap": "日K没取到，没核对", "unread": True})
             continue
         found, skipped = check_double_limit_down(item, rows, bars_of.get(sector_of[id(item)]), target_iso)
         if found is None:
             _reject(skipped)
-        elif found["shrunk"] and found["misses"] <= 1:
-            (near if found["misses"] else full).append(found)
-        else:
-            _reject("差两条以上" if found["shrunk"] else "没缩量")
-            others.append(found)
-    for group in (full, near, others):
-        group.sort(key=lambda c: (not c["shrunk"], c["misses"], c["vol_ratio"]))
+            continue
+        groups[found["verdict"]].append(found)
+        if found["verdict"] == "miss":
+            _reject(found["tally"])
+    full, ask, others = groups["match"], groups["ask"], groups["miss"]
+    for group in (full, ask, others):
+        group.sort(key=lambda c: (c["misses"], c["vol_ratio"]))
 
-    listed = full + near
+    listed = full + ask
     if bool(s_cfg.get("include_lhb", True)) and listed:
         with ThreadPoolExecutor(max_workers=min(4, len(listed))) as ex:
             briefs = ex.map(lambda c: fetch_stock_lhb_brief(c["short_code"], target_iso, 7, 6.0, logger), listed)
@@ -574,11 +595,12 @@ def run_double_limit_down_screen(
         "partial_day": target_iso == ref_now.strftime("%Y-%m-%d") and ref_now.hour < 15,
         "pool_total": len(pool),
         "candidates": full,
-        "near_misses": near,
-        "others": unread + [{k: c[k] for k in ("name", "short_code", "days", "shrunk", "gap")} for c in others],
+        "to_judge": ask,
+        "others": unread + [{k: c[k] for k in ("name", "short_code", "days", "gap")} for c in others],
         "rejected": dict(sorted(rejected.items(), key=lambda kv: -kv[1])),
         "sector_ok": bool(sector_codes),
         "sentiment": sentiment_info,
+        "original": list(ORIGINAL),
         "playbook": [list(p) for p in PLAYBOOK],
         "basis": list(BASIS),
     }
@@ -644,8 +666,8 @@ def check_screener_once(
 
     should_push = bool(s_cfg.get("push", True)) if push_override is None else bool(push_override)
     cands = result.get("candidates") or []
-    near = result.get("near_misses") or []
-    if should_push and (cands or near or force or bool(s_cfg.get("push_when_empty", True))):
+    ask = result.get("to_judge") or []
+    if should_push and (cands or ask or force or bool(s_cfg.get("push_when_empty", True))):
         if notify_fn is None:
             import watcher as _watcher
 
@@ -654,10 +676,10 @@ def check_screener_once(
         url = f"https://bbs.nga.cn/read.php?tid={tid}&page=e"
         parts = [
             f"{label} {len(group)} 只：{'、'.join(c['name'] for c in group[:3])}{' 等' if len(group) > 3 else ''}"
-            for label, group in (("对上", cands), ("差一条", near))
+            for label, group in (("符合", cands), ("你来定", ask))
             if group
         ]
-        title = f"[双跌停筛选·{result['date'][5:]}] {'；'.join(parts) or '没有对得上的'}"
+        title = f"[缩量双跌停·{result['date'][5:]}] {'；'.join(parts) or '没有符合的'}"
         channels = notify_fn(
             title,
             result["report_text"],

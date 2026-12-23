@@ -60,7 +60,7 @@ class TestEventBus(unittest.TestCase):
             self.assertEqual(recent[-1]["title"], "ev-20")
 
     def test_infer_category(self) -> None:
-        self.assertEqual(infer_event_category(group="Screener", title="[双跌停筛选] 1只"), "screener")
+        self.assertEqual(infer_event_category(group="Screener", title="[缩量双跌停·12-22] 符合 1 只"), "screener")
         self.assertEqual(infer_event_category(group="NightlyReview", title="晚间复盘"), "nightly")
         self.assertEqual(infer_event_category(group="CrowdDigest", title="全楼简报"), "crowd")
 

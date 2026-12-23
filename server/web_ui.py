@@ -1530,6 +1530,8 @@ class MonitorManager:
 
         days = max(1, int((cfg_snap.get("sentinel") or {}).get("nightly_review_days", 5) or 5))
         alang_posts = sentinel.collect_recent_alang_posts(recent_posts_path, days=days, max_posts=25)
+        if re.search(r"跌停|焚[诀决]", q_clean):
+            alang_posts += screener.method_notes()  # 只取最后 25 条，放末尾才不会被挤掉
         reply = sentinel.ask_sentinel_ai(
             cfg=cfg_snap,
             snapshot=snap_cur,
@@ -1566,8 +1568,10 @@ class MonitorManager:
                     watcher.save_state(self.state_path, self.state)
                     self.latest_screen = res
                 cands = res.get("candidates") or []
-                near = res.get("near_misses") or []
-                msg = f"双跌停筛选完成（{res.get('date')}）：跌停池 {res.get('pool_total', 0)} 只，四条都对上 {len(cands)} 只，差一条 {len(near)} 只"
+                ask = res.get("to_judge") or []
+                msg = f"双跌停筛选完成（{res.get('date')}）：跌停池 {res.get('pool_total', 0)} 只，符合 {len(cands)} 只"
+                if ask:
+                    msg += f"，要你定 {len(ask)} 只"
                 if push:
                     msg += "，已推送手机"
                 return True, msg, self.get_sentinel_payload()

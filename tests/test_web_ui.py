@@ -19,6 +19,9 @@ import web_ui  # noqa: E402
 
 class TestWebUiServer(unittest.TestCase):
     def setUp(self) -> None:
+        mood = patch.object(sentinel.core_sentiment, "fetch_market_sentiment", return_value={"ok": False})
+        mood.start()  # 复盘会去取情绪温度，测试里不能真的联网
+        self.addCleanup(mood.stop)
         self.tmpdir = tempfile.TemporaryDirectory()
         self.base_dir = Path(self.tmpdir.name)
         self.cfg_path = self.base_dir / "config.json"
@@ -464,9 +467,15 @@ class TestWebUiServer(unittest.TestCase):
                     "model": "deepseek-flash",
                     "asked_at": "2026-12-16 13:38:00",
                 },
-            ),
+            ) as mock_ask,
         ):
+            self._req("/api/sentinel/ask", method="POST", payload={"question": "二六三算焚决吗"})
+            given = [p["body_text"] for p in mock_ask.call_args.kwargs["alang_posts"][-25:]]
+            for i, text in enumerate(screener.ORIGINAL, 1):
+                self.assertIn(f"双跌停战法原文第 {i} 条：{text}", given)
+            self.assertLessEqual(max(map(len, given)), 140, "问 AI 时每条只留 140 字，长了会被截断")
             code, body = self._req("/api/sentinel/ask", method="POST", payload={"question": "现在算圣诞树吗"})
+            self.assertFalse(any("双跌停战法原文" in p["body_text"] for p in mock_ask.call_args.kwargs["alang_posts"]))
         self.assertEqual(code, 200)
         self.assertTrue(body["ok"])
         self.assertEqual(body["reply"]["model"], "deepseek-flash")
@@ -486,9 +495,9 @@ class TestWebUiServer(unittest.TestCase):
             "generated_at": "2026-12-16 14:15:00",
             "pool_total": 31,
             "candidates": [{"short_code": "002017", "name": "东信和平", "vol_ratio": 0.281}],
-            "near_misses": [{"short_code": "000525", "name": "红太阳"}],
+            "to_judge": [{"short_code": "000525", "name": "红太阳"}],
             "rejected": {"没缩量": 21},
-            "report_text": "【缩量双跌停·12/15】四条都对上 1 只，差一条 1 只\n1. 东信和平 002017",
+            "report_text": "【缩量双跌停·12/15】符合 1 只\n1. 东信和平 002017",
         }
         with (
             patch.object(screener, "run_double_limit_down_screen", return_value=mock_screen),
@@ -497,7 +506,7 @@ class TestWebUiServer(unittest.TestCase):
             code, body = self._req("/api/sentinel/screener", method="POST", payload={"push": True, "date": "20261215"})
         self.assertEqual(code, 200)
         self.assertTrue(body["ok"])
-        self.assertIn("四条都对上 1 只，差一条 1 只，已推送手机", body["message"])
+        self.assertIn("跌停池 31 只，符合 1 只，要你定 1 只，已推送手机", body["message"])
         self.assertEqual(body["sentinel"]["screener"]["pool_total"], 31)
         self.assertIn("东信和平", body["sentinel"]["screener"]["report_text"])
         mock_send_scr.assert_called_once()

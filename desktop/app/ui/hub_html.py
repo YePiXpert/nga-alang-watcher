@@ -241,7 +241,7 @@ def crowd_page(posts: Any, summary: Any, digest: Any, today: str, expanded: bool
 
 
 def _stock_rows(items: List[Dict[str, Any]]) -> str:
-    """一只票一格：名字和价格在上，四条核对逐行列，没对上的用提醒色。"""
+    """一只票一格：名字和价格在上，原文前四条逐行核对，要人来定的那条用提醒色。"""
     rows = []
     for i, c in enumerate(items):
         close, floor, turnover = (model.number(c.get(k)) for k in ("close", "next_dt_price", "turnover"))
@@ -249,11 +249,11 @@ def _stock_rows(items: List[Dict[str, Any]]) -> str:
         when = f"{SEP}<span class='kind'>等第{'三' if days == 2 else '二'}天开板</span>" if days else ""
         code = c.get("short_code") or str(c.get("code") or "")[-6:]
         checks = "".join(
-            f"<div class='{'warn' if k.get('ok') is False else 'sub'}'>{'没对上，' if k.get('ok') is False else ''}{esc(k.get('label'))}：{esc(k.get('text'))}</div>"
-            for k in model.dict_list(c.get("checks"))
+            f"<div class='{'warn' if k.get('ok', True) is None else 'sub'}'>{n} {esc(k.get('label'))}{'（你来定）' if k.get('ok', True) is None else ''}：{esc(k.get('text'))}</div>"
+            for n, k in enumerate(model.dict_list(c.get("checks")), 1)
         )
         facts = [f"换手 {turnover:.2f}%" if turnover is not None else "", str(c.get("kind") or "")]
-        extra = ["参考：" + "，".join(x for x in facts if x) if any(facts) else "", f"近 7 日龙虎榜：{c['lhb_brief']}" if c.get("lhb_brief") else ""]
+        extra = ["参考，原文没有：" + "，".join(x for x in facts if x) if any(facts) else "", f"近 7 日龙虎榜：{c['lhb_brief']}" if c.get("lhb_brief") else ""]
         rows.append(
             f"<tr><td class='{'last' if i == len(items) - 1 else 'row'}'>"
             f"<div><b>{esc(c.get('name'))}</b>{SEP}<span class='meta'>{esc(code)}</span>{when}</div>"
@@ -269,14 +269,13 @@ def screener_page(scr: Any) -> str:
     r = model.as_dict(scr)
     if not r.get("generated_at") and not r.get("report_text"):
         return empty("还没有筛选结果。交易日 20:05 自动筛选，也可以点「立即筛选」。")
-    full, near, others = (model.dict_list(r.get(k)) for k in ("candidates", "near_misses", "others"))
-    unread = [str(c.get("name") or "") for c in others if c.get("shrunk", 0) is None]
+    full, ask, others = (model.dict_list(r.get(k)) for k in ("candidates", "to_judge", "others"))
+    unread = [str(c.get("name") or "") for c in others if c.get("unread")]
     pool = int(model.number(r.get("pool_total")) or 0)
-    out = [
-        f"<div class='h0'>跌停池 {pool} 只，四条都对上 {len(full)} 只，差一条 {len(near)} 只</div>"
-        if full or near
-        else f"<div class='h0'>跌停池 {pool} 只，没有四条全对上的，也没有只差一条的</div>" + ("" if unread else "<div class='body'>次日不用盯。</div>")
-    ]
+    verdict = (f"符合 {len(full)} 只" if full else "没有符合的") + (f"，要你定 {len(ask)} 只" if ask else "")
+    out = [f"<div class='h0'>跌停池 {pool} 只，{verdict}</div>"]
+    if not full and not ask and not unread:
+        out.append("<div class='body'>次日不用盯。</div>")
     if unread:
         out.append(f"<div class='warn'>日K没取到，没核对，自己看一眼：{esc('、'.join(unread))}</div>")
     if r.get("partial_day"):
@@ -284,11 +283,11 @@ def screener_page(scr: Any) -> str:
     env = str(model.as_dict(r.get("sentiment")).get("summary") or "")
     if env:
         out.append(f"<div class='sub'>{esc(env)}</div>")
-    for title, items in (("四条都对上", full), ("差一条", near)):
+    for title, items, note in (("符合", full, ""), ("你来定", ask, "标出来的那条程序判不了，你看过再决定。其余几条都对上了。")):
         if items:
-            out.append(f"{GAP}<div class='h'>{title} {len(items)} 只</div>{_stock_rows(items)}")
+            out.append(f"{GAP}<div class='h'>{title} {len(items)} 只</div>" + (f"<div class='sub'>{note}</div>" if note else "") + _stock_rows(items))
     playbook = [x for x in (r.get("playbook") or []) if isinstance(x, (list, tuple)) and len(x) == 2]
-    if (full or near) and playbook:
+    if (full or ask) and playbook:
         out.append(f"{GAP}<div class='h'>怎么做，他的原话</div>{pairs(playbook, 40)}")
     if others:
         out.append(f"{GAP}<div class='h'>没列出来的 {len(others)} 只，各差在哪</div>")
@@ -296,12 +295,15 @@ def screener_page(scr: Any) -> str:
     rejected = sorted(model.as_dict(r.get("rejected")).items(), key=lambda kv: -(model.number(kv[1]) or 0))
     if rejected:
         tally = "，".join(f"{esc(k)} {int(model.number(n) or 0)} 只" for k, n in rejected)
-        out.append(f"{GAP}<div class='h'>没过关的原因</div><div class='sub'>{tally}</div>")
-    if not full and not near and not rejected and r.get("report_text"):
+        out.append(f"{GAP}<div class='h'>不符合的原因</div><div class='sub'>{tally}</div>")
+    if not full and not ask and not rejected and r.get("report_text"):
         out.append(f"<div class='body'>{lines(r['report_text'])}</div>")
+    original = [str(x) for x in (r.get("original") or []) if x]
+    if original:
+        out.append(f"{GAP}<div class='h'>阿狼的原文</div>" + "".join(f"<div class='sub'>{n}　{esc(x)}</div>" for n, x in enumerate(original, 1)))
     basis = [str(x) for x in (r.get("basis") or []) if x]
     if basis:
-        out.append(f"{GAP}<div class='h'>这些条件从哪来</div>" + "".join(f"<div class='sub'>{esc(x)}</div>" for x in basis))
+        out.append(f"{GAP}<div class='h'>程序怎么判的</div>" + "".join(f"<div class='sub'>{esc(x)}</div>" for x in basis))
     out.append(f"{GAP}<div class='sub'>边缘打野模块，不计入主仓权限。只做机械核对，不构成投资建议。</div>")
     return "".join(out)
 

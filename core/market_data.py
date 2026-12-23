@@ -1111,6 +1111,7 @@ def _fetch_daily_kline_rows_once(
     )
     last_exc: Optional[Exception] = None
     any_ok = False
+    stub: list[list[Any]] = []
     for url in urls:
         req = urllib_request.Request(
             url,
@@ -1127,13 +1128,15 @@ def _fetch_daily_kline_rows_once(
             any_ok = True
             node = (data.get("data") or {}).get(norm) or {}
             rows = node.get("qfqday") or node.get("day") or []
-            if isinstance(rows, list) and rows:
+            if isinstance(rows, list) and len(rows) > 1:
                 return rows
+            if isinstance(rows, list) and rows:
+                stub = stub or rows  # 主源对行业指数有时只给当天一根，历史要到备源拿
         except Exception as exc:
             last_exc = exc
     if not any_ok and last_exc is not None:
         raise last_exc
-    return []
+    return stub
 
 
 def fetch_daily_kline_rows(

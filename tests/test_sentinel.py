@@ -578,7 +578,7 @@ class TestSentinel(unittest.TestCase):
             def __exit__(self, exc_type, exc, tb) -> None:
                 return None
 
-        sample_rows = [["2026-12-16", "10.00", "10.20", "10.30", "9.90", "12345"]]
+        sample_rows = [["2026-12-15", "9.90", "10.00", "10.10", "9.80", "12000"], ["2026-12-16", "10.00", "10.20", "10.30", "9.90", "12345"]]
 
         # 1) 主源 ifzq.gtimg.cn（不带 web. 前缀）直接成功
         seen_urls: list[str] = []
