@@ -270,12 +270,15 @@ def screener_page(scr: Any) -> str:
     if not r.get("generated_at") and not r.get("report_text"):
         return empty("还没有筛选结果。交易日 20:05 自动筛选，也可以点「立即筛选」。")
     full, near, others = (model.dict_list(r.get(k)) for k in ("candidates", "near_misses", "others"))
+    unread = [str(c.get("name") or "") for c in others if c.get("shrunk", 0) is None]
     pool = int(model.number(r.get("pool_total")) or 0)
     out = [
         f"<div class='h0'>跌停池 {pool} 只，四条都对上 {len(full)} 只，差一条 {len(near)} 只</div>"
         if full or near
-        else f"<div class='h0'>跌停池 {pool} 只，没有四条全对上的，也没有只差一条的</div><div class='body'>次日不用盯。</div>"
+        else f"<div class='h0'>跌停池 {pool} 只，没有四条全对上的，也没有只差一条的</div>" + ("" if unread else "<div class='body'>次日不用盯。</div>")
     ]
+    if unread:
+        out.append(f"<div class='warn'>日K没取到，没核对，自己看一眼：{esc('、'.join(unread))}</div>")
     if r.get("partial_day"):
         out.append("<div class='warn'>还没收盘，今天的量没走完，缩量看着会比实际好，收盘后再看一遍。</div>")
     env = str(model.as_dict(r.get("sentiment")).get("summary") or "")

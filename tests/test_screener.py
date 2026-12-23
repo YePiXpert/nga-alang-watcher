@@ -245,6 +245,7 @@ class TestRunAndPush(unittest.TestCase):
                 patch.object(screener.core_sentiment, "fetch_market_sentiment", return_value=sentiment or {"ok": False}),
                 patch.object(screener, "fetch_stock_lhb_brief", return_value="12-21 净买-2614万"),
                 patch.object(sentinel, "fetch_daily_kline", side_effect=fake_bars),
+                patch.object(screener.time, "sleep"),
             ):
                 result = screener.check_screener_once(
                     cfg, state, path, watcher.setup_logging(), now_ts=(now or _bj(2026, 12, 22, 20, 10)).timestamp(), notify_fn=fake_notify, **kw
@@ -319,8 +320,35 @@ class TestRunAndPush(unittest.TestCase):
 
     def test_broken_feeds_do_not_stop_the_run(self) -> None:
         bad = {**self.HIT["pool"], "c": "002777", "n": "拉不到"}
-        result, _, _ = self._run([bad, self.HIT["pool"]], {"sz002777": TimeoutError("down")})
-        self.assertEqual((result["rejected"], len(result["candidates"])), ({"K线没取到": 1}, 1))
+        result, pushed, _ = self._run([bad, self.HIT["pool"]], {"sz002777": TimeoutError("down")})
+        self.assertEqual((result["rejected"], len(result["candidates"])), ({"日K没取到": 1}, 1))
+        self.assertEqual([(c["name"], c["gap"]) for c in result["others"]], [("拉不到", "日K没取到，没核对")])
+        self.assertIn("日K没取到，没核对，自己看一眼：拉不到", pushed[0][1])
+
+        alone, pushed, _ = self._run([bad], {"sz002777": TimeoutError("down")})
+        self.assertEqual(alone["candidates"] + alone["near_misses"], [])
+        self.assertNotIn("不用盯", pushed[0][1], "没核对过的票，不能替人说不用盯")
+
+    def test_one_timeout_is_retried(self) -> None:
+        calls: list[int] = []
+
+        def flaky() -> str:
+            calls.append(1)
+            if len(calls) == 1:
+                raise TimeoutError("read timed out")
+            return "ok"
+
+        with patch.object(screener.time, "sleep"):
+            self.assertEqual(screener._twice(flaky), "ok")
+            with self.assertRaises(TimeoutError):
+                screener._twice(lambda: (_ for _ in ()).throw(TimeoutError("down")))
+
+    def test_failed_lhb_lookup_does_not_look_like_never_listed(self) -> None:
+        logger = watcher.setup_logging()
+        with patch.object(screener.time, "sleep"), patch.object(screener.urllib_request, "urlopen", side_effect=TimeoutError("down")) as opened:
+            with self.assertLogs(logger, "WARNING"):
+                self.assertEqual(screener.fetch_stock_lhb_brief("002467", "2026-12-22", logger=logger), screener.LHB_FAILED)
+        self.assertEqual(opened.call_count, 2)
 
     def test_running_before_the_close_is_flagged(self) -> None:
         result, pushed, state = self._run([self.HIT["pool"]], now=_bj(2026, 12, 22, 14, 15), force=True, push_override=True)

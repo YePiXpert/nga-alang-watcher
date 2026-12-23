@@ -249,6 +249,11 @@ class TestHtml(unittest.TestCase):
             self.assertIn(text, page)
         self.assertLess(page.index("某某股份"), page.index("另一只"))
 
+        unread = hub_html.screener_page({**base, "others": [{"name": "拉不到", "gap": "日K没取到，没核对", "shrunk": None}]})
+        self.assertIn("自己看一眼：拉不到", unread)
+        self.assertNotIn("次日不用盯", unread)
+        self.assertIn("次日不用盯", none)
+
     def test_screener_result_from_an_older_server(self) -> None:
         old = {"generated_at": "x", "pool_total": 5, "candidates": [{"name": "某某股份", "short_code": "002001", "close": 9.9, "tol_reasons": [], "vol_ratio": 0.2}], "rejected": {}}
         page = hub_html.screener_page(old)

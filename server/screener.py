@@ -30,6 +30,7 @@ SECTOR_DAYS = 20  # * 近期内板块曾经走出上涨行情，不能选下跌�
 LAST_DAY = 2  # 第二天或第三天的打开跌停板的时候买入，所以只看第一、第二个跌停日
 VOLUME_DAYS = 20  # * 前一天是放量红K：不低于 20 日均量
 LISTED = 8  # 推送里每组最多逐只列几只，其余只报数
+LHB_FAILED = "这次没取到"  # 不能留空，留空的意思是近期没上过榜
 
 # 原文第五、六条要人盯盘，连同他后来补的几句，一字不改地跟在名单后面
 PLAYBOOK = (
@@ -78,6 +79,15 @@ def save_latest_screen(path: Path, data: dict[str, Any]) -> None:
     write_json_atomic(path, data)
 
 
+def _twice(call: Callable[[], Any]) -> Any:
+    """这些公开行情接口偶尔超时，隔一秒再试一次；还不行就照常抛出。"""
+    try:
+        return call()
+    except Exception:
+        time.sleep(1)
+        return call()
+
+
 def fetch_limit_down_pool(date_yyyymmdd: str, timeout: float = 8.0) -> tuple[str, list[dict[str, Any]]]:
     """分页拉取东方财富跌停股池（getTopicDTPool），返回 (qdate, pool_list)。"""
     d_clean = re.sub(r"[^0-9]", "", str(date_yyyymmdd or ""))[:8]
@@ -104,7 +114,7 @@ def fetch_sector_codes(timeout: float = 8.0) -> dict[str, str]:
 
     def page(args: tuple[str, int]) -> dict[str, str]:
         try:
-            return _fetch_sector_page(*args, timeout=timeout)
+            return _twice(lambda: _fetch_sector_page(*args, timeout=timeout))
         except Exception:
             return {}
 
@@ -166,19 +176,14 @@ def fetch_stock_lhb_brief(
         "&columns=SECURITY_CODE,SECURITY_NAME_ABBR,TRADE_DATE,EXPLAIN,BILLBOARD_NET_AMT,BILLBOARD_BUY_AMT,BILLBOARD_SELL_AMT"
         f"&filter={flt}"
     )
+    headers = {"User-Agent": DEFAULT_USER_AGENT, "Referer": "https://data.eastmoney.com/", "Connection": "close"}
+
+    def load() -> dict[str, Any]:
+        with urllib_request.urlopen(urllib_request.Request(url, headers=headers, method="GET"), timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
     try:
-        req = urllib_request.Request(
-            url,
-            headers={
-                "User-Agent": DEFAULT_USER_AGENT,
-                "Referer": "https://data.eastmoney.com/",
-                "Connection": "close",
-            },
-            method="GET",
-        )
-        with urllib_request.urlopen(req, timeout=timeout) as resp:
-            obj = json.loads(resp.read().decode("utf-8", errors="replace"))
-        rows = (obj.get("result") or {}).get("data") or []
+        rows = (_twice(load).get("result") or {}).get("data") or []
         if not rows:
             return ""
 
@@ -223,8 +228,8 @@ def fetch_stock_lhb_brief(
         return "；".join(parts)
     except Exception as exc:
         if logger is not None:
-            logger.debug("拉取 %s 龙虎榜失败：%s", sc, exc)
-        return ""
+            logger.warning("拉取 %s 龙虎榜失败：%s", sc, exc)
+        return LHB_FAILED
 
 
 def _parse_daily_bars(rows: list[list[Any]]) -> list[dict[str, Any]]:
@@ -442,6 +447,9 @@ def _build_report(result: dict[str, Any]) -> str:
         lines += [_report_stock(i, c) for i, c in enumerate(group[:LISTED], 1)]
         if len(group) > LISTED:
             lines.append(f"另有 {len(group) - LISTED} 只，在网页「盘面」里看")
+    unread = [c["name"] for c in result["others"] if c["shrunk"] is None]
+    if unread:
+        lines.append(f"\n日K没取到，没核对，自己看一眼：{'、'.join(unread[:LISTED])}{'等' if len(unread) > LISTED else ''}")
     spare = [c["name"] for c in result["others"] if c["shrunk"]]
     if spare:
         lines.append(f"\n差两条以上，只报名字：{'、'.join(spare[:LISTED])}{'等' if len(spare) > LISTED else ''}")
@@ -449,7 +457,7 @@ def _build_report(result: dict[str, Any]) -> str:
         lines.append("\n怎么做，他的原话")
         lines += [f"{label}：{text}" for label, text in PLAYBOOK]
     else:
-        lines.append("\n没有四条全对上的，也没有只差一条的，次日不用盯。")
+        lines.append("\n没有四条全对上的，也没有只差一条的" + ("。" if unread else "，次日不用盯。"))
     if result["rejected"]:
         lines.append("\n没列出来：" + "、".join(f"{k} {n} 只" for k, n in result["rejected"].items()))
         if result["others"]:
@@ -523,7 +531,7 @@ def run_double_limit_down_screen(
     bars_of: dict[str, list[list[Any]] | None] = {}
 
     def _daily(code: str) -> list[list[Any]] | None:
-        return _safe(f" {code} 日K", lambda: sentinel.fetch_daily_kline(code, count=kline_count, timeout=6.0), None)
+        return _safe(f" {code} 日K", lambda: _twice(lambda: sentinel.fetch_daily_kline(code, count=kline_count, timeout=6.0)), None)
 
     if wanted:
         with ThreadPoolExecutor(max_workers=min(6, len(wanted))) as ex:
@@ -532,10 +540,13 @@ def run_double_limit_down_screen(
     full: list[dict[str, Any]] = []
     near: list[dict[str, Any]] = []
     others: list[dict[str, Any]] = []
+    unread: list[dict[str, Any]] = []
     for item in to_check:
         rows = bars_of.get(_full_code(item))
         if not rows:
-            _reject("K线没取到")
+            _reject("日K没取到")
+            code = str(item.get("c") or "")
+            unread.append({"name": str(item.get("n") or code), "short_code": code, "days": _parse_days_dt(item), "shrunk": None, "gap": "日K没取到，没核对"})
             continue
         found, skipped = check_double_limit_down(item, rows, bars_of.get(sector_of[id(item)]), target_iso)
         if found is None:
@@ -564,7 +575,7 @@ def run_double_limit_down_screen(
         "pool_total": len(pool),
         "candidates": full,
         "near_misses": near,
-        "others": [{k: c[k] for k in ("name", "short_code", "days", "shrunk", "gap")} for c in others],
+        "others": unread + [{k: c[k] for k in ("name", "short_code", "days", "shrunk", "gap")} for c in others],
         "rejected": dict(sorted(rejected.items(), key=lambda kv: -kv[1])),
         "sector_ok": bool(sector_codes),
         "sentiment": sentiment_info,

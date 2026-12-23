@@ -356,6 +356,7 @@
     const full = listOf(r.candidates);
     const near = listOf(r.near_misses);
     const others = listOf(r.others);
+    const unread = others.filter((c) => c.shrunk === null).map((c) => c.name);
     const playbook = (r.playbook || []).filter(Array.isArray);
     const env = pick(r.sentiment);
     const out = Object.entries(pick(r.rejected)).sort((a, b) => b[1] - a[1]);
@@ -364,8 +365,9 @@
         'p',
         null,
         `跌停池 ${r.pool_total || 0} 只，`,
-        full.length + near.length ? `四条都对上 ${full.length} 只，差一条 ${near.length} 只。剩下的你自己筛。` : '没有四条全对上的，也没有只差一条的，次日不用盯。'
+        full.length + near.length ? `四条都对上 ${full.length} 只，差一条 ${near.length} 只。剩下的你自己筛。` : `没有四条全对上的，也没有只差一条的${unread.length ? '' : '，次日不用盯'}。`
       ),
+      unread.length > 0 && h('p', { class: 'flag' }, `日K没取到，没核对，自己看一眼：${unread.join('、')}`),
       r.partial_day && h('p', { class: 'flag' }, '还没收盘，今天的量没走完，缩量看着会比实际好，收盘后再看一遍。'),
       env.summary && h('p', { class: 'muted' }, env.summary),
       candList('四条都对上', full),
