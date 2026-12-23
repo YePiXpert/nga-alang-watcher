@@ -319,48 +319,70 @@
 
   // ------------------------------------------------------------ AI 文档
 
+  const pairList = (rows) =>
+    h(
+      'dl',
+      { class: 'checks' },
+      rows.map(([k, v, miss]) => h('div', { class: miss ? 'is-miss' : '' }, h('dt', null, k), h('dd', null, miss && h('span', { class: 'tag tag-warn' }, '没对上'), v)))
+    );
+
+  const foldList = (title, body) => h('details', { class: 'fold' }, h('summary', null, title, icon('down')), body);
+
+  function candList(title, items) {
+    if (!items.length) return null;
+    return [
+      h('h3', { class: 'cands-title' }, `${title} ${items.length} 只`),
+      h(
+        'ul',
+        { class: 'cands' },
+        items.map((c) =>
+          h(
+            'li',
+            null,
+            h('h4', null, c.name, h('span', { class: 'num muted' }, c.short_code), c.days && h('span', { class: 'tag' }, `等第${c.days === 1 ? '二' : '三'}天开板`)),
+            h('p', { class: 'num lead' }, `收盘 ${fixed(c.close)}，次日跌停价 ${fixed(c.next_dt_price)}`),
+            pairList([
+              ...listOf(c.checks).map((k) => [k.label, k.text, k.ok === false]),
+              ['参考', [`换手 ${fixed(c.turnover)}%`, c.kind].filter(Boolean).join('，')],
+              ...(c.lhb_brief ? [['龙虎榜', c.lhb_brief]] : []),
+            ])
+          )
+        )
+      ),
+    ];
+  }
+
   function screenerDoc(r) {
-    const cands = listOf(r.candidates);
+    const full = listOf(r.candidates);
+    const near = listOf(r.near_misses);
+    const others = listOf(r.others);
+    const playbook = (r.playbook || []).filter(Array.isArray);
     const env = pick(r.sentiment);
     const out = Object.entries(pick(r.rejected)).sort((a, b) => b[1] - a[1]);
     return [
       h(
         'p',
         null,
-        cands.length
-          ? `跌停池 ${r.pool_total || 0} 只，过完六条后剩 ${cands.length} 只。`
-          : `跌停池 ${r.pool_total || 0} 只，没有一只同时满足六条，明日不做。`
+        `跌停池 ${r.pool_total || 0} 只，`,
+        full.length + near.length ? `四条都对上 ${full.length} 只，差一条 ${near.length} 只。剩下的你自己筛。` : '没有四条全对上的，也没有只差一条的，次日不用盯。'
       ),
+      r.partial_day && h('p', { class: 'flag' }, '还没收盘，今天的量没走完，缩量看着会比实际好，收盘后再看一遍。'),
       env.summary && h('p', { class: 'muted' }, env.summary),
-      cands.length > 0 &&
-        h(
-          'ul',
-          { class: 'cands' },
-          cands.map((c) =>
-            h(
-              'li',
-              null,
-              h(
-                'h4',
-                null,
-                c.name,
-                h('span', { class: 'num muted' }, c.short_code),
-                h('span', { class: 'tag' }, c.kind),
-                h('span', { class: 'tag' + (listOf(c.tol_reasons).length || (c.tol_reasons || []).length ? '' : ' tag-accent') }, (c.tol_reasons || []).length ? '一项在容忍区' : '六条全过')
-              ),
-              h(
-                'p',
-                { class: 'num' },
-                `收盘 ${fixed(c.close)}，明日跌停价 ${fixed(c.next_dt_price)}，量比 ${fixed(c.vol_ratio, 3)}（${c.vol_basis || '--'}），换手 ${fixed(c.turnover)}%，${c.streak || 0} 连板`
-              ),
-              h('p', null, `板块 ${c.sector || '--'}${num(c.sector_chg) === null ? '（待核）' : ` ${pct(c.sector_chg)}`}`, (c.tol_reasons || []).length ? `，${c.tol_reasons.join('、')}` : ''),
-              c.lhb_brief && h('p', null, `近 7 日龙虎榜：${c.lhb_brief}`),
-              c.action_hint && h('p', null, c.action_hint)
-            )
-          )
-        ),
+      candList('四条都对上', full),
+      candList('差一条', near),
+      full.length + near.length > 0 && playbook.length > 0 && [h('h3', { class: 'cands-title' }, '怎么做，他的原话'), pairList(playbook)],
+      h(
+        'div',
+        { class: 'folds' },
+        others.length > 0 &&
+          foldList(
+            `没列出来的 ${others.length} 只，各差在哪`,
+            h('ul', { class: 'whynot' }, others.map((c) => h('li', null, h('b', null, c.name), h('span', { class: 'num muted' }, c.short_code), h('span', { class: 'num' }, c.gap))))
+          ),
+        (r.basis || []).length > 0 && foldList('这些条件从哪来', r.basis.map((t) => h('p', null, t)))
+      ),
       out.length > 0 && h('div', { class: 'tally' }, out.map(([k, n]) => h('span', null, `${k} `, h('span', { class: 'num' }, `${n} 只`)))),
-      h('p', { class: 'note' }, '边缘打野模块：只用固定小仓，不计入主仓权限；5%–7% 落袋，不及预期 −2.5% 止损。仅为机械筛选，不构成投资建议。'),
+      h('p', { class: 'note' }, '边缘打野模块，不计入主仓权限。只做机械核对，不构成投资建议。'),
     ];
   }
 

@@ -82,9 +82,9 @@ def run_smoke(out_dir: Path) -> list[Path]:
             "screener": {
                 "date": "2026-12-16",
                 "pool_total": 20,
-                "candidates": [{"code": "sh600712", "name": "南宁百货"}],
+                "near_misses": [{"code": "sh600712", "name": "南宁百货", "days": 1, "close": 4.97, "checks": [{"label": "缩量", "ok": False, "text": "量是 12/15 红K的 0.41 倍，要小于 1/3"}]}],
                 "sentiment": {"summary": "情绪62分(回暖) | 涨停54 跌停20"},
-                "report_text": "【缩量双跌停·12/16】明日观察 1 只（封死型 0 / 常规型 1）\n南宁百货 600712 收盘 4.97",
+                "report_text": "【缩量双跌停·12/16】四条都对上 0 只，差一条 1 只\n1. 南宁百货 600712　收盘 4.97",
             },
             "nightly_review": {
                 "date": "2026-12-15",

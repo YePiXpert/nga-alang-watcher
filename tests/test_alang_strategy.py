@@ -288,7 +288,7 @@ class TestAlangStrategyEngine(unittest.TestCase):
         logger = watcher.setup_logging()
         with (
             patch.object(screener, "fetch_limit_down_pool", return_value=("20261221", [])),
-            patch.object(screener, "fetch_industry_changes", return_value={}),
+            patch.object(screener, "fetch_sector_codes", return_value={}),
             patch.object(screener.core_sentiment, "fetch_market_sentiment", return_value={"ok": False}),
         ):
             res = screener.run_double_limit_down_screen(watcher.default_config(), logger, date_yyyymmdd="20261221", now_bj=now_bj)

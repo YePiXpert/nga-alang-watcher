@@ -240,54 +240,66 @@ def crowd_page(posts: Any, summary: Any, digest: Any, today: str, expanded: bool
     return "".join(out)
 
 
+def _stock_rows(items: List[Dict[str, Any]]) -> str:
+    """一只票一格：名字和价格在上，四条核对逐行列，没对上的用提醒色。"""
+    rows = []
+    for i, c in enumerate(items):
+        close, floor, turnover = (model.number(c.get(k)) for k in ("close", "next_dt_price", "turnover"))
+        days = model.number(c.get("days"))
+        when = f"{SEP}<span class='kind'>等第{'三' if days == 2 else '二'}天开板</span>" if days else ""
+        code = c.get("short_code") or str(c.get("code") or "")[-6:]
+        checks = "".join(
+            f"<div class='{'warn' if k.get('ok') is False else 'sub'}'>{'没对上，' if k.get('ok') is False else ''}{esc(k.get('label'))}：{esc(k.get('text'))}</div>"
+            for k in model.dict_list(c.get("checks"))
+        )
+        facts = [f"换手 {turnover:.2f}%" if turnover is not None else "", str(c.get("kind") or "")]
+        extra = ["参考：" + "，".join(x for x in facts if x) if any(facts) else "", f"近 7 日龙虎榜：{c['lhb_brief']}" if c.get("lhb_brief") else ""]
+        rows.append(
+            f"<tr><td class='{'last' if i == len(items) - 1 else 'row'}'>"
+            f"<div><b>{esc(c.get('name'))}</b>{SEP}<span class='meta'>{esc(code)}</span>{when}</div>"
+            f"<div class='body'>收盘 {'--' if close is None else f'{close:.2f}'}，次日跌停价 {'--' if floor is None else f'{floor:.2f}'}</div>"
+            + checks
+            + "".join(f"<div class='sub'>{esc(x)}</div>" for x in extra if x)
+            + "</td></tr>"
+        )
+    return _table(rows)
+
+
 def screener_page(scr: Any) -> str:
     r = model.as_dict(scr)
     if not r.get("generated_at") and not r.get("report_text"):
         return empty("还没有筛选结果。交易日 20:05 自动筛选，也可以点「立即筛选」。")
-    cands = model.dict_list(r.get("candidates"))
+    full, near, others = (model.dict_list(r.get(k)) for k in ("candidates", "near_misses", "others"))
     pool = int(model.number(r.get("pool_total")) or 0)
     out = [
-        f"<div class='h0'>跌停池 {pool} 只，过完六条后剩 {len(cands)} 只</div>"
-        if cands
-        else f"<div class='h0'>跌停池 {pool} 只，没有一只同时满足六条</div><div class='body'>明日不做。</div>"
+        f"<div class='h0'>跌停池 {pool} 只，四条都对上 {len(full)} 只，差一条 {len(near)} 只</div>"
+        if full or near
+        else f"<div class='h0'>跌停池 {pool} 只，没有四条全对上的，也没有只差一条的</div><div class='body'>次日不用盯。</div>"
     ]
+    if r.get("partial_day"):
+        out.append("<div class='warn'>还没收盘，今天的量没走完，缩量看着会比实际好，收盘后再看一遍。</div>")
     env = str(model.as_dict(r.get("sentiment")).get("summary") or "")
     if env:
         out.append(f"<div class='sub'>{esc(env)}</div>")
-
-    def num(c: Dict[str, Any], key: str, digits: int = 2) -> str:
-        v = model.number(c.get(key))
-        return "--" if v is None else f"{v:.{digits}f}"
-
-    rows = []
-    for i, c in enumerate(cands):
-        tol = [str(x) for x in (c.get("tol_reasons") or [])]
-        cls = "last" if i == len(cands) - 1 else "row"
-        chg, name = model.number(c.get("sector_chg")), str(c.get("sector") or "")
-        sector = f"板块 {name} {'（涨跌待核）' if chg is None else model.pct(chg)}" if name else "板块待核"
-        extra = [f"近 7 日龙虎榜：{c['lhb_brief']}" if c.get("lhb_brief") else "", str(c.get("action_hint") or "")]
-        rows.append(
-            f"<tr><td class='{cls}'>"
-            f"<div><b>{esc(c.get('name'))}</b>{SEP}<span class='meta'>{esc(c.get('short_code') or str(c.get('code') or '')[-6:])}{SEP}{esc(c.get('kind') or '')}</span>{SEP}"
-            f"<span class='{'meta' if tol else 'kind'}'>{'一项在容忍区' if tol else '六条全过'}</span></div>"
-            f"<div class='body'>收盘 {num(c, 'close')}，明日跌停价 {num(c, 'next_dt_price')}，量比 {num(c, 'vol_ratio', 3)}（{esc(c.get('vol_basis') or '--')}），"
-            f"换手 {num(c, 'turnover')}%，{int(model.number(c.get('streak')) or 0)} 连板</div>"
-            f"<div class='sub'>{esc(sector)}{'，' + esc('、'.join(tol)) if tol else ''}</div>"
-            + "".join(f"<div class='sub'>{esc(x)}</div>" for x in extra if x)
-            + "</td></tr>"
-        )
-    if rows:
-        out.append(_table(rows))
+    for title, items in (("四条都对上", full), ("差一条", near)):
+        if items:
+            out.append(f"{GAP}<div class='h'>{title} {len(items)} 只</div>{_stock_rows(items)}")
+    playbook = [x for x in (r.get("playbook") or []) if isinstance(x, (list, tuple)) and len(x) == 2]
+    if (full or near) and playbook:
+        out.append(f"{GAP}<div class='h'>怎么做，他的原话</div>{pairs(playbook, 40)}")
+    if others:
+        out.append(f"{GAP}<div class='h'>没列出来的 {len(others)} 只，各差在哪</div>")
+        out.append(pairs([(c.get("name"), c.get("gap")) for c in others], 84))
     rejected = sorted(model.as_dict(r.get("rejected")).items(), key=lambda kv: -(model.number(kv[1]) or 0))
     if rejected:
-        out.append(f"{GAP if rows else ''}<div class='h'>没过关的原因</div>")
-        cells = [f"<td class='v' width='50%'>{esc(k)}{SEP}{int(model.number(n) or 0)} 只</td>" for k, n in rejected]
-        cells += ["<td></td>"] * (len(cells) % 2)
-        out.append(_table(f"<tr>{a}{b}</tr>" for a, b in zip(cells[::2], cells[1::2])))
-    if not cands and not rejected and r.get("report_text"):
+        tally = "，".join(f"{esc(k)} {int(model.number(n) or 0)} 只" for k, n in rejected)
+        out.append(f"{GAP}<div class='h'>没过关的原因</div><div class='sub'>{tally}</div>")
+    if not full and not near and not rejected and r.get("report_text"):
         out.append(f"<div class='body'>{lines(r['report_text'])}</div>")
-    out.append(f"{GAP}<div class='h0'>纪律</div>")
-    out.append("<div class='sub'>只用固定小仓，不计入主仓权限；5%–7% 落袋，不及预期 −2.5% 止损。仅为机械筛选，不构成投资建议。</div>")
+    basis = [str(x) for x in (r.get("basis") or []) if x]
+    if basis:
+        out.append(f"{GAP}<div class='h'>这些条件从哪来</div>" + "".join(f"<div class='sub'>{esc(x)}</div>" for x in basis))
+    out.append(f"{GAP}<div class='sub'>边缘打野模块，不计入主仓权限。只做机械核对，不构成投资建议。</div>")
     return "".join(out)
 
 

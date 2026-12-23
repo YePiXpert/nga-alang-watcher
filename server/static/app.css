@@ -1690,6 +1690,77 @@ input[aria-invalid="true"] {
   font-size: 14px;
 }
 
+.cands .lead {
+  color: var(--t1);
+  font-size: 16px;
+}
+
+.cands-title {
+  margin-top: 22px;
+  font-size: 17px;
+}
+
+.cands-title + .cands {
+  margin-top: 8px;
+}
+
+.checks {
+  display: grid;
+  gap: 4px;
+  margin-top: 6px;
+  font-size: 15px;
+}
+
+.checks > div {
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr);
+  gap: 10px;
+}
+
+.checks dt {
+  color: var(--t3);
+}
+
+.checks dd .tag {
+  margin-right: 8px;
+}
+
+.folds {
+  margin-top: 20px;
+}
+
+/* 楼友页的折叠块靠负边距收拢，这里两块紧挨着，不能再收 */
+.folds .fold + .fold {
+  margin-top: 0;
+}
+
+.folds .fold > p {
+  padding-bottom: 10px;
+  color: var(--t2);
+  font-size: 15px;
+}
+
+.folds .fold summary .icon {
+  margin-left: auto;
+}
+
+.whynot {
+  display: grid;
+  gap: 8px;
+  padding-bottom: 12px;
+  font-size: 15px;
+}
+
+.whynot li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 10px;
+}
+
+.whynot b {
+  font-weight: 600;
+}
+
 .tally {
   display: flex;
   flex-wrap: wrap;

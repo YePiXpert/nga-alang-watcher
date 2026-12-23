@@ -1566,7 +1566,8 @@ class MonitorManager:
                     watcher.save_state(self.state_path, self.state)
                     self.latest_screen = res
                 cands = res.get("candidates") or []
-                msg = f"缩量双跌停筛选完成（{res.get('date')}）：跌停池 {res.get('pool_total', 0)} 只，入围 {len(cands)} 只"
+                near = res.get("near_misses") or []
+                msg = f"双跌停筛选完成（{res.get('date')}）：跌停池 {res.get('pool_total', 0)} 只，四条都对上 {len(cands)} 只，差一条 {len(near)} 只"
                 if push:
                     msg += "，已推送手机"
                 return True, msg, self.get_sentinel_payload()

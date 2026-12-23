@@ -486,8 +486,9 @@ class TestWebUiServer(unittest.TestCase):
             "generated_at": "2026-12-16 14:15:00",
             "pool_total": 31,
             "candidates": [{"short_code": "002017", "name": "东信和平", "vol_ratio": 0.281}],
-            "rejected": {"黑K之后跌停": 13},
-            "report_text": "【缩量双跌停·12/15】明日观察 1 只\n东信和平 002017",
+            "near_misses": [{"short_code": "000525", "name": "红太阳"}],
+            "rejected": {"没缩量": 21},
+            "report_text": "【缩量双跌停·12/15】四条都对上 1 只，差一条 1 只\n1. 东信和平 002017",
         }
         with (
             patch.object(screener, "run_double_limit_down_screen", return_value=mock_screen),
@@ -496,6 +497,7 @@ class TestWebUiServer(unittest.TestCase):
             code, body = self._req("/api/sentinel/screener", method="POST", payload={"push": True, "date": "20261215"})
         self.assertEqual(code, 200)
         self.assertTrue(body["ok"])
+        self.assertIn("四条都对上 1 只，差一条 1 只，已推送手机", body["message"])
         self.assertEqual(body["sentinel"]["screener"]["pool_total"], 31)
         self.assertIn("东信和平", body["sentinel"]["screener"]["report_text"])
         mock_send_scr.assert_called_once()

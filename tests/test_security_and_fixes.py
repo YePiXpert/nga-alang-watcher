@@ -265,38 +265,16 @@ class TestCoreFixes(unittest.TestCase):
 
 
 class TestScreenerFixes(unittest.TestCase):
-    def test_strict_target_date_rounding_and_sealed_double_tolerance(self) -> None:
-        rows = [
-            ["2026-12-07", "9.50", "9.80", "9.90", "9.40", "100000"],
-            ["2026-12-08", "9.80", "10.00", "10.10", "9.70", "120000"],
-            ["2026-12-09", "10.10", "11.00", "11.00", "10.00", "250000"],
-            ["2026-12-10", "11.10", "12.10", "12.10", "11.00", "350000"],
-            ["2026-12-11", "12.20", "13.31", "13.31", "12.10", "500000"],
-            ["2026-12-14", "13.40", "13.50", "13.70", "13.10", "800000"],
-            ["2026-12-15", "10.45", "10.45", "10.45", "10.45", "120000"],
-        ]
-        # 1. strict_target_date=True 且 K 线缺少目标日必须严格拒绝
-        pool_ok = {"c": "002999", "m": 0, "n": "测试股", "hs": 2.0, "days": 1, "oc": 0, "hybk": "电子"}
-        hit, reason = screener.evaluate_double_limit_down_candidate(
-            pool_ok, rows, sector_chg=-0.5, target_date_iso="2026-12-18", strict_target_date=True
-        )
-        self.assertIsNone(hit)
-        self.assertEqual(reason, "K线缺目标日")
-
-        # 2. 交易所 ROUND_HALF_UP：10.45 * 0.9 = 9.405 -> 9.41
-        hit_r, reason_r = screener.evaluate_double_limit_down_candidate(
-            pool_ok, rows, sector_chg=-0.5, target_date_iso="2026-12-15", strict_target_date=True
-        )
-        self.assertIsNotNone(hit_r, msg=reason_r)
-        self.assertEqual(hit_r["next_dt_price"], 9.41)
-
-        # 3. 封死型同时触发两个容忍项（换手 4.0% > 3.5% + 板块 -2.8% < -2.5%）必须拒绝
-        pool_dual = {"c": "002999", "m": 0, "n": "双容忍测试", "hs": 4.0, "days": 1, "oc": 0, "hybk": "电子"}
-        hit_dual, reason_dual = screener.evaluate_double_limit_down_candidate(
-            pool_dual, rows, sector_chg=-2.8, target_date_iso="2026-12-15", strict_target_date=True
-        )
-        self.assertIsNone(hit_dual)
-        self.assertEqual(reason_dual, "多项踩容忍边界")
+    def test_missing_day_is_rejected_and_price_rounds_half_up(self) -> None:
+        closes = (8.00, 8.10, 8.00, 8.20, 8.10, 8.30, 8.40, 8.80, 9.68, 10.65, 11.61)
+        rows = [[f"2026-12-{d:02d}", round(c - 0.05, 2), c, c, round(c - 0.1, 2), 100000 + 1000 * d] for d, c in enumerate(closes, 1)]
+        rows.append(["2026-12-15", 10.45, 10.45, 10.45, 10.45, 12000])
+        pool = {"c": "002999", "m": 0, "n": "测试股", "hs": 2.0, "days": 1, "oc": 0, "hybk": "电子"}
+        self.assertEqual(screener.check_double_limit_down(pool, rows, None, "2026-12-18"), (None, "K线缺当天"))
+        # 交易所四舍五入：10.45 × 0.9 = 9.405 → 9.41
+        found, reason = screener.check_double_limit_down(pool, rows, None, "2026-12-15")
+        self.assertIsNotNone(found, msg=reason)
+        self.assertEqual(found["next_dt_price"], 9.41)
 
     def test_lhb_historical_upper_bound_and_same_date_merge(self) -> None:
         fake_payload = {

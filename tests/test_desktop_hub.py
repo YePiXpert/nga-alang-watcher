@@ -184,12 +184,15 @@ class TestHtml(unittest.TestCase):
             "pid": 1, "lou": e, "category": e, "body_text": e, "quote_text": e, "quote_author": e, "market_snapshot": e,
             "author_name": e, "post_date": f"{TODAY} 10:00:00", "url": f"javascript:{e}", "image_urls": [f"javascript:{e}", e],
         }
-        cand = {k: e for k in ("name", "short_code", "kind", "sector", "vol_basis", "lhb_brief", "action_hint")}
+        cand = {**{k: e for k in ("name", "short_code", "kind", "lhb_brief")}, "days": 1, "checks": [{"label": e, "text": e, "ok": ok} for ok in (True, False, None)]}
         for page in (
             hub_html.alang_page([post], TODAY),
             hub_html.crowd_page([post], {"hot_topics": [{"topic": e, "count": e}]}, {"content": e, "generated_at": e}, TODAY),
             hub_html.events_page([{"title": e, "body": e, "ai_brief": e, "time_str": e, "category": "system"}], TODAY),
-            hub_html.screener_page({"generated_at": "x", "candidates": [dict(cand, tol_reasons=[e])], "rejected": {e: 1}, "sentiment": {"summary": e}}),
+            hub_html.screener_page({
+                "generated_at": "x", "candidates": [cand], "near_misses": [cand], "others": [{"name": e, "gap": e}], "rejected": {e: 1},
+                "sentiment": {"summary": e}, "playbook": [[e, e], e], "basis": [e],
+            }),
             hub_html.nightly_page({"content": f"【{e}】\n{e}\n• {e}：{e}"}),
             hub_html.ask_page([{"q": e, "a": e, "model": e}, {"q": e, "error": e}, {"q": e}]),
             hub_html.pairs([(e, e, True)], 60),
@@ -225,14 +228,33 @@ class TestHtml(unittest.TestCase):
         self.assertIn("收起", full)
 
     def test_screener_with_and_without_candidates(self) -> None:
-        base = {"generated_at": "x", "pool_total": 23, "rejected": {"量比不合": 3, "换手不合": 9}}
+        base = {"generated_at": "x", "pool_total": 23, "rejected": {"差两条以上": 3, "没缩量": 9}, "playbook": [["买", "「开板的时候买入」"]]}
         none = hub_html.screener_page(base)
-        self.assertIn("没有一只同时满足六条", none)
-        self.assertLess(none.index("换手不合"), none.index("量比不合"), "淘汰原因按数量从多到少")
-        cand = {"name": "某某股份", "code": "sz300001", "close": 9.9, "next_dt_price": None, "sector": "通信", "sector_chg": 1.2, "tol_reasons": []}
-        some = hub_html.screener_page({**base, "candidates": [cand]})
-        for text in ("过完六条后剩 1 只", "300001", "收盘 9.90，明日跌停价 --", "板块 通信 +1.20%", "六条全过"):
-            self.assertIn(text, some)
+        self.assertIn("没有四条全对上的", none)
+        self.assertNotIn("开板的时候买入", none, "没有票的日子不用讲怎么买")
+        self.assertLess(none.index("没缩量"), none.index("差两条以上"), "淘汰原因按数量从多到少")
+
+        def stock(**kw):
+            checks = [{"label": "缩量", "ok": kw.pop("ok"), "text": "量是 12/21 红K的 0.27 倍"}, {"label": "板块", "ok": None, "text": "走势没取到，自己看一眼"}]
+            return {"name": "某某股份", "code": "sz002001", "days": 1, "close": 9.9, "next_dt_price": None, "turnover": 10.4, "kind": "一字跌停", "checks": checks, **kw}
+
+        page = hub_html.screener_page({
+            **base, "partial_day": True, "basis": ["条件出自原文"], "candidates": [stock(ok=True)], "near_misses": [stock(ok=False, name="另一只", days=2)],
+            "others": [{"name": "第三只", "gap": "前一天是黑K"}],
+        })
+        for text in (
+            "四条都对上 1 只，差一条 1 只", "还没收盘", "002001", "等第二天开板", "等第三天开板", "收盘 9.90，次日跌停价 --", "<div class='sub'>缩量：量是 12/21",
+            "<div class='warn'>没对上，缩量：量是 12/21", "<div class='sub'>板块：走势没取到", "参考：换手 10.40%，一字跌停", "开板的时候买入", "第三只", "前一天是黑K", "条件出自原文",
+        ):
+            self.assertIn(text, page)
+        self.assertLess(page.index("某某股份"), page.index("另一只"))
+
+    def test_screener_result_from_an_older_server(self) -> None:
+        old = {"generated_at": "x", "pool_total": 5, "candidates": [{"name": "某某股份", "short_code": "002001", "close": 9.9, "tol_reasons": [], "vol_ratio": 0.2}], "rejected": {}}
+        page = hub_html.screener_page(old)
+        for text in ("某某股份", "002001", "收盘 9.90"):
+            self.assertIn(text, page)
+        self.assertNotIn("None", page)
 
     def test_empty_pages_say_what_to_expect(self) -> None:
         pages = (

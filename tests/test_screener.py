@@ -1,5 +1,7 @@
-import json
+from __future__ import annotations
+
 from datetime import datetime
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -12,167 +14,184 @@ import screener  # noqa: E402
 import sentinel  # noqa: E402
 import watcher  # noqa: E402
 
+CASES = json.loads((Path(__file__).parent / "fixtures" / "double_limit_down.json").read_text(encoding="utf-8"))["cases"]
+
 
 def _bj(year: int, month: int, day: int, hour: int, minute: int) -> datetime:
     return datetime(year, month, day, hour, minute, tzinfo=screener.BEIJING_TZ)
 
 
-class TestDoubleLimitDownScreener(unittest.TestCase):
-    def test_evaluate_real_20261215_cases(self) -> None:
-        # 1) 东信和平 002017（12/15 真实数据）：3连板 + 12/14红K + 12/15 量比~0.281 -> 入围（·）
-        dongxin_pool = {"c": "002017", "m": 0, "n": "东信和平", "hs": 5.65, "days": 1, "oc": 7, "hybk": "通信设备"}
-        dongxin_rows = [
-            ["2026-12-04", "13.66", "13.89", "14.31", "13.37", "855413"],
-            ["2026-12-07", "13.26", "14.17", "14.49", "12.71", "826126"],
-            ["2026-12-08", "13.56", "13.05", "13.67", "12.75", "609147"],
-            ["2026-12-09", "13.09", "14.36", "14.36", "12.85", "565169"],
-            ["2026-12-10", "15.49", "15.80", "15.80", "15.11", "405860"],
-            ["2026-12-11", "16.55", "17.38", "17.38", "16.53", "780669"],
-            ["2026-12-14", "17.07", "17.41", "17.91", "15.99", "1168085"],
-            ["2026-12-15", "16.93", "15.67", "16.95", "15.67", "327901"],
-            ["2026-12-16", "14.10", "15.83", "16.75", "14.10", "858438"],  # 含次日行也能按 target_date_iso 准确定位 12/15
-        ]
-        hit, reason = screener.evaluate_double_limit_down_candidate(
-            dongxin_pool, dongxin_rows, sector_chg=-2.70, target_date_iso="2026-12-15"
-        )
-        self.assertIsNotNone(hit, msg=f"预期东信和平入围，却被剔除：{reason}")
-        self.assertEqual(hit["short_code"], "002017")
-        self.assertEqual(hit["kind"], "常规型")
-        self.assertEqual(hit["badge"], "·")  # 板块 -2.70% 略微在容忍区
-        self.assertEqual(hit["streak"], 3)
-        self.assertAlmostEqual(hit["close"], 15.67, places=2)
-        self.assertAlmostEqual(hit["next_dt_price"], 14.10, places=2)
-        self.assertLessEqual(hit["vol_ratio"], 0.55)
+def _case(name: str, day: str) -> dict:
+    return next(c for c in CASES if c["pool"]["n"] == name and c["day"] == day)
 
-        # 若板块未走弱 (-1.0%) -> 六条全过 ★
-        hit_star, _ = screener.evaluate_double_limit_down_candidate(
-            dongxin_pool, dongxin_rows, sector_chg=-1.0, target_date_iso="2026-12-15"
-        )
-        self.assertEqual(hit_star["badge"], "★")
 
-        # 2) 一鸣食品 605179（12/15 真实数据）：量不够缩 -> 剔除「不叫缩量」
-        yiming_pool = {"c": "605179", "m": 1, "n": "一鸣食品", "hs": 5.90, "days": 1, "oc": 4, "hybk": "饮料乳品"}
-        yiming_rows = [
-            ["2026-12-08", "18.48", "19.68", "19.68", "18.03", "222803"],
-            ["2026-12-09", "20.25", "19.59", "20.97", "18.60", "349902"],
-            ["2026-12-10", "19.00", "21.55", "21.55", "18.94", "305524"],
-            ["2026-12-11", "22.50", "23.71", "23.71", "22.30", "172610"],
-            ["2026-12-14", "24.34", "26.08", "26.08", "24.33", "463481"],
-            ["2026-12-15", "24.51", "23.47", "25.37", "23.47", "236452"],
-        ]
-        # 补充前置天数确保 >= 7 行
-        yiming_rows.insert(0, ["2026-12-07", "17.54", "17.89", "18.33", "17.54", "90161"])
-        hit_ym, reason_ym = screener.evaluate_double_limit_down_candidate(
-            yiming_pool, yiming_rows, sector_chg=-1.5, target_date_iso="2026-12-15"
-        )
-        self.assertIsNone(hit_ym)
-        self.assertEqual(reason_ym, "不叫缩量")
+def _sector_rows(case: dict) -> list[list]:
+    return [[day, close, close, close, close, 1] for day, close in case["sector"]]
 
-        # 3) 证通电子 002197（12/15 真实数据）：前一日大黑K放巨量跌停 -> 剔除「黑K之后跌停」
-        zt_pool = {"c": "002197", "m": 0, "n": "证通电子", "hs": 11.73, "days": 1, "oc": 2, "hybk": "IT服务Ⅱ"}
-        zt_rows = [
-            ["2026-12-08", "10.50", "11.36", "11.52", "9.80", "2230645"],
-            ["2026-12-09", "10.79", "11.00", "12.36", "10.51", "2327588"],
-            ["2026-12-10", "10.98", "11.15", "11.95", "10.54", "2182364"],
-            ["2026-12-11", "10.60", "10.65", "11.68", "10.04", "2193698"],
-            ["2026-12-14", "10.91", "9.59", "11.14", "9.59", "1966416"],
-            ["2026-12-15", "9.12", "8.63", "9.22", "8.63", "626324"],
-        ]
-        zt_rows.insert(0, ["2026-12-07", "9.54", "10.89", "10.89", "9.22", "2383557"])
-        hit_zt, reason_zt = screener.evaluate_double_limit_down_candidate(
-            zt_pool, zt_rows, sector_chg=-1.0, target_date_iso="2026-12-15"
-        )
-        self.assertIsNone(hit_zt)
-        self.assertEqual(reason_zt, "黑K之后跌停")
 
-    def test_sealed_type_filters_and_schedule_dedup(self) -> None:
-        # 封死型一字跌停（高换手/低换手、连板段天量对比）
-        sealed_pool = {"c": "002999", "m": 0, "n": "封死测试", "hs": 2.1, "days": 1, "oc": 0, "hybk": "机械"}
-        sealed_rows = [
-            ["2026-12-08", "10.00", "10.00", "10.10", "9.90", "100000"],
-            ["2026-12-09", "10.20", "11.00", "11.00", "10.10", "300000"],
-            ["2026-12-10", "11.20", "12.10", "12.10", "11.10", "500000"],
-            ["2026-12-11", "12.50", "13.31", "13.31", "12.40", "700000"],
-            ["2026-12-14", "13.50", "13.60", "13.80", "13.20", "1000000"],  # 天量红K
-            ["2026-12-15", "12.24", "12.24", "12.24", "12.24", "80000"],    # 极度缩量一字跌停
-        ]
-        sealed_rows.insert(0, ["2026-12-07", "9.90", "10.00", "10.10", "9.80", "80000"])
-        hit, _ = screener.evaluate_double_limit_down_candidate(sealed_pool, sealed_rows, sector_chg=-0.5, target_date_iso="2026-12-15")
-        self.assertIsNotNone(hit)
-        self.assertEqual(hit["kind"], "封死型")
-        self.assertEqual(hit["badge"], "★")
+def _check(case: dict, rows=None, sector="same", day=None, **pool):
+    sector_rows = _sector_rows(case) if sector == "same" else sector
+    return screener.check_double_limit_down({**case["pool"], **pool}, rows or case["rows"], sector_rows, day or case["day"])
 
-        # 板块暴跌剔除
-        hit_bad_sec, r_sec = screener.evaluate_double_limit_down_candidate(sealed_pool, sealed_rows, sector_chg=-4.0, target_date_iso="2026-12-15")
-        self.assertIsNone(hit_bad_sec)
-        self.assertEqual(r_sec, "板块走弱")
 
-        # ST / 20cm 剔除
-        st_hit, st_r = screener.evaluate_double_limit_down_candidate({"c": "300123", "n": "创业测试", "days": 1}, sealed_rows)
-        self.assertIsNone(st_hit)
-        self.assertEqual(st_r, "ST/非主板")
+def _group(found: dict | None) -> str:
+    if found is None:
+        return "跳过"
+    if not found["shrunk"] or found["misses"] > 1:
+        return "不列"
+    return "差一条" if found["misses"] else "对上"
 
-        # 定时窗口 & 去重逻辑
-        logger = watcher.setup_logging()
-        cfg = watcher.default_config()
-        cfg["screener"] = screener.default_screener_config()
-        state: dict = {}
-        pushed: list[tuple[str, str]] = []
 
-        def fake_notify(t, b, u, ncfg, log, **kw):
-            pushed.append((t, kw.get("group", "")))
-            return ["bark"]
+class TestAgainstHisOwnWords(unittest.TestCase):
+    """拿阿狼举例、点名、买过和否掉的票验收：规则可以比他宽，不能比他自己做过的还严。"""
 
-        with tempfile.TemporaryDirectory() as td:
-            scr_path = Path(td) / "latest_screener.json"
-            with (
-                patch.object(screener, "fetch_limit_down_pool", return_value=("20261216", [sealed_pool])),
-                patch.object(screener, "fetch_industry_changes", return_value={"机械": -0.5}),
-                patch.object(sentinel, "fetch_daily_kline", return_value=sealed_rows),
-                patch.object(screener, "fetch_stock_lhb_brief", return_value="12-15 净买+3200万（1家机构买入）"),
-            ):
-                # 周末跳过
-                self.assertIsNone(screener.check_screener_once(cfg, state, scr_path, logger, now_ts=_bj(2026, 12, 19, 20, 10).timestamp(), notify_fn=fake_notify))
-                # 盘中 force=True 不锁定今晚自动触发
-                r_day = screener.check_screener_once(cfg, state, scr_path, logger, now_ts=_bj(2026, 12, 16, 14, 15).timestamp(), force=True, push_override=False, notify_fn=fake_notify)
-                self.assertIsNotNone(r_day)
-                self.assertNotIn("last_run_date", state.get("screener", {}))
-                self.assertEqual(len(pushed), 0)
+    def test_stocks_he_named_or_traded_are_listed(self) -> None:
+        for key, gap in {
+            ("盛新锂能", "2025-11-21"): "",
+            ("烽火通信", "2026-01-15"): "",
+            ("巨力索具", "2026-01-15"): "",
+            ("海格通信", "2026-01-15"): "",
+            ("英维克", "2026-04-21"): "",
+            ("龙州股份", "2025-12-16"): "板块 20 日 -3.9%",
+            ("中曼石油", "2026-02-02"): "前一天是黑K",
+            ("洲际油气", "2026-02-02"): "前一天是黑K",
+            ("再升科技", "2026-05-29"): "量是红K的 0.37 倍",
+            ("再升科技", "2026-06-01"): "量是红K的 0.37、0.03 倍",
+        }.items():
+            with self.subTest(key):
+                found, _ = _check(_case(*key))
+                self.assertEqual((_group(found), found["gap"]), ("差一条" if gap else "对上", gap))
 
-                # 晚间 20:10 自动触发并推送 + 锁定当日
-                r_night = screener.check_screener_once(cfg, state, scr_path, logger, now_ts=_bj(2026, 12, 16, 20, 10).timestamp(), notify_fn=fake_notify)
-                self.assertIsNotNone(r_night)
-                self.assertEqual(len(r_night["candidates"]), 1)
-                self.assertIn("1家机构买入", r_night["candidates"][0]["lhb_brief"])
-                self.assertEqual(state["screener"]["last_run_date"], "2026-12-16")
-                self.assertEqual(len(pushed), 1)
-                self.assertEqual(pushed[0][1], "NGA-Screener")
-                self.assertTrue(scr_path.exists())
+    def test_stocks_he_turned_down_are_not_presented_as_a_match(self) -> None:
+        for key, group, gap in (
+            (("一鸣食品", "2026-12-15"), "不列", "量是红K的 0.51 倍"),
+            (("证通电子", "2026-12-15"), "不列", "前一天是黑K、10 日只涨 12%"),
+            (("华东重机", "2026-12-15"), "不列", "量是红K的 2.02 倍、前一天是黑K"),
+            (("华东重机", "2026-12-16"), "不列", "量是红K的 2.02、0.21 倍、前一天是黑K"),
+            (("顺灏股份", "2026-01-14"), "不列", "量是红K的 0.38、0.67 倍"),
+            (("立昂微", "2026-07-02"), "不列", "量是红K的 0.69 倍、10 日只涨 20%"),
+            (("峨眉山Ａ", "2026-12-16"), "差一条", "量是红K的 0.42 倍"),
+        ):
+            with self.subTest(key):
+                found, _ = _check(_case(*key))
+                self.assertEqual((_group(found), found["gap"]), (group, gap))
 
-                # 同晚第二次静默
-                self.assertIsNone(screener.check_screener_once(cfg, state, scr_path, logger, now_ts=_bj(2026, 12, 16, 20, 20).timestamp(), notify_fn=fake_notify))
+    def test_stocks_the_old_rules_dropped(self) -> None:
+        for name, ratio, floor in (("二六三", 0.274, 6.67), ("汇源通信", 0.33, 10.22)):
+            with self.subTest(name):
+                found, _ = _check(_case(name, "2026-12-22"))
+                self.assertEqual(_group(found), "对上")
+                self.assertEqual((found["vol_ratio"], found["next_dt_price"], found["vol_basis"]), (ratio, floor, "对比 12/21 红K"))
 
-    def test_qq_sina_sector_fetch_and_prefix_matching(self) -> None:
-        smap = {
-            "通信设备": 2.89,
-            "照明设备Ⅱ": -0.45,
-            "IT服务Ⅱ": 0.30,
-            "房地产开发": -1.17,
-            "家电零部件Ⅱ": -1.04,
-            "旅游及景区": -1.90,
-            "一般零售": -2.06,
-        }
-        self.assertEqual(screener.lookup_sector_change("通信设备", smap), 2.89)
-        self.assertEqual(screener.lookup_sector_change("照明设备", smap), -0.45)
-        self.assertEqual(screener.lookup_sector_change("IT服务Ⅱ", smap), 0.30)
-        self.assertEqual(screener.lookup_sector_change("房地产开", smap), -1.17)
-        self.assertEqual(screener.lookup_sector_change("家电零部", smap), -1.04)
-        self.assertEqual(screener.lookup_sector_change("旅游及景", smap), -1.90)
-        self.assertEqual(screener.lookup_sector_change("一般零售", smap), -2.06)
+    def test_one_he_bought_against_his_own_text_is_still_explained(self) -> None:
+        found, _ = _check(_case("圣阳股份", "2026-04-21"))
+        self.assertTrue(found["shrunk"])
+        self.assertEqual(found["gap"], "量是红K的 0.49 倍、前一天是黑K")
 
-        class _FakeResp:
-            def __init__(self, raw: bytes):
-                self._raw = raw
+
+class TestRules(unittest.TestCase):
+    BASE = _case("二六三", "2026-12-22")  # 前一天红K 7.70 → 8.23，量 5203188；当天跌停收 7.41
+
+    def _rows(self, prev=None, prev_vol=None, today_vol=None) -> list[list]:
+        rows = [list(r) for r in self.BASE["rows"]]
+        if prev:
+            rows[-2][1:5] = prev
+        if prev_vol:
+            rows[-2][5] = prev_vol
+        if today_vol:
+            rows[-1][5] = today_vol
+        return rows
+
+    def _verdict(self, **kw) -> tuple[str, str]:
+        found, _ = _check(self.BASE, **kw)
+        return _group(found), found["reason"]
+
+    def test_turnover_and_a_bad_sector_day_no_longer_reject(self) -> None:
+        crash = _sector_rows(self.BASE)
+        crash[-1][1:5] = [crash[-2][2] * 0.9] * 4
+        found, _ = _check(self.BASE, sector=crash, hs=30.0)
+        self.assertEqual(_group(found), "对上")
+        self.assertEqual((found["turnover"], found["sector_chg"]), (30.0, -10.0))
+
+    def test_volume_lines_are_one_third_and_one_half(self) -> None:
+        for today, want in ((1_734_395, ("对上", "")), (1_734_396, ("差一条", "缩量")), (2_601_593, ("差一条", "缩量")), (2_601_594, ("不列", "缩量"))):
+            with self.subTest(today):
+                self.assertEqual(self._verdict(rows=self._rows(today_vol=today)), want)
+
+    def test_the_day_before_must_be_red_and_heavy(self) -> None:
+        self.assertEqual(self._verdict(rows=self._rows(prev=[8.24, 8.23, 8.30, 7.46])), ("差一条", "前一天"))
+        found, _ = _check(self.BASE, rows=self._rows(prev_vol=600_000, today_vol=100_000))
+        self.assertEqual((_group(found), found["gap"]), ("差一条", "前一天红K没放量"))
+
+    def test_flat_candle_takes_its_colour_from_the_day_before(self) -> None:
+        up, _ = _check(self.BASE, rows=self._rows(prev=[8.23, 8.23, 8.23, 7.90]))
+        self.assertEqual(_group(up), "对上", "T 字涨停算红K")
+        rows = self._rows(prev=[7.70, 7.70, 7.70, 7.60])
+        rows[-1][1:5] = [6.93] * 4
+        down, _ = _check(self.BASE, rows=rows)
+        self.assertEqual((down["gap"], down["kind"]), ("前一天是黑K", "一字跌停"))
+        self.assertEqual(down["vol_basis"], "对比 12/18 红K", "前一天是黑K时，和更早的那根红K比")
+
+    def test_rally_line(self) -> None:
+        for start, want in ((6.33, ("对上", "")), (6.34, ("差一条", "个股"))):  # 涨到 8.23 分别是 +30.02% 和 +29.81%
+            rows = self._rows()
+            for r in rows[-12:-2]:
+                r[1:5] = [start] * 4
+            with self.subTest(start):
+                self.assertEqual(self._verdict(rows=rows), want)
+
+    def test_missing_sector_is_left_to_the_reader(self) -> None:
+        for sector in (None, [], _sector_rows(self.BASE)[-10:]):
+            found, _ = _check(self.BASE, sector=sector)
+            self.assertEqual((_group(found), found["sector_chg"]), ("对上", None))
+            self.assertIsNone(found["checks"][-1]["ok"])
+            self.assertIn("没取到", found["checks"][-1]["text"])
+        falling = _sector_rows(self.BASE)
+        falling[0][1:5] = [9999.0] * 4
+        self.assertEqual(self._verdict(sector=falling), ("差一条", "板块"))
+
+    def test_what_is_skipped_outright(self) -> None:
+        not_limit = self._rows()
+        not_limit[-1][2] = 8.00
+        for want, kw in (
+            ("ST/非主板", {"n": "*ST二六三"}),
+            ("ST/非主板", {"n": "二六三退"}),
+            ("ST/非主板", {"c": "300467"}),
+            ("ST/非主板", {"c": "688467"}),
+            ("ST/非主板", {"c": ""}),
+            ("跌停已满三天", {"days": 3}),
+            ("K线缺当天", {"day": "2026-12-23"}),
+            ("K线不足", {"rows": self.BASE["rows"][-10:]}),
+            ("K线未跌停", {"rows": not_limit}),
+            ("K线未跌停", {"days": 2}),
+        ):
+            with self.subTest(want=want, change=next(iter(kw))):
+                self.assertEqual(_check(self.BASE, **kw), (None, want))
+
+    def test_later_bars_never_leak_in(self) -> None:
+        future = self.BASE["rows"] + [["2026-12-23", 6.67, 7.30, 7.60, 6.67, 9_900_000]]
+        self.assertEqual(_check(self.BASE, rows=future), _check(self.BASE))
+
+    def test_dirty_pool_numbers(self) -> None:
+        found, _ = _check(self.BASE, hs="nan", oc="x", days=None)
+        self.assertEqual((found["turnover"], found["oc"], found["days"], found["kind"]), (0.0, 0, 1, "封住后没开过"))
+
+
+class TestSectors(unittest.TestCase):
+    NAMES = ("通信设备", "照明设备Ⅱ", "IT服务Ⅱ", "房地产开发", "房地产服务", "家电零部件Ⅱ", "旅游及景区", "通信")
+
+    def test_names_cut_to_four_characters_still_match(self) -> None:
+        for hybk, want in (
+            ("通信设备", "通信设备"), ("照明设备", "照明设备Ⅱ"), ("IT服务Ⅱ", "IT服务Ⅱ"), ("房地产开", "房地产开发"),
+            ("家电零部", "家电零部件Ⅱ"), ("旅游及景", "旅游及景区"), ("白酒", ""), ("", ""),
+        ):
+            with self.subTest(hybk):
+                self.assertEqual(screener.match_sector(hybk, self.NAMES), want)
+
+    def test_codes_prefer_the_finer_level_and_survive_a_failed_page(self) -> None:
+        class _Resp:
+            def __init__(self, rows):
+                self._raw = json.dumps({"data": {"rank_list": rows}}).encode("utf-8")
 
             def __enter__(self):
                 return self
@@ -183,28 +202,142 @@ class TestDoubleLimitDownScreener(unittest.TestCase):
             def read(self):
                 return self._raw
 
-        def fake_urlopen_qq(req, timeout=8.0):
-            u = req.full_url
-            if "board_type=hy2" in u:
-                return _FakeResp(json.dumps({"data": {"rank_list": [{"name": "通信设备", "zdf": 2.89}]}}).encode("utf-8"))
-            if "board_type=hy" in u:
-                return _FakeResp(json.dumps({"data": {"rank_list": [{"name": "通信", "zdf": 2.94}]}}).encode("utf-8"))
-            raise RuntimeError("unexpected")
+        def fake_urlopen(req, timeout=8.0):
+            url = req.full_url
+            if "board_type=hy2" in url and "offset=0" in url:
+                return _Resp([{"name": "综合", "code": "pt01801231"}, {"name": "坏代码", "code": "../x"}, "脏数据"])
+            if "board_type=hy2" in url:
+                raise TimeoutError("down")
+            return _Resp([{"name": "综合", "code": "pt01801230"}, {"name": "通信", "code": "pt01801770"}])
 
-        with patch.object(screener.urllib_request, "urlopen", side_effect=fake_urlopen_qq):
-            got = screener.fetch_industry_changes()
-        self.assertEqual(got["通信设备"], 2.89)
-        self.assertEqual(got["通信"], 2.94)
+        with patch.object(screener.urllib_request, "urlopen", side_effect=fake_urlopen):
+            self.assertEqual(screener.fetch_sector_codes(), {"综合": "pt01801231", "通信": "pt01801770"})
 
-        # 腾讯异常时降级至新浪接口
-        def fake_urlopen_sina(req, timeout=8.0):
-            if "newSinaHy" in req.full_url:
-                return _FakeResp('var S_Finance_bankuai_sinaindustry = {"new_dzxx":"new_dzxx,电子信息,10,1,0,0.45"}'.encode("gbk"))
-            raise TimeoutError("qq down")
 
-        with patch.object(screener.urllib_request, "urlopen", side_effect=fake_urlopen_sina):
-            got_fb = screener.fetch_industry_changes()
-        self.assertEqual(got_fb["电子信息"], 0.45)
+class TestRunAndPush(unittest.TestCase):
+    HIT = _case("二六三", "2026-12-22")
+
+    def _run(self, pool, bars=None, now=None, sentiment=None, push_when_empty=True, state=None, **kw):
+        """跑真正的入口，只把行情接口换掉；返回 (结果, 推送, 状态)。"""
+        cfg = watcher.default_config()
+        cfg["screener"] = {**screener.default_screener_config(), "push_when_empty": push_when_empty}
+        state = {} if state is None else state
+        pushed: list[tuple[str, str]] = []
+
+        def fake_notify(title, body, url, ncfg, log, **meta):
+            pushed.append((title, body))
+            self.assertEqual((meta["group"], meta["category"]), ("NGA-Screener", "screener"))
+            return ["bark"]
+
+        def fake_bars(code, count=80, timeout=6.0, fq=None):
+            if code.startswith("pt"):
+                return _sector_rows(self.HIT)
+            rows = (bars or {}).get(code, self.HIT["rows"])
+            if isinstance(rows, Exception):
+                raise rows
+            return rows
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "latest_screener.json"
+            with (
+                patch.object(screener, "fetch_limit_down_pool", return_value=("20261222", pool)),
+                patch.object(screener, "fetch_sector_codes", return_value={"通信服务": "pt01801223"}),
+                patch.object(screener.core_sentiment, "fetch_market_sentiment", return_value=sentiment or {"ok": False}),
+                patch.object(screener, "fetch_stock_lhb_brief", return_value="12-21 净买-2614万"),
+                patch.object(sentinel, "fetch_daily_kline", side_effect=fake_bars),
+            ):
+                result = screener.check_screener_once(
+                    cfg, state, path, watcher.setup_logging(), now_ts=(now or _bj(2026, 12, 22, 20, 10)).timestamp(), notify_fn=fake_notify, **kw
+                )
+            self.assertEqual(screener.load_latest_screen(path) if path.exists() else None, result, "存盘的和返回的一致")
+        return result, pushed, state
+
+    def _stocks(self, *specs: tuple[str, int]) -> tuple[list[dict], dict[str, list]]:
+        """照着二六三造几只票，只改名字和当天的量。"""
+        pool, bars = [], {}
+        for i, (name, volume) in enumerate(specs):
+            code = f"0024{i:02d}"
+            rows = [list(r) for r in self.HIT["rows"]]
+            rows[-1][5] = volume
+            pool.append({**self.HIT["pool"], "c": code, "n": name})
+            bars[f"sz{code}"] = rows
+        return pool, bars
+
+    def test_report_says_what_matters(self) -> None:
+        pool, bars = self._stocks(("差一条股", 2_300_000), ("放量股", 5_000_000))
+        pool += [{**self.HIT["pool"], "c": "002999", "n": "ST某某"}, {**self.HIT["pool"], "c": "002998", "n": "四连跌", "days": 4}, self.HIT["pool"]]
+        result, pushed, _ = self._run(pool, bars, sentiment={"ok": True, "summary": "情绪62分"})
+        self.assertEqual([c["name"] for c in result["candidates"]], ["二六三"])
+        self.assertEqual([c["name"] for c in result["near_misses"]], ["差一条股"])
+        self.assertEqual([(c["name"], c["gap"]) for c in result["others"]], [("放量股", "量是红K的 0.96 倍")])
+        self.assertEqual(result["rejected"], {"ST/非主板": 1, "跌停已满三天": 1, "没缩量": 1})
+        self.assertFalse(result["partial_day"])
+        title, body = pushed[0]
+        self.assertEqual(title, "[双跌停筛选·12-22] 对上 1 只：二六三；差一条 1 只：差一条股")
+        for text in (
+            "【缩量双跌停·12/22】四条都对上 1 只，差一条 1 只", "短线生态：情绪62分", "1. 二六三 002467　收盘 7.41，次日跌停价 6.67，等第二天开板",
+            "   缩量：量是 12/21 红K的 0.27 倍\n", "   差在缩量：量是 12/21 红K的 0.44 倍，要小于 1/3", "前一天：红K +6.5%，量是 20 日均量的 3.1 倍",
+            "个股：10 日涨 96%，6 个涨停，最长 3 连板", "板块：通信服务 20 日 +1.1%，跌停当天 -1.3%", "参考：换手 10.41%，封住后没开过",
+            "近7日龙虎榜：12-21 净买-2614万", "「第二天或第三天的打开跌停板的时候买入」", "没缩量 1 只", "边缘打野模块",
+        ):
+            self.assertIn(text, body)
+        self.assertNotIn("止损", body, "他没给过止损数字，不替他编")
+
+    def test_nothing_found(self) -> None:
+        pool, bars = self._stocks(("放量股", 5_000_000))
+        _, pushed, _ = self._run(pool, bars)
+        self.assertEqual(pushed[0][0], "[双跌停筛选·12-22] 没有对得上的")
+        self.assertIn("次日不用盯", pushed[0][1])
+        self.assertNotIn("怎么做", pushed[0][1])
+        self.assertEqual(self._run(pool, bars, push_when_empty=False)[1], [])
+
+    def test_a_single_near_one_is_worth_a_push(self) -> None:
+        _, pushed, _ = self._run(*self._stocks(("差一条股", 2_300_000)), push_when_empty=False)
+        self.assertEqual(pushed[0][0], "[双跌停筛选·12-22] 差一条 1 只：差一条股")
+
+    def test_two_misses_are_named_but_not_detailed(self) -> None:
+        pool, bars = self._stocks(("差两条股", 2_300_000), ("放量股", 5_000_000))
+        bars["sz002400"][-2][1] = 8.30  # 前一天改成黑K
+        result, pushed, _ = self._run(pool, bars)
+        self.assertEqual(result["rejected"], {"差两条以上": 1, "没缩量": 1})
+        self.assertEqual([c["name"] for c in result["others"]], ["差两条股", "放量股"])
+        self.assertIn("差两条以上，只报名字：差两条股\n", pushed[0][1])
+
+    def test_long_lists_are_sorted_and_capped(self) -> None:
+        result, pushed, _ = self._run(*self._stocks(*((f"股票{i}", 1_400_000 - i * 20_000) for i in range(10))))
+        self.assertEqual([c["name"] for c in result["candidates"]], [f"股票{i}" for i in range(9, -1, -1)])
+        title, body = pushed[0]
+        self.assertEqual(title, "[双跌停筛选·12-22] 对上 10 只：股票9、股票8、股票7 等")
+        self.assertIn("8. 股票2 ", body)
+        self.assertNotIn("股票1 ", body)
+        self.assertIn("另有 2 只", body)
+
+    def test_usual_push_fits_the_phone_limit(self) -> None:
+        """Bark 正文超过 3400 字节会被截断；列三只票的一晚要能完整送到。"""
+        _, pushed, _ = self._run(*self._stocks(("甲甲甲甲", 1_400_000), ("乙乙乙乙", 1_500_000), ("丙丙丙丙", 2_300_000)))
+        self.assertLess(len(pushed[0][1].encode("utf-8")), 3000)
+
+    def test_broken_feeds_do_not_stop_the_run(self) -> None:
+        bad = {**self.HIT["pool"], "c": "002777", "n": "拉不到"}
+        result, _, _ = self._run([bad, self.HIT["pool"]], {"sz002777": TimeoutError("down")})
+        self.assertEqual((result["rejected"], len(result["candidates"])), ({"K线没取到": 1}, 1))
+
+    def test_running_before_the_close_is_flagged(self) -> None:
+        result, pushed, state = self._run([self.HIT["pool"]], now=_bj(2026, 12, 22, 14, 15), force=True, push_override=True)
+        self.assertTrue(result["partial_day"])
+        self.assertIn("还没收盘", pushed[0][1])
+        self.assertNotIn("last_run_date", state["screener"], "白天手动跑，不占用今晚的自动推送")
+        result, _, _ = self._run([self.HIT["pool"]], now=_bj(2026, 12, 23, 10, 0), force=True, push_override=False, date_yyyymmdd="20261222")
+        self.assertFalse(result["partial_day"], "补看过去某天，量是完整的")
+
+    def test_nightly_schedule_runs_once(self) -> None:
+        pool = [self.HIT["pool"]]
+        self.assertEqual(self._run(pool, now=_bj(2026, 12, 19, 20, 10))[:2], (None, []), "周六")
+        self.assertEqual(self._run(pool, now=_bj(2026, 12, 22, 19, 0))[:2], (None, []), "没到点")
+        _, pushed, state = self._run(pool)
+        self.assertEqual((len(pushed), state["screener"]["last_run_date"]), (1, "2026-12-22"))
+        self.assertEqual(self._run(pool, now=_bj(2026, 12, 22, 20, 20), state=state)[:2], (None, []), "同晚不重跑")
+        self.assertEqual(self._run(pool, now=_bj(2026, 12, 23, 20, 10))[:2], (None, []), "接口还停在昨天：当作休市")
 
 
 if __name__ == "__main__":
