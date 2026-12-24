@@ -18,6 +18,7 @@
   <script defer src="{{static:js/core.js}}"></script>
   <script defer src="{{static:js/posts.js}}"></script>
   <script defer src="{{static:js/market.js}}"></script>
+  <script defer src="{{static:js/alang.js}}"></script>
   <script defer src="{{static:js/indices.js}}"></script>
   <script defer src="{{static:js/crowd.js}}"></script>
   <script defer src="{{static:js/settings.js}}"></script>
@@ -94,6 +95,35 @@
 
       <section data-view="market" aria-labelledby="hMarket" hidden>
         <h1 id="hMarket" class="sr-only">盘面</h1>
+        <section class="panel wolf" aria-labelledby="hWolf">
+          <div class="head"><h2 id="hWolf">AI 阿狼</h2><span id="wolfNote" class="note"></span></div>
+          <div id="wolfOff" hidden>
+            <p>盘中一直看着量、大光和 170，按阿狼写过的规矩提前说到什么条件该做什么，条件到了马上推送。每个判断都附他的原话和日期。</p>
+            <p class="note">这是 AI 按他的话推演，不是他本人，会错。用的是「设置」里填的 AI 密钥，一天大约一两元，持仓不会发给 AI。</p>
+            <button id="wolfStart" class="btn btn-primary" type="button"><span class="btn-label">打开</span></button>
+          </div>
+          <div id="wolfBody" hidden>
+            <div class="wolf-grid">
+              <div>
+                <div id="wolfNow" class="wolf-now" aria-live="polite"></div>
+                <p id="wolfBought" class="wolf-miss" hidden></p>
+              </div>
+              <div id="wolfWait">
+                <h3>在等的条件</h3>
+                <div id="wolfPlans" class="wolf-list"></div>
+              </div>
+            </div>
+            <details class="fold" id="wolfBoardFold"><summary>他最近一直盯的条件<span id="wolfBoardNote" class="note"></span><svg class="icon icon-s" data-icon="down" aria-hidden="true"></svg></summary><div id="wolfBoard" class="wolf-list"></div></details>
+            <details class="fold" id="wolfLogFold"><summary>今天提醒过的<span id="wolfLogNote" class="note"></span><svg class="icon icon-s" data-icon="down" aria-hidden="true"></svg></summary><div id="wolfLog" class="wolf-list"></div></details>
+            <details class="fold"><summary>推送和花费<span class="note"></span><svg class="icon icon-s" data-icon="down" aria-hidden="true"></svg></summary>
+              <div class="burst-push"><label for="wolfPush">提醒推送到手机</label><input id="wolfPush" class="switch" type="checkbox" role="switch"></div>
+              <p id="wolfCost" class="note"></p>
+              <p id="wolfFrom" class="note"></p>
+              <button id="wolfStop" class="btn" type="button"><span class="btn-label">关掉 AI 阿狼</span></button>
+            </details>
+            <p class="note wolf-caution">AI 按他说过的话推演，不是他本人，会错。</p>
+          </div>
+        </section>
         <div class="market-bar">
           <div class="seg market-tabs" id="marketTabs" role="group" aria-label="盘面内容">
             <button type="button" data-value="levels" aria-pressed="true">价位</button>

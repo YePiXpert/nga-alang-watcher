@@ -38,6 +38,7 @@
     $('login').hidden = true;
     $('app').hidden = false;
     route();
+    emit('view', state.view); // 重新登录后还在原来那页，靠这句让停下的刷新接着走
     tick();
   }
 
@@ -82,6 +83,7 @@
     }
     title();
     App.views[view].show(arg);
+    if (changed) emit('view', view);
     if (changed) window.scrollTo(0, scrolls[view] || 0);
     else if (argChanged && view === 'settings') window.scrollTo(0, 0);
     refresh();

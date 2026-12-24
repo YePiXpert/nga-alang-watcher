@@ -1484,6 +1484,9 @@ def _check_channel_json_ok(channel: str, resp_json: dict[str, Any] | None) -> No
             raise RuntimeError(f"PushPlus 返回错误 code={resp_json.get('code')}: {resp_json.get('msg', '')}")
 
 
+PUSH_KEYS = ("bark_url", "feishu_webhook", "dingtalk_webhook", "wecom_webhook", "pushplus_token", "serverchan_sendkey")  # 填了哪个就往哪推
+
+
 def send_notifications(
     title: str,
     body: str,
@@ -1498,8 +1501,12 @@ def send_notifications(
     category: str = "",
     symbol: str = "",
     ai_brief: str = "",
+    event: bool = True,
 ) -> list[str]:
-    """并发向所有已启用渠道推送消息，校验 HTTP 200 业务返回码，并对 timeSensitive 强告警短重试。"""
+    """并发向所有已启用渠道推送消息，校验 HTTP 200 业务返回码，并对 timeSensitive 强告警短重试。
+
+    event=False 给补推用：桌面端第一次就收到了，不再发一遍。
+    """
     sent: list[str] = []
     max_attempts = 2 if level == "timeSensitive" else 1
 
@@ -1653,6 +1660,8 @@ def send_notifications(
                 if fut.result():
                     sent.append(ch_name)
 
+    if not event:
+        return sent
     _emit_event(
         title=title,
         body=body,

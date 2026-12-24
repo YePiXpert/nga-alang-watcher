@@ -18,7 +18,7 @@ import argparse
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 import gzip
 import hmac
 from http import cookies as http_cookies
@@ -33,12 +33,12 @@ import signal
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib import parse as urllib_parse
 import zlib
 
 from core import ai_text, event_bus, market_data, market_view, sync_schema
-from server import etf_burst, index_compare, security as server_security, web_static
+from server import alang_watch, etf_burst, index_compare, security as server_security, web_static
 import watcher
 import sentinel
 import screener
@@ -151,6 +151,10 @@ class MonitorManager:
         self.latest_screen: dict[str, Any] = screener.load_latest_screen(self.screener_path)
         self.index_board = index_compare.IndexBoard(self.logger)
         self.burst_watch = etf_burst.BurstWatch(self.logger)
+        self.alang = alang_watch.AlangWatch(self.logger, self.logs_dir / "alang_ai.json")
+        self._alang_thread: threading.Thread | None = None
+        self._alang_turn = threading.Lock()  # 停了马上又启动时，上一个线程可能还没走完这一步，不能一起看盘
+        self._alang_push: threading.Thread | None = None  # 正在往手机上推的
         self.event_bus = event_bus.EventBus(self.logs_dir / "events.jsonl")
         self._event_sink = self._on_watcher_event
         watcher.set_event_sink(self._event_sink)
@@ -702,6 +706,8 @@ class MonitorManager:
             self._burst_stop.set()
             self._burst_stop = threading.Event()
             threading.Thread(target=self._burst_loop, args=(self._burst_stop,), daemon=True, name="etf-burst-alert").start()
+            self._alang_thread = threading.Thread(target=self._alang_loop, args=(self._burst_stop,), daemon=True, name="alang-watch")
+            self._alang_thread.start()
             return True, "高频监控已启动"
 
     def stop(self) -> tuple[bool, str]:
@@ -1031,6 +1037,95 @@ class MonitorManager:
             # 桌面端按「量能」弹窗，标题里的方括号会显示成类型
             channels = watcher.send_notifications(title, body, url, notify_cfg, self.logger, group="NGA-ETF", category="volume", symbol=row["code"])
             self.logger.info("基金异动已推送至：%s | %s", ", ".join(channels) or "无渠道", title)
+
+    # ------------------------------------------------------------ AI 阿狼
+
+    def get_alang(self) -> dict[str, Any]:
+        with self._lock:
+            conf = alang_watch.clean_config(self.cfg.get("alang_ai"))
+            ai_cfg = dict(self.cfg.get("ai") or {})
+            # NGA 要重新登录时主循环会停，盘面照看，只是他的新发言进不来，两件事分开说
+            running = bool(self._alang_thread and self._alang_thread.is_alive()) and not self._burst_stop.is_set()
+            posting = self.is_running
+        return {**self.alang.payload(datetime.now(watcher.BEIJING_TZ), ai_cfg), **conf, "running": running, "posting": posting}
+
+    def update_alang(self, payload: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+        change = {k: payload[k] for k in ("enabled", "push") if isinstance(payload.get(k), bool)}
+        if not change:
+            return False, "没有要改的内容。", {}
+        with self._lock:
+            self.cfg["alang_ai"] = {**alang_watch.clean_config(self.cfg.get("alang_ai")), **change}
+            watcher.save_config(self.config_path, self.cfg)
+        return True, "", self.get_alang()
+
+    def _alang_loop(self, stop: threading.Event) -> None:
+        """盘中让 AI 阿狼一直看着；自己一个线程，出错歇一分钟，不影响别的监控。"""
+        wait = alang_watch.POLL_SEC
+        while not stop.wait(wait):
+            try:
+                self._check_alang()
+                wait = alang_watch.POLL_SEC
+            except Exception as exc:
+                self.logger.warning("AI 阿狼异常（不影响其他监控）：%s", exc)
+                wait = 60.0
+
+    def _check_alang(self, now: datetime | None = None) -> None:
+        with self._alang_turn:
+            self._watch_alang(now or datetime.now(watcher.BEIJING_TZ))
+
+    def _watch_alang(self, now: datetime) -> None:
+        with self._lock:
+            conf = alang_watch.clean_config(self.cfg.get("alang_ai"))
+            ai_cfg = dict(self.cfg.get("ai") or {})
+            posts = list(self.recent_posts)
+        if not conf["enabled"]:
+            self.alang.drop_unsent()
+            return
+        self.burst_watch.kick()  # 没开放量推送时那边不会自己取
+        funds = self.burst_watch.payload(now)
+        bursts = sorted(funds["rows"], key=lambda r: r["from"]) if funds["today"] else []
+        try:
+            self.alang.step(now, ai_cfg, posts, bursts)
+        finally:  # 这一步就算后面出了错，已经定下来的提醒也要推出去
+            if conf["push"]:
+                self._push_alang(now)
+            else:
+                for title in self.alang.drop_unsent():
+                    self.logger.info("AI 阿狼提醒，推送关着：%s", title)
+
+    def _push_alang(self, now: datetime) -> None:
+        """推送在旁边的线程里跑，渠道卡住的时候盯盘不能跟着停。上一批还没推完的，新来的排在后面，它会接着推。"""
+        if (self._alang_push and self._alang_push.is_alive()) or not self.alang.to_send(now):
+            return
+        start = time.monotonic()
+        self._alang_push = threading.Thread(target=self._flush_alang, args=(lambda: now + timedelta(seconds=time.monotonic() - start),), daemon=True, name="alang-push")
+        self._alang_push.start()
+        self._alang_push.join(alang_watch.PUSH_SEC)
+
+    def _flush_alang(self, clock: Callable[[], datetime]) -> None:
+        while batch := self.alang.to_send(clock()):
+            for alert in batch:
+                with self._lock:
+                    conf = alang_watch.clean_config(self.cfg.get("alang_ai"))
+                    notify_cfg = dict(self.cfg.get("notify") or {})
+                if not (conf["enabled"] and conf["push"]):
+                    return
+                if not self.alang.wanted(alert):
+                    continue
+                if alert.again:
+                    notify_cfg["windows_toast"] = False  # 电脑上弹过了，补推只为手机
+                try:
+                    channels = watcher.send_notifications(
+                        alert.title, alert.body, "https://quote.eastmoney.com/sh588170.html", notify_cfg, self.logger,
+                        level="timeSensitive" if alert.urgent else "", group="NGA-AlangAI", category="sentinel", symbol="588170", event=not alert.again,
+                    )
+                except Exception as exc:
+                    self.logger.warning("AI 阿狼提醒推送出错：%s", exc)
+                    channels = []
+                phone = any(str(notify_cfg.get(k) or "").strip() for k in watcher.PUSH_KEYS)
+                out = any(c != "windows_toast" for c in channels)  # 电脑上弹窗弹没弹出来看不出，不算推到了
+                self.alang.delivered(alert, out if phone else None, clock())
+                self.logger.info("AI 阿狼提醒，推送至：%s | %s", "没推出去" if phone and not out else ", ".join(channels) or "没填推送渠道", alert.title)
 
     def get_revs(self) -> dict[str, str]:
         """各数据块的内容指纹：前端只在指纹变化时才拉取对应的大包。"""
@@ -2082,6 +2177,10 @@ def make_handler(manager: MonitorManager) -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, {"ok": True, "board": manager.get_index_board()}, compress=True)
                 return
 
+            if path == "/api/alang":
+                self._send_json(200, {"ok": True, "alang": manager.get_alang()}, compress=True)
+                return
+
             if path == "/api/logs":
                 self._send_json(200, {"ok": True, "logs": manager.log_buffer.snapshot()}, compress=True)
                 return
@@ -2243,6 +2342,11 @@ def make_handler(manager: MonitorManager) -> type[BaseHTTPRequestHandler]:
             if path == "/api/index-compare":
                 ok, msg, board = manager.update_index_board(body)
                 self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "board": board}, compress=True)
+                return
+
+            if path == "/api/alang":
+                ok, msg, alang = manager.update_alang(body)
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "alang": alang}, compress=True)
                 return
 
             if path == "/api/sentinel/refresh":

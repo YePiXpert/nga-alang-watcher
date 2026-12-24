@@ -1041,7 +1041,7 @@ input[aria-invalid="true"] {
   transition: rotate 0.15s;
 }
 
-.fold[open] summary .icon {
+.fold[open] > summary .icon {
   rotate: 180deg;
 }
 
@@ -1575,6 +1575,226 @@ input[aria-invalid="true"] {
 
 .idx + .fold {
   margin-top: 8px;
+}
+
+/* AI 阿狼 */
+.wolf {
+  margin-bottom: 20px;
+}
+
+.wolf .fold + .fold {
+  margin-top: 0;
+}
+
+#wolfOff {
+  display: grid;
+  gap: 10px;
+  justify-items: start;
+  max-width: 46em;
+  font-size: 15px;
+}
+
+.wolf-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+  gap: 20px 40px;
+  align-items: start;
+  margin-bottom: 14px;
+}
+
+.wolf-grid:has(> #wolfWait[hidden]) {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.wolf-say {
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.55;
+  text-wrap: pretty;
+}
+
+.wolf-states {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  margin-top: 10px;
+  font-size: 15px;
+}
+
+.wolf-states > div {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.wolf-states dt {
+  color: var(--t3);
+}
+
+.wolf-states dd {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 24px;
+}
+
+.wolf-miss,
+.wolf-risk {
+  margin-top: 8px;
+  color: var(--t2);
+  font-size: 15px;
+}
+
+.wolf-risk b {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.wolf h3,
+.wolf h4 {
+  margin: 0;
+  color: var(--t3);
+  font-size: 14px;
+  font-weight: 400;
+}
+
+.wolf h4 {
+  padding-top: 14px;
+}
+.wolf-why {
+  margin-top: 4px;
+  color: var(--t2);
+  font-size: 15px;
+}
+
+.wolf-why > p {
+  margin-bottom: 8px;
+}
+
+.wolf-why summary,
+.wolf-list summary {
+  cursor: pointer;
+  list-style: none;
+}
+
+.wolf-why summary::-webkit-details-marker,
+.wolf-list summary::-webkit-details-marker {
+  display: none;
+}
+
+.wolf-why summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  color: var(--t3);
+  font-size: 14px;
+}
+
+.wolf summary .icon {
+  color: var(--t3);
+  transition: rotate 0.15s;
+}
+
+.wolf details[open] > summary .icon {
+  rotate: 180deg;
+}
+
+.wolf-list details {
+  border-bottom: 1px solid var(--line);
+}
+
+.wolf-list details:last-child {
+  border-bottom: 0;
+}
+
+.wolf-list summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: start;
+  min-height: 44px;
+  padding: 10px 0;
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+.wolf-list summary b {
+  margin-right: 8px;
+  font-weight: 600;
+}
+
+.wolf-list time {
+  margin-right: 8px;
+  color: var(--t3);
+}
+
+.wolf-cond {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 8px;
+}
+
+.wolf-cond .num {
+  color: var(--t3);
+  font-size: 14px;
+  white-space: nowrap;
+}
+
+.wolf-cond .is-ok {
+  color: var(--accent);
+}
+
+.wolf-do,
+.wolf-after {
+  display: block;
+  color: var(--t2);
+}
+
+.wolf-after {
+  font-size: 14px;
+}
+
+.wolf-list .is-done > summary {
+  color: var(--t3);
+}
+
+.wolf-more {
+  display: grid;
+  gap: 6px;
+  padding-bottom: 12px;
+  color: var(--t2);
+  font-size: 15px;
+}
+
+.wolf-quote {
+  margin: 0 0 8px;
+  background: var(--raised);
+}
+
+.wolf-more .wolf-quote {
+  margin: 0;
+}
+
+.wolf-quote .note {
+  display: block;
+  margin-top: 2px;
+}
+
+.wolf-how p {
+  margin: 0;
+}
+
+.wolf .burst-push {
+  border-top: 0;
+}
+
+#wolfStop {
+  margin: 12px 0 16px;
+}
+
+.wolf-caution {
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
 }
 
 /* 指数基金异动 */
@@ -2586,8 +2806,13 @@ input[aria-invalid="true"] {
   }
 
   .market,
-  .hero {
+  .hero,
+  .wolf-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .wolf {
+    margin-bottom: 14px;
   }
 
   .market,
