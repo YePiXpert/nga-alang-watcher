@@ -20,7 +20,7 @@ if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
 
 from core import event_bus, market_data  # noqa: E402
-from server import alang_ai as ai, alang_facts as facts, alang_tape, alang_watch as aw  # noqa: E402
+from server import alang_ai as ai, alang_day, alang_facts as facts, alang_tape, alang_watch as aw  # noqa: E402
 from server.alang_facts import Bar, DAGUANG, Day, SH, SZ, T170, Tape  # noqa: E402
 import watcher  # noqa: E402
 import web_ui  # noqa: E402
@@ -793,6 +793,8 @@ class LoopCase(unittest.TestCase):
             now += timedelta(seconds=step)
         return out
 
+
+class TestLoop(LoopCase):
     def test_asks_after_the_first_minute_then_every_three(self) -> None:
         self.run_loop("09:29:00", "09:38:00")
         self.assertEqual(self.asked, ["09:31:00", "09:34:00", "09:37:00"])
@@ -1332,6 +1334,92 @@ class LoopCase(unittest.TestCase):
         self.assertEqual((out["view"]["quotes"][0]["src"], out["board"][0]["ok"], out["live"], out["at"]), ("#2800", False, True, "10:00:12"))
         self.assertEqual([[b["name"] for b in self.watch.payload(at(c), {})["board"]][0] for c in ("12:59:59", "13:00:00")], ["量", "下午的量"])
         self.assertEqual([b["kind"] for b in self.watch.payload(at("13:00:00"), {})["board"]][1:], ["做T买点", "做T卖点", "不能做T", "要小心"])
+
+
+# ---------------------------------------------------------------- 分时图
+
+
+class TestDayChart(LoopCase):
+    BEFORE = "2026-12-22"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.fetched = 0
+        self.source: list[Day] | Exception = [day(TODAY, 1.0, 1.0, until="14:00"), day(YESTERDAY, 0.99), day(self.BEFORE, 0.98)]
+        self.watch.lines = alang_day.Lines(LOG, self.fetch)
+
+    def fetch(self) -> list[Day]:
+        self.fetched += 1
+        if isinstance(self.source, Exception):
+            raise self.source
+        return self.source
+
+    def test_the_line_and_every_call_of_today(self) -> None:
+        self.replies = [answer(plans=[], t="可以买")] * 2
+        rows = [(1, "2026-12-24 09:50", "量不够 大光也没稳"), (2, "2026-12-24 09:55", "哈哈哈早上好"), (3, "2026-12-24 08:50", "今天还是看量能"), (4, "2026-12-23 14:00", "缩量了")]
+        self.run_loop("10:00:00", "10:00:12", [{"pid": n, "lou": 2900 + n, "post_date": when, "body_text": text, "quote_text": ""} for n, when, text in rows])
+        self.watch._tell("行情断了，做T那笔没人盯", "先自己看着。", at("10:05:00"), "行情")
+        got = json.loads(json.dumps(self.watch.day(at("14:00:05")), ensure_ascii=False))
+        self.assertEqual((got["today"], got["date"], got["dates"], got["prev"], got["failed"]), (TODAY, TODAY, [TODAY, YESTERDAY, self.BEFORE], 1.0, False))
+        self.assertEqual((got["line"][0][:2], got["line"][60], len(got["line"])), ([0, 1.01], [60, 1.01, 1.01], slot("14:00") + 1), "第几分钟、价格、日均线")
+        self.assertEqual([(c["at"], c["slot"], c["head"], c["price"]) for c in got["calls"]], [("10:00", 30, "做T：可以买", 1.0)], "程序自己的情况不标在图上")
+        self.assertEqual((got["logged"], got["replay"], got["his"]), (True, False, []))
+        self.assertEqual([(p["id"], p["at"], p["slot"]) for p in got["posts"]], [("#2901", "09:50", 20)], "聊天的、开盘前的、别的日子的都不标")
+
+    def test_days_before_have_their_own_marks(self) -> None:
+        call = {"id": "131420-2", "at": "13:14", "kind": "判断变了", "head": "做T：可以买", "text": "接", "quote": None, "acts": ["T进"], "price": 0.737, "slot": 135, "after": {"half": -0.54}}
+        self.watch.doc["past"] = [{"date": YESTERDAY, "log": [call], "calls": 1, "yuan": 0.1, "replay": True}]
+        got = self.watch.day(at("10:00:00"), YESTERDAY)
+        self.assertEqual((got["date"], got["logged"], got["replay"], got["calls"]), (YESTERDAY, True, True, [call]))
+        self.assertEqual(got["his"], [{"at": "10:45", "slot": 75, "what": "做T卖出 170", "price": 0.758, "src": "#2844"}])
+        got["calls"][0]["after"]["close"] = 9
+        self.assertEqual(call["after"], {"half": -0.54}, "给页面的是一份拷贝")
+        got = self.watch.day(at("10:00:00"), self.BEFORE)
+        self.assertEqual((got["date"], got["logged"], got["replay"], got["calls"], got["his"]), (self.BEFORE, False, False, [], []))
+        for odd in ("2020-01-01", "x", ""):
+            self.assertEqual(self.watch.day(at("10:00:00"), odd)["date"], TODAY, "没有那一天，给最近的一天")
+
+    def test_replayed_days_stay_marked_when_the_day_changes(self) -> None:
+        self.watch.doc["past"] = [{"date": YESTERDAY, "log": [], "calls": 0, "yuan": 0.0, "replay": True}]
+        for date in (TODAY, "2026-12-25"):
+            self.clock = date
+            self.watch.step(at("09:31:00", date), {"api_key": "k"}, [], [])
+        self.assertEqual([(r["date"], r.get("replay")) for r in self.watch.doc["past"]], [(TODAY, None), (YESTERDAY, True)])
+
+    def test_many_pages_ask_the_source_once(self) -> None:
+        for _ in range(3):
+            self.watch.day(at("10:00:00"))
+        self.assertEqual(self.fetched, 1)
+        later = time.monotonic() + alang_day.LIVE_SEC + 1
+        with patch.object(alang_day.time, "monotonic", return_value=later):
+            self.watch.day(at("10:00:16"))
+            self.assertEqual(self.fetched, 2)
+            self.watch.day(at("15:30:00"))
+        with patch.object(alang_day.time, "monotonic", return_value=later + alang_day.LIVE_SEC + 1):
+            self.watch.day(at("15:30:16"))
+            self.assertEqual(self.fetched, 3)
+        with patch.object(alang_day.time, "monotonic", return_value=later + 2 * alang_day.LIVE_SEC + 2):
+            self.watch.day(at("15:30:32"))
+            self.assertEqual(self.fetched, 3, "收盘以后隔久一点再取")
+
+    def test_a_failing_source_keeps_the_last_line(self) -> None:
+        good, self.source = self.source, RuntimeError("timed out")
+        got = self.watch.day(at("10:00:00"))
+        self.assertEqual((got["date"], got["dates"], got["failed"]), ("", [], True))
+        clock = time.monotonic()
+        for step, (source, failed, date) in enumerate([(good, False, TODAY), (RuntimeError("x"), True, TODAY), ([], True, TODAY), (good, False, TODAY)], 1):
+            self.source = source
+            with patch.object(alang_day.time, "monotonic", return_value=clock + step * (alang_day.RETRY_SEC + 1)):
+                got = self.watch.day(at("10:00:00"))
+            self.assertEqual((got["failed"], got["date"], self.fetched), (failed, date, step + 1))
+
+    def test_one_line_for_the_top_of_every_page(self) -> None:
+        self.assertIsNone(self.watch.brief(at("10:00:00")))
+        self.replies = [answer(plans=[], t="可以买")] * 2
+        self.run_loop("10:00:00", "10:00:12")
+        self.assertEqual(self.watch.brief(at("10:00:13")), {"t": "可以买", "buy": "没到"})
+        for when in (at("15:00:00"), at("09:20:00", "2026-12-25")):
+            self.assertIsNone(self.watch.brief(when), "收盘以后、第二天开盘前，说的都不是现在")
 
 
 # ---------------------------------------------------------------- 网页和推送

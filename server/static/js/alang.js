@@ -1,8 +1,8 @@
-/* AI 阿狼：盘面最上面一块。现在怎么看、在等什么条件、提醒过什么；点开能看到依据的是他哪天的哪句原话。
+/* AI 阿狼：现在怎么看、在等什么条件、提醒过什么；点开能看到依据的是他哪天的哪句原话。分时图在 alangday.js。
    条件由服务器每 3 秒看一次，这里跟着刷新；页面不可见时停。 */
 (() => {
   'use strict';
-  const { $, h, icon, paint, setText, syncList, run, toast, api, on, state } = App;
+  const { $, h, icon, paint, setText, syncList, run, toast, api, on, emit, state } = App;
   const { num, pct, dir } = App;
 
   const LIVE_MS = 3000;
@@ -18,7 +18,7 @@
   let saving = 0;
   let offline = false;
 
-  const visible = () => state.view === 'market' && !document.hidden;
+  const visible = () => state.view === 'alang' && !document.hidden;
   const day = (at) => `${Number(at.slice(5, 7))}月${Number(at.slice(8, 10))}日`;
 
   // ------------------------------------------------------------ 小件
@@ -44,10 +44,10 @@
 
   // ------------------------------------------------------------ 现在怎么看
 
-  const risks = () => wolf.risk.map((r) => h('p', { class: 'wolf-risk' }, h('b', null, `小心：${r.name}。`), r.note));
+  const risks = () => wolf.risk.map((r) => h('details', { class: 'wolf-why', data: { key: r.name } }, h('summary', { class: 'wolf-risk' }, `小心：${r.name}`, icon('down')), h('p', null, r.note), quote(r.quote)));
 
   function now(v) {
-    if (!v) return [h('p', { class: 'muted' }, '开盘后一分钟给出第一次判断。'), risks(), wolf.risk.map((r) => quote(r.quote))];
+    if (!v) return [h('p', { class: 'muted' }, '开盘后一分钟给出第一次判断。'), risks()];
     const today = v.at.slice(0, 10) === wolf.today; // 不是今天的，不能看着像现在的
     return [
       !today && h('p', { class: 'note' }, '上一个交易日的判断，开盘后一分钟换新的'),
@@ -58,11 +58,11 @@
       risks(), // 程序自己看到的，AI 今天还没判断也照说
       h(
         'details',
-        { class: 'wolf-why' },
+        { class: 'wolf-why', data: { key: 'why' } },
         h('summary', null, `${today ? '' : `${day(v.at)} `}${v.at.slice(11, 16)} 的判断，点开看依据`, icon('down')),
         v.look && h('p', null, v.look),
         v.doubt && h('p', { class: 'flag' }, '这句话里有数字对不上盘面，别照着数字做。'),
-        [...v.quotes, ...wolf.risk.map((r) => r.quote).filter((q) => !v.quotes.some((had) => had.q === q.q))].map(quote),
+        v.quotes.map(quote),
         v.odd.length > 0 && [h('p', { class: 'flag' }, '下面这条和他以前反复说的相反，可能是故意写反的，先没采用：'), v.odd.map(quote)]
       ),
     ];
@@ -146,12 +146,16 @@
     $('wolfNote').classList.toggle('flag-text', bad);
     if (!wolf) return;
     $('wolfOff').hidden = wolf.enabled;
-    $('wolfBody').hidden = !wolf.enabled;
+    for (const id of ['wolfNow', 'wolfDay', 'wolfSide']) $(id).hidden = !wolf.enabled;
+    $('wolf').classList.toggle('is-off', !wolf.enabled);
     if (!saving) $('wolfPush').checked = wolf.push;
-    if (!wolf.enabled) return;
-    const why = () => $('wolfNow').querySelector('.wolf-why');
-    const open = why()?.open; // 正看着依据的，换了新判断也还开着
-    if (paint($('wolfNow'), [wolf.view, wolf.today, wolf.risk], () => now(wolf.view)) && open && why()) why().open = true;
+    if (!wolf.enabled) {
+      $('wolfBought').hidden = true;
+      return;
+    }
+    const folds = () => [...$('wolfNow').querySelectorAll('details')];
+    const open = folds().filter((d) => d.open).map((d) => d.dataset.key); // 正看着依据的，换了新判断也还开着
+    if (paint($('wolfNow'), [wolf.view, wolf.today, wolf.risk], () => now(wolf.view))) for (const d of folds()) d.open = open.includes(d.dataset.key);
     const b = wolf.bought;
     $('wolfBought').hidden = !b;
     if (b) paint($('wolfBought'), b, () => [
@@ -192,6 +196,7 @@
       if (mine === turn) sentAt = 0;
     }
     render();
+    if (wolf && !offline) emit('wolf', wolf);
     if (visible()) timer = setTimeout(pull, offline || !wolf || (wolf.enabled && wolf.trading) ? LIVE_MS : IDLE_MS);
   }
 
@@ -220,6 +225,9 @@
   };
   on('view', wake);
   document.addEventListener('visibilitychange', wake);
+  App.wolf = { quote, after };
+  App.views = App.views || {};
+  App.views.alang = { title: 'AI 阿狼', needs: [], show: render };
   // 请求没有回音时，上面那条链就断了，靠这里发现停住了、再要一次
   setInterval(() => {
     if (!visible() || !wolf || !wolf.enabled || !wolf.trading) return;

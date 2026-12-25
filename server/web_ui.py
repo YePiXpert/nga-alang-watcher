@@ -1049,6 +1049,9 @@ class MonitorManager:
             posting = self.is_running
         return {**self.alang.payload(datetime.now(watcher.BEIJING_TZ), ai_cfg), **conf, "running": running, "posting": posting}
 
+    def get_alang_day(self, date: str) -> dict[str, Any]:
+        return self.alang.day(datetime.now(watcher.BEIJING_TZ), date)
+
     def update_alang(self, payload: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
         change = {k: payload[k] for k in ("enabled", "push") if isinstance(payload.get(k), bool)}
         if not change:
@@ -1204,6 +1207,7 @@ class MonitorManager:
             "volume": {"total_yi": mv.get("total_amount_yi"), "delta_pct": mv.get("delta_pct")} if mv.get("total_amount_yi") else None,
             "regime": {"state": reg.get("effective_state"), "label": reg.get("state_label")} if reg.get("effective_state") else None,
             "alert": market_view.build_level_alert(snap),
+            "wolf": self.alang.brief(datetime.now(watcher.BEIJING_TZ)) if alang_watch.clean_config(self.cfg.get("alang_ai"))["enabled"] else None,
         }
 
     def _apply_sentinel_fields(self, sent_in: dict[str, Any]) -> tuple[bool, str]:
@@ -2179,6 +2183,11 @@ def make_handler(manager: MonitorManager) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/alang":
                 self._send_json(200, {"ok": True, "alang": manager.get_alang()}, compress=True)
+                return
+
+            if path == "/api/alang/day":
+                date = (urllib_parse.parse_qs(parsed.query).get("date") or [""])[0]
+                self._send_json(200, {"ok": True, "day": manager.get_alang_day(date)}, compress=True)
                 return
 
             if path == "/api/logs":

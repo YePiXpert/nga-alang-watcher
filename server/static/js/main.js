@@ -167,12 +167,19 @@
     title();
   }
 
+  /** AI 阿狼现在的说法，每一页顶上都有；要动手的才用蓝色。 */
+  function wolfTip(w) {
+    const act = { 可以买: '做T：可以买', 该卖了: '做T：该卖了' }[w.t] || (w.buy === '到了' && '买入条件到了');
+    return h('a', { class: 'wolf-tip', href: '#/alang' }, 'AI 阿狼', h('b', { class: act && 'is-on' }, act || w.t));
+  }
+
   function ticker(t) {
     paint($('ticker'), t, () => {
       const name = (x) => (x.short ? [h('span', { class: 'wide-only' }, x.name), h('span', { class: 'narrow-only num' }, x.short)] : x.name);
       const q = (x) => x && h('span', null, name(x), h('b', { class: 'num' }, fixed(x.price, x.digits)), h('span', { class: `num ${dir(x.chg_pct)}` }, pct(x.chg_pct)));
       return [
         t.alert && h('a', { class: 'alert num', href: '#/market/levels' }, t.alert.message),
+        t.wolf && wolfTip(t.wolf),
         q(t.symbol),
         q(t.index),
         t.volume && h('span', null, '两市', h('b', { class: 'num' }, yi(t.volume.total_yi)), num(t.volume.delta_pct) !== null && h('span', { class: 'num' }, `较昨 ${pct(t.volume.delta_pct, 1)}`)),

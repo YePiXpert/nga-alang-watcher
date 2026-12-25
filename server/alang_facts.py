@@ -178,7 +178,7 @@ def parse_bars(rows: Iterable[list[Any]]) -> list[Bar]:
 # ---------------------------------------------------------------- 算数
 
 
-def _average(day: Day, slot: int) -> float | None:
+def average(day: Day, slot: int) -> float | None:
     """日均线：今天到这一刻的成交均价。指数不适用。"""
     known = [s for s in day.volumes if s <= slot]
     last = max(known, default=-1)
@@ -204,7 +204,7 @@ def pct_now(tape: Tape, code: str) -> float | None:
 
 def vs_average(tape: Tape, code: str) -> float | None:
     day, price = tape.today.get(code), price_now(tape, code)
-    avg = _average(day, tape.slot) if day else None
+    avg = average(day, tape.slot) if day else None
     return (price / avg - 1) * 100 if price and avg else None
 
 
@@ -215,7 +215,7 @@ def crossing(tape: Tape, code: str) -> str:
         return ""
     past = []
     for slot in range(tape.slot - CROSS_SPAN, tape.slot):
-        avg = _average(day, slot) if slot in day.minutes else None
+        avg = average(day, slot) if slot in day.minutes else None
         if avg:
             past.append(day.minutes[slot][0] - avg)
     if now > 0 and any(p < 0 for p in past):
@@ -334,7 +334,7 @@ def held_above(tape: Tape, code: str) -> int | None:
         return None
     count = 0
     for bar in reversed(_bars_today(tape, code)):
-        avg = _average(day, market_data.hhmm_to_slot(bar.at[8:]) or 0)
+        avg = average(day, market_data.hhmm_to_slot(bar.at[8:]) or 0)
         if avg is None or bar.close <= avg:
             break
         count += 1
@@ -432,7 +432,7 @@ def second_push(tape: Tape, code: str) -> tuple[bool, bool, str]:
     started = [s for s in slots if first - 20 <= s < first] or [s for s in day.minutes if s < first]  # 一开盘就冲到顶的，从开盘算起
     base = min(started, key=lambda s: (day.pct(s) or 0.0, -s))
     rise = pct[first] - min(day.pct(s) or 0.0 for s in day.minutes if s <= first)
-    line, avg = _average(day, second), vs_average(tape, code)
+    line, avg = average(day, second), vs_average(tape, code)
     if rise < PUSH_RISE or pct[first] - pct[trough] < PUSH_BACK or not line or day.minutes[second][0] < line:
         return False, False, ""
     rate1, rate2 = _rate(day, base, first), _rate(day, trough, second)

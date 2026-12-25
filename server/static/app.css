@@ -619,6 +619,19 @@ input[aria-invalid="true"] {
   box-shadow: inset 0 0 0 1px var(--warn);
 }
 
+.ticker .wolf-tip {
+  color: inherit;
+}
+
+.ticker .wolf-tip .is-on {
+  color: var(--accent);
+}
+
+.ticker .wolf-tip:hover {
+  color: var(--t1);
+  text-decoration: none;
+}
+
 /* ------------------------------------------------------------ 布局 */
 
 .main {
@@ -642,6 +655,8 @@ input[aria-invalid="true"] {
   grid-template-columns: minmax(0, 1fr);
   gap: 28px;
   max-height: calc(100dvh - var(--head-h) - 40px);
+  margin-inline: -12px; /* 日期按钮两边各伸出去一截，不留位置就会冒出横向滚动条 */
+  padding-inline: 12px;
   overflow-y: auto;
   scrollbar-width: thin;
   scrollbar-color: var(--raised-hover) transparent;
@@ -1579,11 +1594,38 @@ input[aria-invalid="true"] {
 
 /* AI 阿狼 */
 .wolf {
-  margin-bottom: 20px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 380px;
+  gap: 20px;
+  align-items: start;
+}
+
+.wolf.is-off {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.wolf-side {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 20px;
 }
 
 .wolf .fold + .fold {
   margin-top: 0;
+}
+
+#wolfWait {
+  margin-bottom: 14px;
+}
+
+#wolfWait[hidden] + .fold {
+  border-top: 0;
+}
+
+#wolfWait h2,
+.wday h2 {
+  font-size: 17px;
+  font-weight: 600;
 }
 
 #wolfOff {
@@ -1592,18 +1634,6 @@ input[aria-invalid="true"] {
   justify-items: start;
   max-width: 46em;
   font-size: 15px;
-}
-
-.wolf-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
-  gap: 20px 40px;
-  align-items: start;
-  margin-bottom: 14px;
-}
-
-.wolf-grid:has(> #wolfWait[hidden]) {
-  grid-template-columns: minmax(0, 1fr);
 }
 
 .wolf-say {
@@ -1637,33 +1667,27 @@ input[aria-invalid="true"] {
   line-height: 24px;
 }
 
-.wolf-miss,
-.wolf-risk {
+.wolf-miss {
   margin-top: 8px;
   color: var(--t2);
   font-size: 15px;
 }
 
-.wolf-risk b {
-  color: var(--warn);
-  font-weight: 600;
-}
-
-.wolf h3,
 .wolf h4 {
-  margin: 0;
+  padding-top: 14px;
   color: var(--t3);
   font-size: 14px;
   font-weight: 400;
 }
 
-.wolf h4 {
-  padding-top: 14px;
-}
 .wolf-why {
   margin-top: 4px;
   color: var(--t2);
   font-size: 15px;
+}
+
+.wolf-why + .wolf-why {
+  margin-top: 0;
 }
 
 .wolf-why > p {
@@ -1688,6 +1712,11 @@ input[aria-invalid="true"] {
   min-height: 44px;
   color: var(--t3);
   font-size: 14px;
+}
+
+.wolf-why .wolf-risk {
+  color: var(--warn);
+  font-size: 15px;
 }
 
 .wolf summary .icon {
@@ -1795,6 +1824,240 @@ input[aria-invalid="true"] {
 .wolf-caution {
   padding-top: 10px;
   border-top: 1px solid var(--line);
+}
+
+/* 170 分时图：线是价格，圆牌是买卖记号，横轴上面一排小点是他说到盘面的时刻 */
+.wday-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.wday-head > .num {
+  color: var(--t2);
+  font-size: 15px;
+}
+
+.wday-head b {
+  color: var(--t1);
+  font-weight: 600;
+}
+
+.wday .seg {
+  margin-left: auto;
+  background: var(--bg);
+}
+
+.wday-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 16px;
+  margin: 10px 0 6px;
+  color: var(--t2);
+  font-size: 13px;
+}
+
+.wday-key li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.wday-key i {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--accent-fill);
+}
+
+.wday-key .warn {
+  background: var(--warn-fill);
+}
+
+.wday-key .his {
+  background: var(--t1);
+}
+
+.wday-key .clue {
+  border: 2px solid var(--accent);
+  background: transparent;
+}
+
+.wday-key .word {
+  width: 6px;
+  height: 6px;
+  background: var(--t3);
+}
+
+.wday-key .avg {
+  width: 18px;
+  height: 0;
+  border-top: 2px dashed var(--t3);
+  border-radius: 0;
+  background: transparent;
+}
+
+.wday-plot {
+  min-height: 256px;
+  cursor: crosshair;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.wday-plot svg {
+  display: block;
+}
+
+.wday-plot text {
+  fill: var(--t3);
+  font: 13px var(--font-num);
+}
+
+.wday-plot .grid {
+  stroke: var(--line);
+}
+
+.wday-plot .prev {
+  stroke: var(--t3);
+  stroke-dasharray: 2 4;
+}
+
+.wday-plot .halo {
+  stroke: var(--surface);
+  stroke-width: 4px;
+  paint-order: stroke;
+}
+
+.wday-plot path {
+  fill: none;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.wday-plot .price {
+  stroke: var(--t1);
+  stroke-width: 2;
+}
+
+.wday-plot .avg {
+  stroke: var(--t3);
+  stroke-width: 1.5;
+  stroke-dasharray: 6 5;
+}
+
+.wday-plot .end {
+  fill: var(--t1);
+}
+
+.wday-plot .words circle {
+  fill: var(--t3);
+}
+
+.wday-plot .cross line {
+  stroke: var(--t3);
+}
+
+.wday-plot .cross circle {
+  fill: var(--surface);
+  stroke: var(--t1);
+  stroke-width: 2;
+}
+
+.mark {
+  --ink: var(--accent-fill);
+  --on: #ffffff;
+  cursor: pointer;
+  outline: none;
+}
+
+.mark.warn {
+  --ink: var(--warn-fill);
+  --on: #1a1406;
+}
+
+.mark.his {
+  --ink: var(--t1);
+  --on: var(--surface);
+}
+
+.mark .hit {
+  fill: transparent;
+}
+
+.mark .stem {
+  stroke: var(--ink);
+  stroke-width: 1.5;
+}
+
+.mark .pin,
+.mark .badge {
+  fill: var(--ink);
+  stroke: var(--surface);
+  stroke-width: 2;
+}
+
+.mark .clue {
+  fill: var(--surface);
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.wday-plot .sign {
+  fill: var(--on);
+  font: 600 13px var(--font);
+}
+
+.mark.is-on .badge,
+.mark:hover .badge {
+  stroke: var(--t3);
+}
+
+.mark.is-on .clue,
+.mark:hover .clue {
+  fill: var(--accent);
+}
+
+.mark:focus-visible .badge,
+.mark:focus-visible .clue {
+  stroke: var(--accent);
+  stroke-width: 3;
+}
+
+#wdayNote {
+  margin-top: 6px;
+}
+
+.wday-tell {
+  display: grid;
+  gap: 6px;
+  align-content: start;
+  min-height: 52px;
+  margin-top: 10px;
+  color: var(--t2);
+  font-size: 15px;
+}
+
+.wday-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 12px;
+}
+
+.wday-line b {
+  color: var(--t1);
+  font-weight: 600;
+}
+
+.wday-tell .tag {
+  margin-left: 8px;
+}
+
+.wday-tell .wolf-quote {
+  margin: 0;
 }
 
 /* 指数基金异动 */
@@ -2731,6 +2994,8 @@ input[aria-invalid="true"] {
   .side {
     position: static;
     max-height: none;
+    margin-inline: 0;
+    padding-inline: 0;
     overflow: visible;
   }
 
@@ -2807,16 +3072,14 @@ input[aria-invalid="true"] {
 
   .market,
   .hero,
-  .wolf-grid {
+  .wolf {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .wolf {
-    margin-bottom: 14px;
-  }
-
   .market,
-  .stack {
+  .stack,
+  .wolf,
+  .wolf-side {
     gap: 14px;
   }
 }
@@ -2920,6 +3183,19 @@ input[aria-invalid="true"] {
   .thumbs button {
     width: calc((100% - 16px) / 3);
     height: 88px;
+  }
+
+  .wday .seg {
+    width: 100%;
+  }
+
+  .wday .seg button {
+    flex: 1;
+    padding: 0 4px;
+  }
+
+  .wday-plot .price {
+    stroke-width: 1.6;
   }
 
   .hero {

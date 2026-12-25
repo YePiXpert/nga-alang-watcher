@@ -24,7 +24,7 @@ from typing import Any, Callable, Iterable, Protocol
 
 from core import market_data
 from core.storage import read_json_dict, write_json_atomic
-from server import alang_ai as ai, alang_facts as facts, alang_tape
+from server import alang_ai as ai, alang_day, alang_facts as facts, alang_tape
 
 POLL_SEC = 3.0
 EVERY_SEC = 180  # 没有变化时，隔这么久重看一次
@@ -135,6 +135,7 @@ class AlangWatch:
         self.logger = logger
         self.path = path
         self.tape: TapeSource = tape or alang_tape.LiveTape(logger)
+        self.lines = alang_day.Lines(logger)
         self.inline = inline
         self.book = book or ai.load_book(logger)
         self._ask_model = ask
@@ -667,13 +668,46 @@ class AlangWatch:
                 "rules_to": self.book.until,
             }
 
+    def brief(self, now: datetime) -> dict[str, str] | None:
+        """每一页顶上都看得到的一句：做T和买入现在怎么说。不在盘中、今天还没判断过，就没有。"""
+        with self._lock:
+            view = self.doc.get("view")
+            if not view or view["at"][:10] != f"{now:%Y-%m-%d}" or f"{now:%H:%M}" >= CLOSED:
+                return None
+            return {"t": self._t_word(view), "buy": view["buy"]}
+
+    def day(self, now: datetime, date: str = "") -> dict[str, Any]:
+        """分时图要的：那天的价格和日均线，AI 提醒过的、他本人的买卖、他当时说的话。没有那一天就给最近的一天。"""
+        days = self.lines.days(now)  # 要等行情源，不能占着锁，盯盘在等
+        out: dict[str, Any] = {"today": f"{now:%Y-%m-%d}", "dates": [d.date for d in days], "failed": self.lines.failed, "date": ""}
+        if not days:
+            return out
+        day = next((d for d in days if d.date == date), days[0])
+        with self._lock:
+            record = next((r for r in (self.doc, *self.doc["past"]) if r.get("date") == day.date), None)
+            calls = [{**e, "after": dict(e["after"])} for e in (record or {}).get("log", []) if e.get("price")]  # 没有价格的是程序自己的情况
+            posts = list(self.doc["posts"])
+        return {
+            **out,
+            "date": day.date,
+            "prev": day.prev_close,
+            "line": alang_day.points(day),
+            "calls": calls,
+            "logged": record is not None,
+            "replay": bool((record or {}).get("replay")),  # 还没上线那几天，是事后重放出来的，规矩里有他后来才说的话
+            "his": alang_day.his_trades(self.book.trades, day.date),
+            "posts": alang_day.his_words(posts, day.date),
+        }
+
+    def _t_word(self, view: dict[str, Any]) -> str:
+        return "等" if view["t"] == "拿着" and not self.doc["ticket"] else view["t"]  # 程序刚提醒过卖，模型还没重看
+
     def _view_out(self, view: dict[str, Any]) -> dict[str, Any]:
         cites = [q for q in (view.get("quote"), *(ai.quote_of(c, self.book, self.doc["posts"]) for c in view["cite"])) if q]
         odd = [q for q in (ai.quote_of(c, self.book, self.doc["posts"]) for c in view.get("odd", [])) if q]
         alone = next((e["alone"] for e in reversed(self.doc.get("log", [])) if "T出" in e["acts"]), "") if view["t"] == "该卖了" else ""
         note = " ".join(self._side_notes(alone, [act for act, (k, v) in ai.ACTS.items() if view[k] == v], self.values))
-        t = "等" if view["t"] == "拿着" and not self.doc["ticket"] else view["t"]  # 程序刚提醒过卖，模型还没重看
-        return {**{k: view[k] for k in ("at", "look", "say", "buy", "miss")}, "t": t, "note": note, "doubt": bool(view.get("doubt")), "quotes": cites, "odd": odd}
+        return {**{k: view[k] for k in ("at", "look", "say", "buy", "miss")}, "t": self._t_word(view), "note": note, "doubt": bool(view.get("doubt")), "quotes": cites, "odd": odd}
 
     def _plan_out(self, plan: dict[str, Any], clock: str) -> dict[str, Any]:
         return {

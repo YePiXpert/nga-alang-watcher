@@ -20,6 +20,7 @@ if str(_REPO) not in sys.path:
 
 import watcher  # noqa: E402
 import web_ui  # noqa: E402
+from core import market_data  # noqa: E402
 from server import web_static  # noqa: E402
 
 STATIC = _REPO / "server" / "static"
@@ -164,6 +165,24 @@ class TestWebFrontend(unittest.TestCase):
             for name in re.findall(r"\$\('([\w-]+)'\)", f.read_text(encoding="utf-8")):
                 self.assertIn(name, set(ids) | created, msg=f"{f.name} 引用了不存在的 #{name}")
 
+    def test_every_tab_has_a_page_and_an_icon(self) -> None:
+        html = (STATIC / "index.html").read_text(encoding="utf-8")
+        tabs = re.findall(r'<a href="#/(\w+)" data-nav="(\w+)"><svg class="icon" data-icon="(\w+)"', html)
+        self.assertEqual([t for t in tabs if len(set(t)) != 1], [])
+        names = [t[0] for t in tabs]
+        self.assertEqual(sorted(names), sorted(re.findall(r'<section data-view="(\w+)"', html)))
+        scripts = "\n".join(f.read_text(encoding="utf-8") for f in (STATIC / "js").glob("*.js"))
+        for name in names:
+            self.assertRegex(scripts, rf"App\.views\.{name} = \{{", msg=name)
+            self.assertRegex(scripts, rf"\n    {name}: '", msg=f"{name} 没有图标")
+
+    def test_the_chart_counts_minutes_like_the_server(self) -> None:
+        js = (STATIC / "js" / "alangday.js").read_text(encoding="utf-8")
+        last = re.search(r"const LAST = (\d+);", js).group(1)
+        marks = re.findall(r"\[(\d+|LAST), '([\d:]+)", re.search(r"const TIMES = (.+);", js).group(1))
+        self.assertEqual(len(marks), 5)
+        self.assertEqual([int(last if s == "LAST" else s) for s, _ in marks], [market_data.hhmm_to_slot(c) for _, c in marks])
+
     def test_settings_form_covers_real_config_keys(self) -> None:
         js = (STATIC / "js" / "settings.js").read_text(encoding="utf-8")
         cfg = self.manager.get_editable_config()
@@ -211,6 +230,22 @@ class TestWebFrontend(unittest.TestCase):
         with patch.object(self.manager, "sentinel_snapshot", broken):
             tick = self.get_json("/api/pulse", headers=self.cookie)[1]["ticker"]
         self.assertEqual(tick["alert"]["message"], "已跌破止损价 0.753")
+
+    def test_every_page_says_what_the_ai_says(self) -> None:
+        with patch.object(self.manager.alang, "brief", return_value={"t": "可以买", "buy": "没到"}):
+            self.assertIsNone(self.get_json("/api/pulse", headers=self.cookie)[1]["ticker"]["wolf"], "没打开就不提")
+            with patch.dict(self.manager.cfg, {"alang_ai": {"enabled": True, "push": True}}):
+                self.assertEqual(self.get_json("/api/pulse", headers=self.cookie)[1]["ticker"]["wolf"], {"t": "可以买", "buy": "没到"})
+
+    def test_the_chart_of_a_day_is_admin_only(self) -> None:
+        path = "/api/alang/day?date=2026-12-23"
+        with patch.object(self.manager.alang, "day", return_value={"date": "2026-12-23"}) as day:
+            self.assertEqual([self.fetch(path, headers=h)[0] for h in ({}, self.token)], [401, 403])
+            day.assert_not_called()
+            self.assertEqual(self.get_json(path, headers=self.cookie), (200, {"ok": True, "day": {"date": "2026-12-23"}}))
+            self.assertEqual(day.call_args.args[1], "2026-12-23")
+            self.assertEqual(self.fetch("/api/alang/day", headers=self.cookie)[0], 200)
+            self.assertEqual(day.call_args.args[1], "")
 
     def test_large_payloads_are_compressed_but_secrets_are_not(self) -> None:
         gz = {**self.cookie, "Accept-Encoding": "gzip"}
