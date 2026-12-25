@@ -859,7 +859,7 @@ class TestShippedRules(unittest.TestCase):
     def test_his_words_written_in_the_code_are_really_his(self) -> None:
         shipped = ai.load_book()
         said = [(s["src"], s["q"]) for r in shipped.rules for s in r.says]
-        for text in (aw.NOT_BOUGHT, aw.CHASING, *(b.get("note", "") for b in shipped.board)):
+        for text in (aw.NOT_BOUGHT, aw.BACK, aw.CHASING, *(b.get("note", "") for b in shipped.board)):
             for quote, src in re.findall(r"「([^」]+)」（(#\d+)）", text):
                 self.assertTrue(any(src == s and quote in q for s, q in said), f"{src} 里没有「{quote}」")
 
@@ -978,9 +978,56 @@ class TestLoop(LoopCase):
         alerts = self.run_loop("10:00:00", "10:00:12")
         self.tape.values["t_second"] = "否"
         alerts += self.run_loop("10:00:15", "10:07:00")
-        self.assertEqual([a.title[7:] for a in alerts], ["做T：低位接过的，该卖了", "做T：可以买"])
+        self.assertEqual([a.title[7:] for a in alerts], ["做T：低位接过的，该卖了", "做T：卖掉的，可以接回"])
         self.assertIn("没有抄底进去的人没有做T的资格", alerts[0].body, "没提醒过买的，说清楚这句是给谁的")
         self.assertNotIn("没有做T的资格", alerts[1].body)
+        self.assertIn("\n今天 10:00 提醒过卖，这句是说给那时候卖了的人的", alerts[1].body)
+
+    def sell_then_buy(self, *more: str) -> list[aw.Alert]:
+        """10:00 叫卖，10:03 叫买；``more`` 是模型后面还怎么答。"""
+        self.tape.values.update({"t_second": "是", "t_low": 0.1})
+        self.replies = [answer(plans=[], t="该卖了")] * 2
+        alerts = self.run_loop("10:00:00", "10:00:12")
+        self.tape.values.update({"t_second": "否", "t_price": 0.97})
+        self.replies = [answer(plans=[{"for": "T出", "if": [{"m": "t_low", "op": ">=", "v": 3}], "by": "", "do": "这笔先出", "else": "", "cite": "R1"}], t="可以买")] * 2 + list(more)
+        return alerts + self.run_loop("10:03:00", "10:03:12")
+
+    def test_buying_back_ends_the_t(self) -> None:
+        """2026-12-25 11:28：刚叫了接回，25 秒后破了新低，又叫「该卖了」。"""
+        self.assertEqual([a.title[7:] for a in self.sell_then_buy()], ["做T：低位接过的，该卖了", "做T：卖掉的，可以接回"])
+        page = self.watch.payload(at("10:03:13"), {"api_key": "k"})
+        self.assertEqual((self.watch.values["t_open"], self.watch.doc["ticket"], page["bought"], page["plans"]), (facts.DONE, None, None, []), "不当成新买的一笔，等着卖的预案也作废")
+        self.assertEqual((page["view"]["t"], self.watch.brief(at("10:03:13"))["t"]), ("可以接回", "可以接回"))
+        self.assertTrue(page["view"]["note"].startswith("今天 10:00 提醒过卖"))
+        self.replies = [answer(plans=[], t="该卖了", say="破了新低，出。")] * 200
+        self.tape.values.update({"t_price": 0.95, "t_low": 0.0, "t_second": "是"})  # 破了接回时的最低，别的卖点也到了，模型也说卖
+        self.assertEqual(self.run_loop("10:03:15", "11:30:00") + self.run_loop("13:00:00", "14:59:57"), [])
+        self.assertEqual(self.watch.payload(at("14:59:58"), {"api_key": "k"})["view"]["t"], "等")
+
+    def test_the_day_after_buying_back_starts_afresh(self) -> None:
+        self.sell_then_buy()
+        self.tape.values["t_second"] = "是"
+        self.replies = [answer(plans=[], t="该卖了")] * 9
+        self.assertEqual([a.title[7:] for a in self.next_day("09:31:00", "09:33:00")], ["做T：低位接过的，该卖了"])
+
+    def test_selling_what_was_bought_before_and_buying_it_back(self) -> None:
+        self.replies = [answer(plans=[], t="可以买")] * 2 + [answer(plans=[], t="拿着")] * 9
+        self.run_loop("14:30:00", "14:30:12")
+        self.tape.values["t_second"], self.replies = "是", [answer(plans=[], t="该卖了")] * 2
+        alerts = self.next_day("09:31:00", "09:32:00")
+        self.tape.values["t_second"], self.replies = "否", [answer(plans=[], t="可以买")] * 99
+        alerts += self.next_day("09:32:03", "11:00:00")
+        self.assertEqual([a.title[7:] for a in alerts], ["做T：该卖了", "做T：卖掉的，可以接回"])
+        self.assertEqual((self.watch.values["t_open"], self.watch.doc["ticket"]), (facts.DONE, None))
+
+    def test_buying_back_is_known_after_a_long_log_and_a_restart(self) -> None:
+        self.tape.values["t_second"], self.replies = "是", [answer(plans=[], t="该卖了")] * 2
+        self.run_loop("10:00:00", "10:00:12")
+        self.watch.doc["log"] = []  # 卖的那条被挤掉了
+        self.watch._save()
+        self.watch, self.tape.values["t_second"], self.replies = self.make(), "否", [answer(plans=[], t="可以买")] * 2
+        alerts = self.run_loop("10:03:00", "10:03:12")
+        self.assertEqual(([a.title[7:] for a in alerts], self.watch.doc["ticket"]), (["做T：卖掉的，可以接回"], None))
 
     def test_a_break_down_is_a_warning_once_a_day(self) -> None:
         self.replies = [answer(plans=[{"for": "看", "if": [{"m": "dg_new_low", "op": "=", "v": "是"}], "by": "", "do": "防套保", "else": "", "cite": "R2"}])]  # 模型也在等这个
@@ -1324,6 +1371,14 @@ class TestLoop(LoopCase):
         got = self.phone("10:06:03", "10:08:00", lambda c: False)
         self.assertEqual([t for _, t, _ in got], ["做T：低位接过的，该卖了"])
         self.assertIn("10:00 提醒买的那条没推到手机上", got[0][2])
+
+    def test_nothing_is_bought_back_when_the_sale_did_not_get_out(self) -> None:
+        self.tries, self.replies, self.tape.values["t_second"] = [], [answer(plans=[], t="该卖了")] * 2, "是"
+        self.assertEqual(self.phone("10:00:00", "10:02:57", lambda c: True), [])
+        self.tape.values["t_second"], self.replies = "否", [answer(plans=[], t="可以买")] * 2 + [answer(plans=[], t="拿着")] * 9
+        got = self.phone("10:03:00", "10:04:00", lambda c: False)
+        self.assertEqual([t for _, t, _ in got], ["做T：可以买"], "卖的那条没人听到，这就是新买的一笔，照样盯")
+        self.assertEqual((self.watch.values["t_open"], self.watch.doc["ticket"]["at"]), ("上午的", "10:03"))
 
     def test_a_sale_goes_on_until_it_gets_out(self) -> None:
         self.tries, self.replies = [], [answer(plans=[], t="可以买")] * 2 + [answer(plans=[], t="拿着")] * 99

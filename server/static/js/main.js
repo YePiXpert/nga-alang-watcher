@@ -169,7 +169,7 @@
 
   /** AI 阿狼现在的说法，每一页顶上都有；要动手的才用蓝色。 */
   function wolfTip(w) {
-    const act = { 可以买: '做T：可以买', 该卖了: '做T：该卖了' }[w.t] || (w.buy === '到了' && '买入条件到了');
+    const act = { 可以买: '做T：可以买', 可以接回: '做T：可以接回', 该卖了: '做T：该卖了' }[w.t] || (w.buy === '到了' && '买入条件到了');
     return h('a', { class: 'wolf-tip', href: '#/alang' }, 'AI 阿狼', h('b', { class: act && 'is-on' }, act || w.t));
   }
 

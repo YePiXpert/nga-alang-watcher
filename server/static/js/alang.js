@@ -40,7 +40,7 @@
   };
 
   const STATES = [
-    ['做T', 't', { 可以买: 'tag-accent', 该卖了: 'tag-warn' }],
+    ['做T', 't', { 可以买: 'tag-accent', 可以接回: 'tag-accent', 该卖了: 'tag-warn' }],
     ['买入', 'buy', { 到了: 'tag-accent' }],
   ];
 
