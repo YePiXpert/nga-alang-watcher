@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import gzip
 import json
 import logging
 from pathlib import Path
@@ -11,7 +12,8 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Callable
+from types import SimpleNamespace
+from typing import Any, Callable
 import unittest
 from unittest.mock import patch
 
@@ -719,6 +721,7 @@ class TestAnswers(unittest.TestCase):
             ai.ask_model({"base_url": "https://api.deepseek.com/v1", "api_key": "k"}, [], think="low")
             ai.ask_model({"base_url": "https://example.com/v1", "api_key": "k"}, [], think="low")
         self.assertEqual([(b.get("thinking"), b.get("reasoning_effort")) for b in sent], [({"type": "disabled"}, None), (None, "low"), (None, None)])
+        self.assertEqual([b.get("response_format") for b in sent], [{"type": "json_object"}] * 3)
 
         def busy(req, **kw):  # 忙的时候一直发空行吊着
             resp = Resp()
@@ -727,6 +730,120 @@ class TestAnswers(unittest.TestCase):
 
         with patch.object(ai.server_security, "safe_urlopen", side_effect=busy), patch.object(ai.time, "monotonic", side_effect=range(0, 1000, 3)), self.assertRaisesRegex(RuntimeError, "等了 40 秒"):
             ai.ask_model({"api_key": "k"}, [])
+
+
+FAST = {"live_base_url": "https://api.fireworks.ai/inference/v1", "live_api_key": "fk", "live_model": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"}
+
+
+class TestFireworks(unittest.TestCase):
+    """这家的连接一直开着，发的东西先压一压。"""
+
+    def setUp(self) -> None:
+        self.made, self.sent, self.script, self.clock = [], [], [], 1000.0
+        test = self
+
+        class Conn:
+            def __init__(self, netloc: str, timeout: float) -> None:
+                self.closed = False
+                test.made.append(self)
+
+            def request(self, method: str, path: str, data: bytes, headers: dict) -> None:
+                test.sent.append((path, data, headers))
+
+            def getresponse(self) -> Any:
+                got = test.script.pop(0) if test.script else (200, b'{"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 9}}')
+                if isinstance(got, Exception):
+                    raise got
+                parts = iter([got[1]]) if isinstance(got[1], bytes) else got[1]
+                return SimpleNamespace(status=got[0], reason="x", headers={}, will_close=len(got) > 2, read1=lambda size: next(parts, b""))
+
+            def close(self) -> None:
+                self.closed = True
+
+        self.line = ai.Line()
+        for target in (
+            patch.object(ai.http.client, "HTTPSConnection", Conn),
+            patch.object(ai, "_LINE", self.line),
+            patch.object(ai.server_security, "validate_outbound_url"),
+            patch.object(ai.urllib_request, "getproxies", return_value={}),
+            patch.object(ai.time, "monotonic", side_effect=lambda: self.clock),
+        ):
+            target.start()
+            self.addCleanup(target.stop)
+
+    def ask(self, **kw: Any) -> ai.Reply:
+        return ai.ask_model({k[5:]: v for k, v in FAST.items()}, [{"role": "user", "content": "量"}], **kw)
+
+    def test_how_it_is_asked(self) -> None:
+        reply = self.ask()
+        path, data, headers = self.sent[0]
+        body = json.loads(gzip.decompress(data))
+        self.assertEqual((path, headers["Content-Encoding"], headers["Authorization"]), ("/inference/v1/chat/completions", "gzip", "Bearer fk"))
+        self.assertEqual((body["model"], body["reasoning_effort"], body["temperature"]), (FAST["live_model"], "none", 0.2))
+        self.assertNotIn("response_format", body)
+        self.assertTrue(headers["x-session-affinity"])
+        self.assertEqual((reply.text, reply.finish, reply.model, reply.usage), ("{}", "stop", FAST["live_model"], {"prompt_tokens": 9}))
+        self.ask(think="low")
+        self.assertEqual(json.loads(gzip.decompress(self.sent[1][1]))["reasoning_effort"], "low")
+
+    def test_the_connection_is_used_again(self) -> None:
+        self.ask()
+        self.clock += 180
+        self.ask()
+        self.assertEqual(len(self.made), 1)
+        self.clock += 301
+        self.ask()
+        self.assertEqual((len(self.made), self.made[0].closed), (2, True), "闲太久的不用，发了也是干等")
+
+    def test_a_connection_that_was_dropped_is_opened_again(self) -> None:
+        self.ask()
+        self.script = [ConnectionResetError("gone")]
+        self.assertEqual(self.ask().text, "{}")
+        self.assertEqual((len(self.made), len(self.sent)), (2, 3))
+
+    def test_a_new_connection_that_fails_is_an_error(self) -> None:
+        self.script = [ConnectionResetError("gone")]
+        with self.assertRaises(RuntimeError):
+            self.ask()
+        self.assertEqual(len(self.sent), 1)
+
+    def test_no_answer_is_not_asked_twice(self) -> None:
+        self.ask()
+        self.script = [TimeoutError("timed out")]
+        with self.assertRaises(RuntimeError):
+            self.ask()
+        self.assertEqual((len(self.sent), self.made[0].closed), (2, True), "等到头了就算了，再问一遍又要等一遍")
+
+    def test_errors_say_what_is_wrong(self) -> None:
+        self.script = [(401, b'{"error": {"message": "The API key you provided is invalid."}}')]
+        with self.assertRaisesRegex(RuntimeError, "HTTP 401: The API key you provided is invalid."):
+            self.ask()
+        self.ask()
+        self.assertEqual(len(self.made), 1, "说错了话，连接还是好的")
+
+    def test_a_connection_the_other_side_closes_is_not_kept(self) -> None:
+        self.script = [(200, b'{"choices": []}', "close")]
+        self.ask()
+        self.ask()
+        self.assertEqual(len(self.made), 2)
+
+    def test_blank_lines_do_not_keep_it_waiting(self) -> None:
+        def blanks() -> Any:
+            while True:
+                self.clock += 1
+                yield b"\n"
+
+        self.script = [(200, blanks())]
+        with self.assertRaisesRegex(RuntimeError, "等了 6 秒还没答完"):
+            self.ask(total=6.0)
+        self.assertLess(self.clock, 1010)
+        self.assertTrue(self.made[0].closed)
+
+    def test_through_a_proxy_it_goes_the_usual_way(self) -> None:
+        ai.urllib_request.getproxies.return_value = {"https": "http://127.0.0.1:1"}
+        with patch.object(ai.server_security, "safe_urlopen", side_effect=OSError("proxy")) as usual, self.assertRaises(RuntimeError):
+            self.ask()
+        self.assertEqual((usual.call_count, self.made), (1, []))
 
 
 class TestShippedRules(unittest.TestCase):
@@ -775,6 +892,11 @@ class LoopCase(unittest.TestCase):
             target.start()
             self.addCleanup(target.stop)
 
+    def fresh(self) -> None:
+        """从头再来，前面的记录都不要。"""
+        self.path = Path(tempfile.mkdtemp()) / "alang_ai.json"
+        self.watch = self.make()
+
     def make(self) -> aw.AlangWatch:
         return aw.AlangWatch(LOG, self.path, tape=self.tape, ask=self.ask, book=book(), inline=True)
 
@@ -810,7 +932,12 @@ class TestLoop(LoopCase):
         self.run_loop("10:00:00", "10:00:06")
         self.tape.values["vol_turn"] = "缩转放"
         self.run_loop("10:00:09", "10:00:40")
-        self.assertEqual(self.asked, ["10:00:00", "10:00:21"])
+        self.assertEqual(self.asked, ["10:00:00", "10:00:09"])
+        self.tape.values["vol_turn"] = "没有"
+        self.run_loop("10:01:12", "10:01:15")
+        self.tape.values["vol_turn"] = "缩转放"
+        self.run_loop("10:01:15", "10:01:30")
+        self.assertEqual(self.asked[2:], ["10:01:12", "10:01:18"], "刚问过的，隔几秒再问")
 
     def test_a_new_post_of_his_is_looked_at(self) -> None:
         self.run_loop("10:00:00", "10:01:00")
@@ -879,7 +1006,7 @@ class TestLoop(LoopCase):
         self.replies = [answer(plans=[], t="该卖了")] * 2
         self.tape.values.update({"t_price": 0.979, "vol_turn": "没有"})
         titles = [a.title for a in self.run_loop("10:00:15", "10:00:45")]
-        self.assertEqual((titles, self.asked[2]), (["[AI阿狼] 做T：该卖了"], "10:00:24"), "跌破了不等到三分钟")
+        self.assertEqual((titles, self.asked[2]), (["[AI阿狼] 做T：该卖了"], "10:00:15"), "跌破了马上就问")
         self.assertEqual(self.watch.values["t_open"], "买卖都做完了", "提醒过卖，这一笔就结束了")
         self.assertNotIn("跌破买入时的最低", names())
         self.assertIsNone(self.watch.payload(at("10:00:50"), {})["bought"])
@@ -897,14 +1024,18 @@ class TestLoop(LoopCase):
     def test_a_plan_that_sells_the_t_is_told_once(self) -> None:
         exit_plan = {"for": "T出", "if": [{"m": "t_stop", "op": "=", "v": "是"}], "by": "", "do": "这笔先出", "else": "", "cite": "R1"}
         self.tape.values["t_low"] = 2.0
-        self.replies = [answer(plans=[exit_plan], t="可以买")] * 2 + [answer(plans=[], t="该卖了")] * 4
-        self.run_loop("10:00:00", "10:00:12")
-        self.tape.values["t_price"] = 0.979
-        titles = [a.title[7:] for a in self.run_loop("10:00:15", "10:08:00")]
-        self.assertEqual(titles, ["做T：该卖了"], "模型后面再说卖，不再推第二遍")
-        self.assertEqual(self.watch.doc["log"][-1]["text"], "条件到了：170 跌破提醒买入时的当天最低。这笔先出")
-        self.assertIsNone(self.watch.doc["ticket"])
-        self.assertEqual(self.watch.doc["view"]["t"], "等")
+        for first, text in (("拿着", "条件到了：170 跌破提醒买入时的当天最低。这笔先出"), ("该卖了", "量还差 80 亿，等。")):
+            with self.subTest(first):
+                self.fresh()
+                self.tape.values["t_price"] = 1.0
+                self.replies = [answer(plans=[exit_plan], t="可以买")] * 2 + [answer(plans=[], t=first)] + [answer(plans=[], t="该卖了")] * 4
+                self.run_loop("10:00:00", "10:00:12")
+                self.tape.values["t_price"] = 0.979
+                titles = [a.title[7:] for a in self.run_loop("10:00:15", "10:08:00")]
+                self.assertEqual(titles, ["做T：该卖了"], "预案和模型谁先说都行，只推一遍")
+                self.assertEqual(self.watch.doc["log"][-1]["text"], text)
+                self.assertIsNone(self.watch.doc["ticket"])
+                self.assertEqual(self.watch.doc["view"]["t"], "等")
 
     def test_a_buy_that_has_already_run_up_says_do_not_chase(self) -> None:
         for name, cond in (("大光站稳", {"m": "dg_hold", "op": ">=", "v": 3}), ("大光缩量", {"m": "dg_full", "op": "<=", "v": 130})):
@@ -1039,8 +1170,8 @@ class TestLoop(LoopCase):
 
     def test_questions_keep_their_distance(self) -> None:
         self.replies = [answer()]
-        self.run_loop("10:59:48", "11:00:30")  # 11:00 过点没到，可十几秒前刚问过
-        self.assertEqual(self.asked, ["10:59:48", "11:00:09"])
+        self.run_loop("10:59:57", "11:00:30")  # 11:00 过点没到，可三秒前刚问过
+        self.assertEqual(self.asked, ["10:59:57", "11:00:03"])
 
     def test_adding_is_said_once(self) -> None:
         steady = {"m": "dg_hold", "op": ">=", "v": 3}
@@ -1278,6 +1409,99 @@ class TestLoop(LoopCase):
         out = self.watch.payload(at("10:07:01"), {"api_key": "k"})
         self.assertEqual((out["spent"], out["problem"]), ({"calls": 5002, "yuan": 50.01}, ""))
 
+    def fast_ask(self, fail: dict[int, Any] | None = None) -> list[tuple[str, dict]]:
+        """盯盘专用的那家先问；fail 是它第几次怎么不行。"""
+        asked: list[tuple[str, dict]] = []
+
+        def ask(cfg: dict, messages: list, **kw: Any) -> ai.Reply:
+            fast = cfg.get("model") == FAST["live_model"]
+            asked.append(("fast" if fast else "usual", kw))
+            got = (fail or {}).get(sum(w == "fast" for w, _ in asked)) if fast else None
+            if isinstance(got, Exception):
+                raise got
+            usage = {"prompt_tokens": 20000, "prompt_tokens_details": {"cached_tokens": 18000}, "completion_tokens": 300}
+            text = answer(plans=[]) if got in (None, "cut") else got
+            return ai.Reply(text, 1.0, usage, "length" if got == "cut" else "stop", cfg.get("model", ""))
+
+        self.watch._ask_model = ask
+        return asked
+
+    def fast_loop(self, start: str, end: str, **cfg: str) -> None:
+        now = at(start)
+        while now <= at(end):
+            self.watch.step(now, {"api_key": "k", **FAST, **cfg}, [], [])
+            now += timedelta(seconds=3)
+
+    def test_the_fast_one_is_asked_first(self) -> None:
+        asked = self.fast_ask()
+        self.fast_loop("10:00:00", "10:03:30")
+        self.assertEqual([w for w, _ in asked], ["fast", "fast"])
+        self.assertLessEqual(asked[0][1]["total"], 10, "它不答的时候，不能等太久")
+        out = self.watch.payload(at("10:03:30"), {"api_key": "k", **FAST})
+        self.assertEqual((out["fast"], out["spent"]["calls"]), ({"name": "Fireworks", "calls": 2, "why": ""}, 2))
+        self.assertAlmostEqual(self.watch.doc["yuan"], 2 * (18000 * 0.05 + 2000 * 2.5 + 300 * 10) / 1e6, places=5)
+        self.assertIsNone(self.watch.payload(at("10:03:30"), {"api_key": "k", **FAST, "live_model": ""})["fast"], "三样没填全就不用它")
+
+    def test_when_the_fast_one_fails_the_usual_one_answers_at_once(self) -> None:
+        for bad in (RuntimeError("HTTP 503: busy"), "cut", "对不起，我不能", "{没写完"):
+            with self.subTest(str(bad)):
+                self.fresh()
+                asked = self.fast_ask({1: bad})
+                self.fast_loop("10:00:00", "10:00:09")
+                self.assertEqual([w for w, _ in asked], ["fast", "usual"])
+                self.assertEqual(asked[1][1], {}, "平时那家按平时的等法")
+                self.assertEqual((self.watch.doc["view"]["t"], self.watch.doc["calls"], self.watch.doc["fast"]), ("等", 1, 0))
+        self.fast_ask({1: RuntimeError("HTTP 503: busy")})
+        self.fast_loop("10:03:00", "10:03:09")
+        self.assertEqual(self.watch.payload(at("10:03:09"), {"api_key": "k", **FAST})["fast"]["why"], "那边太忙")
+
+    def test_the_time_lost_on_the_fast_one_counts(self) -> None:
+        self.fast_ask({1: RuntimeError("timed out")})
+        clock = iter([0.0, 6.0, 6.0])
+        with patch.object(aw.time, "monotonic", side_effect=lambda: next(clock)):
+            self.assertEqual(self.watch._ask({"api_key": "k", **FAST}, []).seconds, 7.0)
+
+    def test_a_fast_one_that_keeps_failing_rests(self) -> None:
+        now = [1000.0]
+        with patch.object(aw.time, "monotonic", side_effect=lambda: now[0]):
+            asked = self.fast_ask({i: RuntimeError("HTTP 401: no") for i in range(1, 9)})
+            cfg = {"api_key": "k", **FAST}
+            for _ in range(5):
+                self.watch._ask(cfg, [])
+            self.assertEqual([w for w, _ in asked], ["fast", "usual"] * 3 + ["usual"] * 2)
+            now[0] += aw.FAST_REST_SEC
+            self.watch._ask(cfg, [])
+            self.assertEqual([w for w, _ in asked[-2:]], ["fast", "usual"], "歇够了再试一次")
+            self.watch._ask({**cfg, "live_api_key": "new"}, [])
+            self.assertEqual([w for w, _ in asked[-2:]], ["fast", "usual"], "换了密钥马上再试")
+
+    def test_a_good_answer_wipes_the_slate(self) -> None:
+        asked = self.fast_ask({i: RuntimeError("HTTP 503: busy") for i in (1, 2, 4, 5)})
+        for _ in range(6):
+            self.watch._ask({"api_key": "k", **FAST}, [])
+        self.assertEqual([w for w, _ in asked], ["fast", "usual"] * 2 + ["fast"] + ["fast", "usual"] * 2 + ["fast"], "连着三次才歇")
+
+    def test_only_the_fast_one(self) -> None:
+        asked = self.fast_ask({1: RuntimeError("HTTP 401: no")})
+        self.fast_loop("10:00:00", "10:02:00", api_key="")
+        self.assertEqual([w for w, _ in asked], ["fast", "fast"], "没有别家可换，隔一会儿再问它")
+        self.assertEqual((asked[0][1], self.watch.doc["fast"]), ({}, 1))
+        self.assertEqual(self.watch.payload(at("10:02:00"), FAST)["fast"]["why"], "")
+
+    def test_the_rest_between_two_looks_ends_with_the_answer(self) -> None:
+        stop, watch = aw.threading.Event(), aw.AlangWatch(LOG, self.path, tape=self.tape, ask=self.ask, book=book())
+        self.clock = ""
+        start = aw.time.monotonic()
+        aw.threading.Timer(0.05, watch._run, args=({"api_key": "k"}, [], aw.Answer(at("10:00:00"), at("10:00:00"), {}, [], ""))).start()
+        self.assertFalse(watch.rest(stop, 5))
+        self.assertLess(aw.time.monotonic() - start, 2)
+        start = aw.time.monotonic()
+        self.assertFalse(watch.rest(stop, 0.3))
+        self.assertGreaterEqual(aw.time.monotonic() - start, 0.29, "没有新答案就歇满")
+        aw.threading.Timer(0.05, stop.set).start()
+        self.assertTrue(watch.rest(stop, 5), "叫停了就收工")
+        self.assertTrue(watch.rest(stop, 5))
+
     def test_looks_back_at_every_alert(self) -> None:
         self.replies = [answer(plans=[], t="可以买")] * 2
         self.run_loop("11:20:00", "11:20:09")
@@ -1514,13 +1738,13 @@ class TestWeb(unittest.TestCase):
     def test_goes_on_after_an_error(self) -> None:
         stop, waits = web_ui.threading.Event(), []
 
-        def wait(sec: float) -> bool:
+        def rest(event: Any, sec: float) -> bool:
             waits.append(sec)
-            return len(waits) > 3
+            return len(waits) > 4
 
-        with patch.object(stop, "wait", side_effect=wait), patch.object(self.m, "_check_alang", side_effect=[None, RuntimeError("x"), None]):
+        with patch.object(self.m.alang, "rest", side_effect=rest), patch.object(stop, "wait", side_effect=waits.append), patch.object(self.m, "_check_alang", side_effect=[None, RuntimeError("x"), None]):
             self.m._alang_loop(stop)
-        self.assertEqual(waits, [aw.POLL_SEC, aw.POLL_SEC, 60.0, aw.POLL_SEC])
+        self.assertEqual(waits, [aw.POLL_SEC, aw.POLL_SEC, 60.0, aw.POLL_SEC, aw.POLL_SEC])
 
 
 if __name__ == "__main__":

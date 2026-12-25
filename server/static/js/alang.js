@@ -20,6 +20,8 @@
 
   const visible = () => state.view === 'alang' && !document.hidden;
   const day = (at) => `${Number(at.slice(5, 7))}月${Number(at.slice(8, 10))}日`;
+  // 盯盘专用的那家今天答了几次；它没答上来的时候，说清是换了人在答
+  const fastWords = (f) => (f ? `${f.name} 答了 ${f.calls} 次${f.why ? `（刚才它没答上来：${f.why}，换平时那家答）` : ''}，` : '');
 
   // ------------------------------------------------------------ 小件
 
@@ -172,7 +174,7 @@
     $('wolfLogFold').hidden = !wolf.log.length;
     setText($('wolfLogNote'), `${wolf.log.length} 次`);
     syncList($('wolfLog'), wolf.log, { key: (r) => r.id, sig: JSON.stringify, make: logRow });
-    setText($('wolfCost'), `今天问了 AI ${wolf.spent.calls} 次，大约花了 ${wolf.spent.yuan.toFixed(2)} 元。`);
+    setText($('wolfCost'), `今天问了 AI ${wolf.spent.calls} 次，${fastWords(wolf.fast)}大约花了 ${wolf.spent.yuan.toFixed(2)} 元。`);
     setText($('wolfFrom'), `依据是他说过的 ${wolf.rules} 条规矩（收到 ${wolf.rules_to ? day(wolf.rules_to) : '--'}）和他最近两周的发言。`);
   }
 

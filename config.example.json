@@ -62,7 +62,10 @@
     "model": "deepseek-chat",
     "timeout_sec": 35,
     "use_in_digest": true,
-    "custom_prompt": ""
+    "custom_prompt": "",
+    "live_base_url": "",
+    "live_api_key": "",
+    "live_model": ""
   },
   "urgent_keywords": [
     "加仓",

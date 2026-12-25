@@ -7,6 +7,8 @@
   const C = 'config';
   const f = (src, key, label, opt) => ({ src, key, label, type: 'text', ...opt });
   const n = (src, key, label, opt) => f(src, key, label, { type: 'num', ...opt });
+  const keyNote = (url, key) => () =>
+    isDirty(`config:${url}`) && !isDirty(`config:${key}`) ? '换了接口地址后需要重新填写 Key；直接保存会清空原来的 Key，避免它被发到新地址。' : '';
   const sw = (src, key, label, hint) => f(src, key, label, { type: 'switch', hint });
 
   const SECTIONS = [
@@ -197,10 +199,19 @@
           rows: [sw(C, 'ai.enabled', '启用 AI 解读'), sw(C, 'ai.use_in_digest', '定时简报使用 AI', '调用失败时自动退回关键词规则。')],
           fields: [
             f(C, 'ai.base_url', '接口地址', { placeholder: 'https://api.deepseek.com/v1', full: true }),
-            f(C, 'ai.api_key', 'API Key', { type: 'secret', placeholder: 'sk-…', full: true, warn: () => (isDirty('config:ai.base_url') && !isDirty('config:ai.api_key') ? '换了接口地址后需要重新填写 Key；直接保存会清空原来的 Key，避免它被发到新地址。' : '') }),
+            f(C, 'ai.api_key', 'API Key', { type: 'secret', placeholder: 'sk-…', full: true, warn: keyNote('ai.base_url', 'ai.api_key') }),
             f(C, 'ai.model', '模型名称', { placeholder: 'deepseek-chat' }),
             f(C, 'ai.custom_prompt', '补充要求', { type: 'area', rows: 3, full: true, placeholder: '例如：重点留意 588170 与中际旭创的量能讨论' }),
           ],
+        },
+        {
+          title: 'AI 阿狼盯盘专用（可以不填）',
+          fields: [
+            f(C, 'ai.live_base_url', '接口地址', { placeholder: 'https://api.fireworks.ai/inference/v1', full: true }),
+            f(C, 'ai.live_api_key', 'API Key', { type: 'secret', placeholder: 'fw_…', full: true, warn: keyNote('ai.live_base_url', 'ai.live_api_key') }),
+            f(C, 'ai.live_model', '模型名称', { placeholder: 'accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast', full: true }),
+          ],
+          after: '三项都填了，盯盘就先问这家，它没答上来会马上换回上面的接口。提问、简报和复盘不走这里。',
         },
       ],
     },

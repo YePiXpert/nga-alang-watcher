@@ -20,7 +20,9 @@ import logging
 from pathlib import Path
 import re
 import threading
+import time
 from typing import Any, Callable, Iterable, Protocol
+from urllib import parse as urllib_parse
 
 from core import market_data
 from core.storage import read_json_dict, write_json_atomic
@@ -29,12 +31,14 @@ from server import alang_ai as ai, alang_day, alang_facts as facts, alang_tape
 POLL_SEC = 3.0
 EVERY_SEC = 180  # 没有变化时，隔这么久重看一次
 GAP_SEC = 60  # 盘面变了提前看，两次之间也至少隔这么久
-TURN_SEC = 20  # 做T的条件刚到，等不了一分钟
+TURN_SEC = 5  # 做T的条件刚到，等不了一分钟
 HOLD_SEC = 9  # 条件要连着满足这么久才算到了，免得一跳一跳地误报
 CONFIRM_SEC = 150  # 复核拖过这么久，第一遍就不算了
 LATE_SEC = 45  # 问了这么久才答，盘面早变了，不用；平时两三秒就答，最慢的一次 23 秒
 BREAK_SEC = 120  # 中间停了这么久（午休、关掉又打开），之前问到一半的都不接着算
 LOST_SEC = 180  # 行情断了这么久，手上还有提醒过买的那一笔，就推一条
+FAST_SEC = 6.0  # 盯盘专用的那家平时一两秒就答，过了这么久就换平时那家
+FAST_FAILS, FAST_REST_SEC = 3, 300.0  # 它连着这么多次不行，就先歇一会儿，免得次次都白等
 LAST_ASK, CLOSED = ai.AUCTION, "15:00"  # 收盘竞价开始就不再问
 PUSH_SEC = 2.0  # 推送平时一两秒就好，过了这么久还没好，先回来看盘
 AGAIN_MIN = 45  # 同一件事隔这么久才会再提醒
@@ -44,7 +48,7 @@ MAX_ALERTS = 15  # 只是线索的，一天最多推这么多
 BACKOFF_SEC = (60, 120, 300)
 AWAY_TIMES = 3  # 连着这么多次没答上来，推一条说判断停了
 RESEND_SEC, SLOW_SEC, SOON_SEC = 20, 120, 300  # 要动手的没推出去：头 5 分钟隔 20 秒再推，之后隔 2 分钟；买的过了 5 分钟就不推了，价格早不是那个价格
-REASONS = {"HTTP 401": "AI 密钥不对", "HTTP 402": "AI 账户余额不足"}
+REASONS = {"HTTP 401": "AI 密钥不对", "HTTP 402": "AI 账户余额不足", "HTTP 429": "问得太密", "HTTP 503": "那边太忙"}
 
 POSTS_DAYS, POSTS_MAX = 14, 320
 VIEWS_MAX, LOG_MAX, PAST_DAYS = 200, 60, 10
@@ -61,8 +65,9 @@ UNHEARD = "{} 提醒买的那条没推到手机上，这句是说给低位接过
 CHASING = "170 现在 {}，离今天最高点 {}，别追高。他说「当你们选择追高进来之后 无论后面是涨还是跌 你的钱大概会亏出去」（#2578）。"
 CAUTION = "AI 按他的话推演，不是他本人说的，会错。"
 
-# DeepSeek 每百万字的价钱（元）：命中缓存、没命中、输出；工作日白天翻倍
+# 每百万字的价钱（元）：命中缓存、没命中、输出。DeepSeek 工作日白天翻倍；Fireworks 按 1 美元 6.7 元换算，全天一样
 PRICE = (0.02, 1.0, 4.0)
+FAST_PRICE = {"deepseek-v4p1-flash-1214-ultrafast": (0.05, 2.5, 10.0)}
 
 
 class TapeSource(Protocol):
@@ -96,16 +101,38 @@ def clean_config(raw: Any) -> dict[str, bool]:
     return {"enabled": bool(raw.get("enabled", False)), "push": bool(raw.get("push", True))}
 
 
-def has_key(ai_cfg: dict[str, Any]) -> bool:
+def _reason(why: str) -> str:
+    return next((text for code, text in REASONS.items() if code in why), why[:60])
+
+
+def usual(ai_cfg: dict[str, Any]) -> bool:
+    """平时那家能不能用。"""
     return bool(str(ai_cfg.get("api_key") or "").strip())
 
 
-def cost_of(usage: dict[str, Any], when: datetime) -> float:
-    """这次花了多少钱（元）；按 DeepSeek 的价目，别家的模型算不准。"""
-    hit = int(usage.get("prompt_cache_hit_tokens") or 0)
+def fast_of(ai_cfg: dict[str, Any]) -> dict[str, str] | None:
+    """盯盘专用的接口，三样都填了才算。"""
+    got = {k: str(ai_cfg.get(f"live_{k}") or "").strip() for k in ("base_url", "api_key", "model")}
+    return got if all(got.values()) else None
+
+
+def name_of(base_url: str) -> str:
+    host = urllib_parse.urlsplit(base_url).hostname or ""
+    return "Fireworks" if host.endswith("fireworks.ai") else host
+
+
+def has_key(ai_cfg: dict[str, Any]) -> bool:
+    return usual(ai_cfg) or fast_of(ai_cfg) is not None
+
+
+def cost_of(usage: dict[str, Any], when: datetime, model: str = "") -> float:
+    """这次花了多少钱（元）；价目里没有的模型按 DeepSeek 算，算不准。"""
+    hit = int(usage.get("prompt_cache_hit_tokens") or (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
     miss = int(usage.get("prompt_cache_miss_tokens") or max(0, int(usage.get("prompt_tokens") or 0) - hit))
-    busy = when.weekday() < 5 and (9 <= when.hour < 12 or 14 <= when.hour < 18)
-    cost = hit * PRICE[0] + miss * PRICE[1] + int(usage.get("completion_tokens") or 0) * PRICE[2]
+    fast = FAST_PRICE.get(model.rsplit("/", 1)[-1])
+    busy = not fast and when.weekday() < 5 and (9 <= when.hour < 12 or 14 <= when.hour < 18)
+    price = fast or PRICE
+    cost = hit * price[0] + miss * price[1] + int(usage.get("completion_tokens") or 0) * price[2]
     return cost / 1e6 * (2 if busy else 1)
 
 
@@ -139,6 +166,9 @@ class AlangWatch:
         self.inline = inline
         self.book = book or ai.load_book(logger)
         self._ask_model = ask
+        self.awake = threading.Event()  # 模型答上来了，不用等到下一个 3 秒
+        self._fast: dict[str, str] | None = None  # 盯盘专用的那家，下面三个说的是它：连着几次没答上来、歇到什么时候、为什么
+        self._fast_fails, self._fast_rest, self._fast_why = 0, 0.0, ""
         self._lock = threading.Lock()
         self._asking: Answer | None = None  # 正在等的那一次；等太久就放弃，它再答回来也不要
         self._answer: Answer | None = None
@@ -209,9 +239,45 @@ class AlangWatch:
             threading.Thread(target=self._run, args=job, daemon=True, name="alang-ai").start()
         return alerts
 
+    def rest(self, stop: threading.Event, seconds: float) -> bool:
+        """两次看盘中间歇着，模型一答上来就提前醒。返回是不是该收工了。"""
+        end = time.monotonic() + seconds
+        while not stop.is_set() and (left := end - time.monotonic()) > 0:
+            if self.awake.wait(min(left, 0.2)):
+                break
+        self.awake.clear()
+        return stop.is_set()
+
+    def _ask(self, ai_cfg: dict[str, Any], messages: list[dict[str, str]]) -> ai.Reply:
+        """填了盯盘专用的接口就先问它；它没答、答得不全，马上换平时那家。"""
+        fast, spare, start = fast_of(ai_cfg), usual(ai_cfg), time.monotonic()
+        if fast != self._fast:  # 换过密钥或地址，之前的不算
+            self._fast, self._fast_fails, self._fast_rest, self._fast_why = fast, 0, 0.0, ""
+        if not fast or (spare and start < self._fast_rest):
+            return self._ask_model(ai_cfg, messages)
+        try:
+            reply = self._ask_model(fast, messages, **({"timeout": FAST_SEC, "total": FAST_SEC} if spare else {}))
+            if reply.finish != "stop":
+                raise RuntimeError("答得不全")
+            ai.load_answer(reply.text)  # 读不出来的也算没答上来
+            self._fast_fails, self._fast_why, reply.fast = 0, "", True
+            return reply
+        except Exception as exc:
+            self._fast_fails += 1
+            self._fast_why = _reason(str(exc))
+            if self._fast_fails >= FAST_FAILS:
+                self._fast_rest = time.monotonic() + FAST_REST_SEC
+            if not spare:
+                raise
+            self.logger.warning("AI 阿狼：%s 没答上来（连着第 %d 次），换平时那家问：%s", name_of(fast["base_url"]), self._fast_fails, exc)
+        lost = time.monotonic() - start
+        reply = self._ask_model(ai_cfg, messages)
+        reply.seconds += lost
+        return reply
+
     def _run(self, ai_cfg: dict[str, Any], messages: list[dict[str, str]], answer: Answer) -> None:
         try:
-            answer.reply = self._ask_model(ai_cfg, messages)
+            answer.reply = self._ask(ai_cfg, messages)
             if self.inline:
                 answer.ready = answer.asked + timedelta(seconds=answer.reply.seconds)
         except Exception as exc:  # 模型那边出任何问题，盯条件都要照常
@@ -219,6 +285,7 @@ class AlangWatch:
         with self._lock:
             if self._asking is answer:
                 self._answer, self._asking = answer, None
+        self.awake.set()
 
     def _forget(self) -> None:
         self._asking, self._answer, self._first, self._alone, self._gone = None, None, None, None, None
@@ -325,7 +392,7 @@ class AlangWatch:
 
     def _failed(self, why: str, now: datetime) -> list[Alert]:
         self._errors += 1
-        self._why = next((text for code, text in REASONS.items() if code in why), why[:60])
+        self._why = _reason(why)
         self._pause = now + timedelta(seconds=BACKOFF_SEC[min(self._errors, len(BACKOFF_SEC)) - 1])
         self.logger.warning("AI 阿狼：模型没答上来（第 %d 次）：%s", self._errors, why)
         if self._errors != AWAY_TIMES or self.doc["away"] == f"{now:%Y-%m-%d}":
@@ -344,7 +411,8 @@ class AlangWatch:
         if answer.reply is None:
             return self._failed(answer.error, now)
         self.doc["calls"] += 1
-        self.doc["yuan"] = round(self.doc["yuan"] + cost_of(answer.reply.usage, answer.asked), 5)
+        self.doc["fast"] = self.doc.get("fast", 0) + answer.reply.fast
+        self.doc["yuan"] = round(self.doc["yuan"] + cost_of(answer.reply.usage, answer.asked, answer.reply.model), 5)
         if answer.reply.seconds > LATE_SEC:  # 按它答了多久算；是这边卡住了才拿晚的，不怪它，下面会按现在的盘面再对一遍
             return self._failed("答得太慢，盘面已经变了", now)
         try:
@@ -612,7 +680,7 @@ class AlangWatch:
         # 发言从哪天开始给，一天里不变，只在后面加，模型那边才能一直用缓存
         self.doc["posts"] = [p for p in self.doc["posts"] if p["when"] >= oldest][-POSTS_MAX:]
         self._drop_late(now)
-        self.doc.update({"date": date, "plans": [], "views": [], "log": [], "sent": {}, "calls": 0, "yuan": 0.0})
+        self.doc.update({"date": date, "plans": [], "views": [], "log": [], "sent": {}, "calls": 0, "fast": 0, "yuan": 0.0})
         self.doc.setdefault("view", None)
         if self.doc["ticket"] and self._passed(self.doc["ticket"]["date"], date) > HOLD_DAYS:
             self.doc["ticket"] = None
@@ -645,7 +713,7 @@ class AlangWatch:
             fresh = self.seen is not None and 0 <= (now - self.seen).total_seconds() < 20
             view = self.doc.get("view")
             ticket = self.doc["ticket"]
-            clock = f"{now:%H:%M}"
+            clock, fast = f"{now:%H:%M}", fast_of(ai_cfg)
             return {
                 "ready": bool(self.book.rules),
                 "key": has_key(ai_cfg),
@@ -663,6 +731,7 @@ class AlangWatch:
                 "bought": {"date": ticket["date"], "at": ticket["at"], "price": ticket["price"], "gain": self.values.get("t_gain")} if ticket else None,
                 "log": list(reversed(self.doc.get("log", []))) if today else [],
                 "spent": {"calls": self.doc["calls"], "yuan": round(self.doc["yuan"], 2)} if today else {"calls": 0, "yuan": 0.0},
+                "fast": {"name": name_of(fast["base_url"]), "calls": self.doc.get("fast", 0) if today else 0, "why": self._fast_why if usual(ai_cfg) else ""} if fast else None,
                 "past": self.doc["past"][:PAST_DAYS],
                 "rules": len(self.book.rules),
                 "rules_to": self.book.until,

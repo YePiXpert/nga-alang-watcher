@@ -495,6 +495,20 @@ class TestWebUiSecurityFixes(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(self.manager.get_editable_config()["ai"]["api_key"], "")
 
+        # 盯盘专用的接口单独存，换哪一边的地址就只清哪一边的 key
+        both = self.manager.get_editable_config()
+        both["ai"].update({"api_key": "sk-usual", "live_base_url": "https://api.fireworks.ai/inference/v1", "live_api_key": "fw-live", "live_model": "m"})
+        self.assertEqual(self._call("/api/config", "POST", both)[0], 200)
+        moved = self.manager.get_editable_config()
+        moved["ai"]["live_base_url"] = "https://example.com/v1"
+        self.assertEqual(self._call("/api/config", "POST", moved)[0], 200)
+        got = self.manager.get_editable_config()["ai"]
+        self.assertEqual((got["api_key"], got["live_api_key"], got["live_model"]), ("sk-usual", "", "m"))
+        moved["ai"]["live_base_url"] = "http://169.254.169.254/v1"
+        self.assertEqual(self._call("/api/config", "POST", moved)[0], 400)
+        self.assertEqual(self._call("/api/config", "POST", {**cfg, "ai": {"enabled": False}})[0], 200)
+        self.assertEqual(self.manager.get_editable_config()["ai"]["live_model"], "m", "没带上的不动")
+
         # 4. base_rev == 0 遇到 cur_rev > 0 返回 409 冲突
         token = self.manager.get_api_token()
         code, res1, _ = self._call(

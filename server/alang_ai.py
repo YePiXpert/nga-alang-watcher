@@ -11,13 +11,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+import gzip
+import http.client
+import io
 import json
 import logging
 from pathlib import Path
 import re
+import ssl
 import time
 from typing import Any, Iterable
-from urllib import request as urllib_request
+from urllib import error as urllib_error, parse as urllib_parse, request as urllib_request
 
 from server import alang_facts as facts, security as server_security
 
@@ -239,45 +243,96 @@ class Reply:
     seconds: float
     usage: dict[str, Any]
     finish: str = ""
+    model: str = ""
+    fast: bool = False  # 盯盘专用的那家答的
+
+
+def _read(resp: Any, deadline: float, total: float) -> bytes:
+    """读到底，一共不超过 total 秒：模型忙的时候会不停地发空行吊着，光靠每次读的 timeout 等不到头。"""
+    parts = []
+    while part := resp.read1(65536):
+        parts.append(part)
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"等了 {total:g} 秒还没答完")
+    return b"".join(parts)
+
+
+class Line:
+    """一直开着的连接。Fireworks 每重新连一次要多等 0.4 秒；用的时候拿走，答完放回，断了就重连。"""
+
+    IDLE_SEC = 300.0  # 闲了这么久的不再用：两头都可能早断了，再发就是干等
+
+    def __init__(self) -> None:
+        self._kept: dict[str, tuple[http.client.HTTPSConnection, float]] = {}
+
+    def post(self, url: str, data: bytes, headers: dict[str, str], timeout: float, total: float) -> bytes:
+        parts, deadline = urllib_parse.urlsplit(url), time.monotonic() + total
+        conn, used = self._kept.pop(parts.netloc, (None, 0.0))
+        if conn and time.monotonic() - used > self.IDLE_SEC:
+            conn.close()
+            conn = None
+        while True:
+            old = conn is not None
+            if conn is None:
+                server_security.validate_outbound_url(url, allow_private=True, resolve_dns=True)
+                conn = http.client.HTTPSConnection(parts.netloc, timeout=timeout)
+            try:
+                conn.request("POST", parts.path, data, headers)
+                resp = conn.getresponse()
+                raw = _read(resp, deadline, total)
+            except Exception as exc:
+                conn.close()
+                conn = None
+                if old and isinstance(exc, (ConnectionError, ssl.SSLError)):
+                    continue  # 那边早就挂断了，重连再发一次
+                raise
+            if resp.will_close:
+                conn.close()
+            else:
+                self._kept[parts.netloc] = (conn, time.monotonic())
+            if resp.status != 200:
+                raise urllib_error.HTTPError(url, resp.status, resp.reason, resp.headers, io.BytesIO(raw))
+            return raw
+
+
+_LINE = Line()
 
 
 def ask_model(ai_cfg: dict[str, Any], messages: list[dict[str, str]], *, think: str = "", timeout: float = 20.0, total: float = 40.0, max_tokens: int = 1500) -> Reply:
-    """think 为空时关掉模型的思考（快），否则是思考的力度 low / high。只有 DeepSeek 认这两个参数。
-
-    一共最多等 total 秒：模型忙的时候会不停地发空行吊着，光靠每次读的 timeout 等不到头。
-    """
+    """think 为空时关掉模型的思考（快），否则是思考的力度 low / high。只有 DeepSeek 和 Fireworks 认这几个参数。一共最多等 total 秒。"""
     base = str(ai_cfg.get("base_url") or "https://api.deepseek.com/v1").strip().rstrip("/")
     endpoint = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
-    body: dict[str, Any] = {
-        "model": str(ai_cfg.get("model") or "deepseek-flash").strip(),
-        "messages": messages,
-        "max_tokens": max_tokens,
-        "response_format": {"type": "json_object"},
-    }
-    if "deepseek.com" in base:
-        body.update({"reasoning_effort": think} if think else {"thinking": {"type": "disabled"}})
+    model = str(ai_cfg.get("model") or "deepseek-flash").strip()
+    body: dict[str, Any] = {"model": model, "messages": messages, "max_tokens": max_tokens}
+    headers = {"Content-Type": "application/json; charset=utf-8", "Authorization": f"Bearer {str(ai_cfg.get('api_key') or '').strip()}"}
+    host = urllib_parse.urlsplit(base).hostname or ""
+    fireworks = host.endswith("fireworks.ai")
+    if fireworks:
+        body["reasoning_effort"] = think or "none"  # JSON 模式在这家要慢 0.3 秒，不开它也只写 JSON
+        headers.update({"Content-Encoding": "gzip", "x-session-affinity": "watch"})  # 每次都到同一台机器上，前面几万字才有缓存
+    else:
+        body["response_format"] = {"type": "json_object"}
+        if host.endswith("deepseek.com"):
+            body.update({"reasoning_effort": think} if think else {"thinking": {"type": "disabled"}})
     if not think:
         body["temperature"] = 0.2
-    req = urllib_request.Request(
-        endpoint,
-        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json; charset=utf-8", "Authorization": f"Bearer {str(ai_cfg.get('api_key') or '').strip()}"},
-        method="POST",
-    )
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    if fireworks:
+        data = gzip.compress(data, 5)  # 十几万字节，压完只剩四成，少等 0.25 秒
     start = time.monotonic()
     try:
-        with server_security.safe_urlopen(req, timeout=timeout, allow_http=True, allow_private=True, urlopen_fn=urllib_request.urlopen) as resp:
-            parts = []
-            while part := resp.read1(65536):
-                parts.append(part)
-                if time.monotonic() - start > total:
-                    raise TimeoutError(f"等了 {total:g} 秒还没答完")
-            data = json.loads(b"".join(parts).decode("utf-8", errors="replace"))
+        if fireworks and not urllib_request.getproxies().get("https"):
+            raw = _LINE.post(endpoint, data, headers, timeout, total)
+        else:
+            req = urllib_request.Request(endpoint, data=data, headers=headers, method="POST")
+            with server_security.safe_urlopen(req, timeout=timeout, allow_http=True, allow_private=True, urlopen_fn=urllib_request.urlopen) as resp:
+                raw = _read(resp, start + total, total)
+        got = json.loads(raw.decode("utf-8", errors="replace"))
     except Exception as exc:
         raise RuntimeError(server_security.extract_http_error_detail(exc)) from exc
-    choice = (data.get("choices") or [{}])[0]
+    choice = (got.get("choices") or [{}])[0]
     text = str((choice.get("message") or {}).get("content") or "").strip()
-    return Reply(text, time.monotonic() - start, data.get("usage") or {}, str(choice.get("finish_reason") or ""))
+    return Reply(text, time.monotonic() - start, got.get("usage") or {}, str(choice.get("finish_reason") or ""), model)
 
 
 # ---------------------------------------------------------------- 核对
@@ -380,6 +435,14 @@ def strange_numbers(text: str, known: Iterable[float], measured: Iterable[float]
     return out
 
 
+def load_answer(reply: str) -> dict[str, Any]:
+    """从回答里取出那个 JSON，常见的笔误顺手改过来；读不出来就抛 ValueError。"""
+    body = reply[reply.index("{") : reply.rindex("}") + 1]
+    for slip, right in _SLIPS:
+        body = slip.sub(right, body)
+    return json.loads(body, strict=False)
+
+
 def parse_view(
     reply: str,
     book: Book,
@@ -391,10 +454,7 @@ def parse_view(
     """把模型的回答核对成能用的判断；第二个返回值是丢掉了什么、为什么。"""
     notes: list[str] = []
     try:
-        body = reply[reply.index("{") : reply.rindex("}") + 1]
-        for slip, right in _SLIPS:
-            body = slip.sub(right, body)
-        raw = json.loads(body, strict=False)
+        raw = load_answer(reply)
     except json.JSONDecodeError as exc:
         return None, [f"不是 JSON：{exc.msg}，在「{exc.doc[max(0, exc.pos - 40) : exc.pos + 20]}」"]
     except ValueError:

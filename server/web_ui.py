@@ -415,6 +415,7 @@ class MonitorManager:
                     "timeout_sec": int(ai_cfg.get("timeout_sec", 45)),
                     "use_in_digest": bool(ai_cfg.get("use_in_digest", True)),
                     "custom_prompt": str(ai_cfg.get("custom_prompt", "")),
+                    **{k: str(ai_cfg.get(k, "")) for k in ("live_base_url", "live_api_key", "live_model")},
                 },
                 "sentinel": self.get_sentinel_config(),
                 "web": {
@@ -609,10 +610,9 @@ class MonitorManager:
             ai_in = payload.get("ai")
             if isinstance(ai_in, dict):
                 cur_ai = self.cfg.setdefault("ai", {})
-                old_base_url = str(cur_ai.get("base_url", "")).strip().rstrip("/")
-                old_api_key = str(cur_ai.get("api_key", "")).strip()
-                if "base_url" in ai_in:
-                    new_base_url = str(ai_in["base_url"]).strip()
+                ends = ("", "live_")  # 平时用的接口、盯盘专用的接口
+                old = {e: (str(cur_ai.get(f"{e}base_url", "")).strip().rstrip("/"), str(cur_ai.get(f"{e}api_key", "")).strip()) for e in ends}
+                for new_base_url in (str(ai_in.get(f"{e}base_url", "")).strip() for e in ends):
                     if new_base_url:
                         try:
                             server_security.validate_outbound_url(new_base_url, allow_http=True, allow_private=True)
@@ -621,15 +621,16 @@ class MonitorManager:
                 for bkey in ("enabled", "use_in_digest"):
                     if bkey in ai_in:
                         cur_ai[bkey] = bool(ai_in[bkey])
-                for skey in ("base_url", "api_key", "model", "custom_prompt"):
+                for skey in ("base_url", "api_key", "model", "custom_prompt", "live_base_url", "live_api_key", "live_model"):
                     if skey in ai_in:
                         cur_ai[skey] = str(ai_in[skey]).strip()
                 # 防 API Key 劫持外泄：修改 base_url 且未同时传入新 api_key 时清空原 api_key
-                new_base_norm = str(cur_ai.get("base_url", "")).strip().rstrip("/")
-                incoming_key = str(ai_in.get("api_key", "")).strip() if "api_key" in ai_in else ""
-                if old_base_url and new_base_norm and new_base_norm != old_base_url:
-                    if not incoming_key or incoming_key == old_api_key:
-                        cur_ai["api_key"] = ""
+                for e, (old_base_url, old_api_key) in old.items():
+                    new_base_norm = str(cur_ai.get(f"{e}base_url", "")).strip().rstrip("/")
+                    incoming_key = str(ai_in.get(f"{e}api_key", "")).strip()
+                    if old_base_url and new_base_norm and new_base_norm != old_base_url:
+                        if not incoming_key or incoming_key == old_api_key:
+                            cur_ai[f"{e}api_key"] = ""
                 if "timeout_sec" in ai_in:
                     try:
                         cur_ai["timeout_sec"] = max(5, int(ai_in["timeout_sec"]))
@@ -1063,14 +1064,12 @@ class MonitorManager:
 
     def _alang_loop(self, stop: threading.Event) -> None:
         """盘中让 AI 阿狼一直看着；自己一个线程，出错歇一分钟，不影响别的监控。"""
-        wait = alang_watch.POLL_SEC
-        while not stop.wait(wait):
+        while not self.alang.rest(stop, alang_watch.POLL_SEC):
             try:
                 self._check_alang()
-                wait = alang_watch.POLL_SEC
             except Exception as exc:
                 self.logger.warning("AI 阿狼异常（不影响其他监控）：%s", exc)
-                wait = 60.0
+                stop.wait(60.0)
 
     def _check_alang(self, now: datetime | None = None) -> None:
         with self._alang_turn:
