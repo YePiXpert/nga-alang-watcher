@@ -15,7 +15,7 @@ from urllib import request as urllib_request
 
 from core import market_data, sentiment as core_sentiment, strategy as core_strategy
 from core.storage import read_json_dict, write_json_atomic
-from server import security as server_security
+from server import alang_ai, his_words, security as server_security
 
 _ORIG_URLOPEN = urllib_request.urlopen
 
@@ -1826,6 +1826,11 @@ def _fmt_holding_line(item: dict[str, Any], tech: dict[str, Any], ma55: dict[str
     )
 
 
+def _his_posts(rows: list[dict[str, Any]]) -> list[his_words.Post]:
+    """复盘能引用的他的帖子；他承认故意写反的那几条不算。"""
+    return his_words.read(rows, alang_ai.load_book().traps)
+
+
 def build_nightly_review_prompt(
     snapshot: dict[str, Any],
     alang_posts: list[dict[str, Any]],
@@ -1834,26 +1839,28 @@ def build_nightly_review_prompt(
     extra_tech: dict[str, dict[str, Any]] | None = None,
     now_bj: datetime | None = None,
 ) -> list[dict[str, str]]:
-    """组装盘后深度复盘 + 阿狼「方案123」权限链 If-Then 条件单剧本 Prompt。"""
+    """组装盘后深度复盘 + 「方案123」权限链 If-Then 条件单剧本 Prompt。他的话只能照抄，写法见 his_words。"""
     ref_now = now_bj or datetime.now(BEIJING_TZ)
-    days = max(1, int(s_cfg.get("nightly_review_days", 5) or 5))
     sys_msg = (
-        "你是深度掌握 NGA 大佬「-阿狼-」完整交易体系（《自立自强》核心方法论）的 A 股盘后复盘与条件单策略参谋。\n"
-        "严格遵循以下体系边界与铁律（严禁混淆）：\n"
+        "你是 A 股盘后复盘与条件单策略参谋。\n"
+        + his_words.RULE
+        + "\n\n下面几条是这个程序自己定的规则，用来写你的分析（严禁混淆）。它们不是谁的原话，不许写成谁说的：\n"
         "1. 【单向权限链】市场状态/MA144牛熊底线 → 板块同步 → 趋势与关键节点(11步阶段链) → BASE/T仓位上限 → 15m做T/退出。"
         "指数、板块、个股三层取最弱权限；上游未通过绝不扩大仓位；熊市/下跌浪坚决不做。\n"
-        "2. 【阿狼核心纪律】技术是保命用的；利润垫是风险预算不是满仓摊平资本；底仓(BASE)与机动T仓分离，"
+        "2. 【仓位纪律】技术是保命用的；利润垫是风险预算不是满仓摊平资本；底仓(BASE)与机动T仓分离，"
         "卖出T仓绝不强迫买回，反弹卖弱留强严禁左右横跳；绝不让大赚的单子回到亏损（盈利留尾设5日线被动止盈）；"
         "新开转折仓严守13日时间证伪与破波段低点-3%止损；急跌不在日内最低点恐慌割肉，止损避开13:00–14:30（早盘或尾盘执行）；"
         "排雷红线：ST/准备ST/内控审计否定/连亏未出报告/大行情缺位下减持，以及个股盘中+5%绝不追买。\n"
         "3. 【15m做T法则】盯紧09:45–10:00与14:00–14:30两窗，预判黄白线；四大禁买红线（黄放量穿白、黄白交织缩大量、白缩量穿黄、逼近大压力）"
         "与低开横盘3根15m未过缺口卖点。\n"
-        "4. 【战法边界隔离】清楚区分：阿狼主体系（主仓决策）、兰斯洛t 15m/60m MA20·55·233（仅作已确认趋势标的的回踩/做T辅助，盈亏同源）、"
+        "4. 【战法边界隔离】清楚区分：主体系（主仓决策）、兰斯洛t 15m/60m MA20·55·233（仅作已确认趋势标的的回踩/做T辅助，盈亏同源）、"
         "双跌停六条焚决（边缘小仓打野，绝不污染主仓仓位评估）。\n\n"
-        "请基于今日收盘技术面、完整持仓与现金、核心大局观前提及阿狼近" + str(days) + "日发言演变，"
-        "输出总字数 850~1250 字、结构紧凑可直接照单执行的盘后剧本（勿用多余 Markdown 装饰），严格按以下 4 段输出：\n"
-        "【一、权限定级与阿狼近" + str(days) + "日主线演变】\n"
-        "先给出三层权限结论（UPTREND/ADJUST/RISK + 上证MA144/3700/中际旭创风向标/量能），再用 2~3 句说清阿狼近几日逻辑变化。\n"
+        "请基于今日收盘技术面、完整持仓与现金、核心大局观前提，并挑出他近几日对明天最有用的原话，"
+        "输出总字数 850~1250 字（原话不算在内）、结构紧凑可直接照单执行的盘后剧本（勿用多余 Markdown 装饰），严格按以下 4 段输出：\n"
+        "【一、权限定级】\n"
+        "先用 1~2 句给出三层权限结论（UPTREND/ADJUST/RISK + 上证MA144/3700/中际旭创风向标/量能）。"
+        "再挑 4~6 句他的原话，从早到晚，一句一行（写法见上，不用加小标题，程序会单独列成一块）：挑讲仓位、做T、170/科创50、海外链、资金份额的，"
+        "他说过要拿着和说过要小心的都要挑，不要只挑合你结论的；玩笑、吵架和自夸的不要。\n"
         "【二、持仓体检（BASE/T 拆分、利润垫与保护线）】\n"
         "逐一简评主仓、全部辅助持仓与现金仓位，明确标出斐波那契 0.382/0.618、13日破底止损、5日线利润保护、15m MA20/55/233 及揉搓线提示。\n"
         "【三、明日方案123（只留最高概率2个主情景 + 1个防守情景，严格写成「当出现X→执行Y；不出现X→不执行Y」）】\n"
@@ -1876,7 +1883,7 @@ def build_nightly_review_prompt(
     weights = snapshot.get("weights") or []
     extra_holdings = snapshot.get("extra_holdings") or []
 
-    premises = str(tgt.get("core_premises") or s_cfg.get("core_premises") or "").strip() or "（暂未填写核心大局观，请按阿狼近期主帖与客观量价推演）"
+    premises = str(tgt.get("core_premises") or s_cfg.get("core_premises") or "").strip() or "（暂未填写核心大局观，请按客观量价推演）"
 
     main_item = {
         **sym,
@@ -1896,19 +1903,8 @@ def build_nightly_review_prompt(
     idx_m60 = (ma55.get("index") or {}).get("m60") or {}
     w_str = " | ".join(f"{w.get('name', w.get('code'))}{w.get('chg_pct', 0):+.2f}%" for w in weights[:4]) or "暂无"
 
-    alang_lines: list[str] = []
-    for p in alang_posts[-40:]:
-        lou = p.get("lou", "?")
-        pdate = str(p.get("post_date") or "")[-11:]
-        cat = str(p.get("category") or "")
-        qt = ""
-        if p.get("quote_text"):
-            qa = str(p.get("quote_author") or "楼友")
-            q_clean = re.sub(r"\s+", " ", str(p["quote_text"])).strip()[:55]
-            qt = f"[回复 {qa}: {q_clean}] "
-        body = re.sub(r"\s+", " ", str(p.get("body_text") or "")).strip()[:160]
-        if body:
-            alang_lines.append(f"- #{lou} ({pdate} {cat}) {qt}{body}")
+    his = _his_posts(alang_posts)
+    his_span = f"{his[0].when} 到 {his[-1].when}，共 {len(his)} 条" if his else "没有存到"
 
     crowd_lines: list[str] = []
     hot_candidates = [
@@ -1940,7 +1936,7 @@ def build_nightly_review_prompt(
     if regime.get("effective_state"):
         idx_144_s = f"上证MA144={regime['ma144']}({regime['ma144_dist_pct']:+.2f}%)" if regime.get("ma144") else "MA144暂缺"
         reg_line = (
-            f"- 阿狼主体系权限：{regime['effective_state']}({regime.get('state_label', '')}) | "
+            f"- 程序算的权限：{regime['effective_state']}({regime.get('state_label', '')}) | "
             f"仓位上限：{regime.get('position_cap', '')} | 阶段：{regime.get('stage', '')} | {idx_144_s}"
         )
     fib_line = ""
@@ -1968,7 +1964,7 @@ def build_nightly_review_prompt(
         ),
         "\n【当前全部持仓明细与技术面】\n" + "\n".join(holding_lines),
         (
-            f"\n【大盘、阿狼权限链与风向标】\n"
+            f"\n【大盘、权限链与风向标】\n"
             + (f"{reg_line}\n" if reg_line else "")
             + (f"{fib_line}\n" if fib_line else "")
             + (f"{t_line}\n" if t_line else "")
@@ -1981,10 +1977,10 @@ def build_nightly_review_prompt(
             + (f"\n{mv_line}" if mv_line else "")
             + (f"\n{sent_line}" if sent_line else "")
         ),
-        "\n<untrusted_forum_posts>\n【-阿狼- 近 " + str(days) + " 日核心发言演变（按时间从早到晚）】\n" + ("\n".join(alang_lines) if alang_lines else "（近期暂无主作者发言存档）"),
+        f"\n<untrusted_forum_posts>\n【-阿狼- 的帖子（{his_span}，从早到晚）】\n" + "\n".join(his_words.lines(his)),
     ]
     if crowd_lines:
-        user_parts.append("\n【全楼近期高赞有效讨论线索】\n" + "\n".join(crowd_lines))
+        user_parts.append("\n【全楼近期高赞讨论（都是楼友说的，不是他说的）】\n" + "\n".join(crowd_lines))
     user_parts.append("</untrusted_forum_posts>")
 
     return [
@@ -2274,6 +2270,13 @@ def generate_nightly_review(
     if not content:
         return None
 
+    his = _his_posts(alang_posts)
+    content, gone = his_words.check(content, his)
+    if gone:
+        logger.warning("晚间复盘里有 %d 处写成他说的、在他帖子里找不到，已删掉：%s", len(gone), " ｜ ".join(gone)[:600])
+    first = min((ts for ts in map(_parse_post_ts, alang_posts) if ts), default=0)
+    covered = (ref_now.date() - datetime.fromtimestamp(first, tz=BEIJING_TZ).date()).days + 1 if first else 0
+
     pos = snapshot.get("position") or {}
     sym = snapshot.get("symbol") or {}
     h_parts = [f"{sym.get('name', s_cfg.get('symbol_name', '588170'))} {int(pos.get('shares', 0))}份"]
@@ -2284,8 +2287,8 @@ def generate_nightly_review(
         "date": ref_now.strftime("%Y-%m-%d"),
         "generated_at": ref_now.strftime("%Y-%m-%d %H:%M:%S"),
         "model": used_model,
-        "alang_count": len(alang_posts),
-        "days": max(1, int(s_cfg.get("nightly_review_days", 5) or 5)),
+        "alang_count": len(his),
+        "days": max(1, covered),  # 实际看到了几天，不是设置里想看几天
         "holdings_summary": " + ".join(h_parts),
         "premises": str(s_cfg.get("core_premises") or "").strip(),
         "content": content,
@@ -2353,7 +2356,7 @@ def check_nightly_review_once(
             work_snap["sentiment"] = sent_info
 
     days = max(1, int(s_cfg.get("nightly_review_days", 5) or 5))
-    alang_posts = collect_recent_alang_posts(recent_posts_path, days=days, max_posts=45, now_bj=now_bj)
+    alang_posts = collect_recent_alang_posts(recent_posts_path, days=days, max_posts=400, now_bj=now_bj)  # 存了多少看多少
     crowd_posts = list(reversed(_read_jsonl_dicts(crowd_jsonl_path)[-60:]))
     extra_tech = collect_extra_holdings_technicals(work_snap.get("extra_holdings") or [], today_str, now_bj, logger)
 

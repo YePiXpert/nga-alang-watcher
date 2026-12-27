@@ -9,6 +9,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import sentinel  # noqa: E402
+from server import his_words  # noqa: E402
 import watcher  # noqa: E402
 
 
@@ -344,7 +345,7 @@ class TestSentinel(unittest.TestCase):
         )
         self.assertIn("外围大跌狗队护盘", msgs[1]["content"])
         self.assertIn("太辰光", msgs[1]["content"])
-        self.assertIn("#2680", msgs[1]["content"])
+        self.assertIn("#2680 12-16 10:45\n  楼友楼友A说：二线光能看吗\n  他说：缩量第三天回水面", msgs[1]["content"])
 
         called_models: list[str] = []
 
@@ -419,6 +420,64 @@ class TestSentinel(unittest.TestCase):
 
                 # 同晚第二次不重复触发
                 self.assertIsNone(sentinel.check_nightly_review_once(cfg, state, snap, rec_path, crowd_path, rev_path, logger, now_ts=_bj(2026, 12, 16, 20, 55).timestamp(), notify_fn=fake_notify))
+
+    def test_nightly_review_quotes_only_his_own_words(self) -> None:
+        logger = watcher.setup_logging()
+        cfg = watcher.default_config()
+        cfg["notify"] = {"windows_toast": False}
+        cfg["ai"] = {"enabled": True, "base_url": "https://api.example.com/v1", "api_key": "sk-mock", "model": "mock", "timeout_sec": 30, "max_tokens": 2048}
+        snap = {"updated_at": "2026-12-16 15:01:00", "symbol": {"code": "sh588170", "name": "科创半导体ETF", "price": 0.8, "chg_pct": 0.0}, "sentiment": {"summary": "平"}}
+
+        def post(lou: int, day: int, hour: int, text: str, ask: str = "") -> dict:
+            when = _bj(2026, 12, day, hour, 0)
+            return {"pid": lou, "lou": lou, "post_date": when.strftime("%Y-%m-%d %H:%M"), "timestamp": int(when.timestamp()), "quote_author": "楼友A" if ask else "", "quote_text": ask, "body_text": text, "category": "盘面"}
+
+        rows = [post(2600 + n, 14, 9 + n // 10, f"第{n}条，大光没有新低，仓位先留着") for n in range(50)]
+        rows.append(post(2690, 16, 11, "很多人就是不愿意做  贪心  不甘心", ask="我原计划是收盘跌破一千三就清仓"))
+        trap = next(iter(sentinel.alang_ai.load_book().traps))
+        rows.append(post(int(trap[1:]), 16, 13, "全部满仓就完了，明天必然涨停"))
+        answer = (
+            "【一、权限定级】\n三层权限：RISK。\n原话 #2690：很多人就是不愿意做\n原话 #2690：我原计划是收盘跌破一千三就清仓\n"
+            f"原话 {trap}：全部满仓就完了，明天必然涨停\n\n【二、持仓体检】\n他自己的计划是“收盘跌破一千三清仓”。主仓不动。"
+        )
+        asked: list[list[dict]] = []
+        pushed: list[str] = []
+
+        def fake_chat(endpoint, key, model, messages, **kw):
+            asked.append(messages)
+            return answer, "stop", 0
+
+        with tempfile.TemporaryDirectory() as td:
+            posts_path, review_path = Path(td) / "recent_posts.jsonl", Path(td) / "latest_nightly_review.json"
+            posts_path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+            with (
+                patch.object(sentinel, "fetch_daily_kline", return_value=[]),
+                patch.object(sentinel, "fetch_minute_kline", return_value=[]),
+                patch.object(sentinel, "_call_chat_completion", side_effect=fake_chat),
+                self.assertLogs(logger, "WARNING") as logs,
+            ):
+                got = sentinel.check_nightly_review_once(
+                    cfg, {}, snap, posts_path, Path(td) / "crowd_posts.jsonl", review_path, logger, now_ts=_bj(2026, 12, 16, 20, 45).timestamp(),
+                    notify_fn=lambda title, body, *a, **kw: pushed.append(body) or ["bark"],
+                )
+            saved = json.loads(review_path.read_text(encoding="utf-8"))
+
+        want = (
+            "【一、权限定级】\n三层权限：RISK。\n\n【阿狼近几日的原话】\n• 12-16 11:00「很多人就是不愿意做 贪心 不甘心」（#2690）\n"
+            "（注：AI 有 3 处在转述他，或者跟他的帖子对不上，已经删掉。）\n\n【二、持仓体检】\n主仓不动。"
+        )
+        self.assertEqual(got["content"], want)
+        self.assertEqual(saved["content"], want)
+        self.assertEqual(pushed, [f"{want}\n\n模型：mock | 阿狼近3日发言：51条"], "推送的也是核对过的，天数和条数是实际看到的")
+        self.assertIn("一千三", "".join(logs.output), "删了什么，日志里查得到")
+
+        system, user = (m["content"] for m in asked[0])
+        self.assertIn(his_words.RULE, system)
+        for ours in ("阿狼核心纪律", "阿狼主体系", "阿狼交易体系"):
+            self.assertNotIn(ours, system + user, "程序自己定的规则不能说成他的")
+        self.assertIn("共 51 条", user)
+        self.assertIn("第0条，", user, "存下来的都给它看，不只是最后四十条")
+        self.assertNotIn("明天必然涨停", user, "他故意写反的那条不给它看")
 
     def test_alert_ai_brief_and_ask_sentinel_ai(self) -> None:
         logger = watcher.setup_logging()
