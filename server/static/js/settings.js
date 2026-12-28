@@ -13,13 +13,14 @@
 
   // 箱体、止损、上证防线：自动算的时候不用填，藏起来
   const ownLines = () => !ctrls.get(`${S}:levels_auto`).get();
-  /** 刚关掉自动的，把现在这几条线填进去当起点；又打开了，恢复原样。 */
+  /** 刚关掉自动的，把现在这几条线填进去当起点，悬浮窗里自己设过价的那一边填自己的；又打开了，恢复原样。 */
   function startLines() {
     const auto = ctrls.get(`${S}:levels_auto`);
     const now = (auto.base && !auto.get() && data.sentinel?.snapshot?.targets) || {};
     for (const key of ['box_low', 'box_high', 'stop_loss', 'index_support']) {
       const c = ctrls.get(`${S}:${key}`);
-      c.set(num(now[key]) > 0 ? num(now[key]) : c.base);
+      const start = num(now.own?.[key]) || num(now[key]);
+      c.set(start > 0 ? start : c.base);
     }
   }
 

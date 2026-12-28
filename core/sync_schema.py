@@ -208,7 +208,7 @@ def sentinel_cfg_to_sync_state(sentinel_cfg: dict[str, Any], sync_meta: dict[str
 
     alerts = [dict(a) for a in (s.get("alerts") or []) if isinstance(a, dict)]
     if not any(normalize_code_loose(str(a.get("code") or "")) == primary for a in alerts):
-        if box_high > 0 or box_low > 0:
+        if not s.get("levels_auto") and (box_high > 0 or box_low > 0):  # 自动算的时候，这两个数没人用
             alerts.append(
                 {
                     "code": primary,

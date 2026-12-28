@@ -425,6 +425,7 @@ class TestManager(unittest.TestCase):
                 return len(waits) > 3
 
         self.manager.logger.disabled = True
+        self.addCleanup(setattr, self.manager.logger, "disabled", False)  # 全程序共用一个，不还原的话，后面别的测试看不到日志
         with patch.object(self.manager, "_check_bursts", side_effect=[None, OSError("盘满了"), None]) as check:
             self.manager._burst_loop(Stop())
         self.assertEqual((check.call_count, waits), (3, [3.0, 3.0, 60.0, 3.0]))

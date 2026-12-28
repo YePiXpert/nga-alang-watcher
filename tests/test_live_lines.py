@@ -114,6 +114,7 @@ class TestTargets(unittest.TestCase):
         got = sentinel.build_targets(mine, snap)
         self.assertEqual((got["auto"], got["box_low"], got["box_high"], got["stop_loss"]), (False, 0.6, 0.0, 0.5))
         self.assertEqual(sentinel.build_targets(sentinel.default_sentinel_config(), {})["stop_loss"], 0.0, "还没扫描过，就是没有这条线")
+        self.assertEqual((got["own"], sentinel.build_targets({**mine, "levels_auto": True, "alerts": [{"code": "sh588170", "high_price": 0.95}]}, snap)["own"]), ({"box_low": 0.6}, {"box_high": 0.95}), "关掉自动时，设置页先填自己设过的价")
 
     def test_which_day_the_quote_is_from(self) -> None:
         self.assertEqual(sentinel.trade_day([{"time": "20261225150003"}], "2026-12-27"), "2026-12-25", "周日看到的还是周五的")
@@ -125,7 +126,7 @@ class TestTargets(unittest.TestCase):
 class TestScan(unittest.TestCase):
     """真的扫一遍，行情和日K是假的，不联网。"""
 
-    def scan(self, now: datetime, stamp: str = "", before: dict | None = None) -> dict:
+    def scan(self, now: datetime, stamp: str = "", before: dict | None = None, own: dict | None = None, state: dict | None = None, minutes: list | None = None, sent: list | None = None) -> dict:
         def quote(price: float, high: float, low: float) -> dict:
             return {"name": "x", "price": price, "prev_close": price, "open": price, "chg_pct": 0.0, "high": high, "low": low, "amount_yi": 10.0, "turnover": 1.0, "time": stamp or f"{now:%Y%m%d%H%M%S}"}
 
@@ -135,13 +136,16 @@ class TestScan(unittest.TestCase):
         path = Path(box.name) / "snap.json"
         if before is not None:
             sentinel.save_sentinel_snapshot(path, before)
-        state = {"sentinel": {"last_poll_ts": now.timestamp() - 5}} if before is not None else {}
+        if state is None:
+            state = {"sentinel": {"last_poll_ts": now.timestamp() - 5}} if before is not None else {}
+        cfg = watcher.default_config()
+        cfg["sentinel"].update(own or {})
         with (
             patch.object(sentinel, "fetch_quotes", return_value=quotes),
             patch.object(sentinel, "fetch_daily_kline", return_value=rows()),
-            patch.object(sentinel, "fetch_minute_kline", return_value=[]),
+            patch.object(sentinel, "fetch_minute_kline", side_effect=lambda code, period, **k: (minutes or []) if period == "m1" else []),
         ):
-            return sentinel.check_sentinel_once(watcher.default_config(), state, path, watcher.setup_logging(), now_ts=now.timestamp(), force=before is None, notify_fn=lambda *a, **k: [])
+            return sentinel.check_sentinel_once(cfg, state, path, watcher.setup_logging(), now_ts=now.timestamp(), force=before is None, notify_fn=lambda title, *a, **k: sent.append(title) if sent is not None else [])
 
     def test_the_lines_move_on_at_the_close(self) -> None:
         box = lambda snap: [snap["targets"][k] for k in ("box_low", "box_high", "stop_loss")]  # noqa: E731
@@ -156,12 +160,35 @@ class TestScan(unittest.TestCase):
         self.assertEqual(self.scan(now, before={**old, "targets": {**old["targets"], "auto": True}})["targets"]["stop_loss"], 0.753, "已经是新的，就按平时的间隔来")
 
 
+    def test_a_touch_between_two_looks_is_not_lost(self) -> None:
+        """一分钟看一次。中间碰到自己设的价又回去的，从一分钟线里找回来；设价以前碰过的不算。"""
+        own = {"alerts": [{"code": "sh588170", "enabled": True, "high_price": None, "low_price": 0.70, "pct_limit": None}]}
+        bar = lambda clock, low: [f"20261228{clock}", "0.703", "0.704", "0.705", str(low), "1.0", {}, "0.1"]  # noqa: E731
+        state: dict = {}
+        sent: list[str] = []
+        self.scan(bj(TODAY, "10:01"), own={"alerts": []}, state=state, sent=sent, minutes=[bar("0959", 0.699)])
+        self.scan(bj(TODAY, "10:02"), own=own, state=state, sent=sent, minutes=[bar("0959", 0.699), bar("1001", 0.700), bar("1002", 0.701)])
+        self.assertEqual(sent, [], "设价以前碰过的")
+        self.scan(bj(TODAY, "10:03"), own=own, state=state, sent=sent, minutes=[bar("1002", 0.701), bar("1003", 0.699)])
+        self.assertEqual(sent, ["[到价] x 刚才跌到过 0.699，你设的是 0.700"])
+        self.scan(bj(TODAY, "10:04"), own=own, state=state, sent=sent, minutes=[bar("1004", 0.698)])
+        self.assertEqual(len(sent), 1, "一天一次")
+
+    def test_a_holiday_does_not_repeat_the_day_before(self) -> None:
+        own = {"alerts": [{"code": "sh588170", "enabled": True, "high_price": None, "low_price": 0.71, "pct_limit": None}]}
+        sent: list[str] = []
+        self.scan(bj("2027-01-01", "10:00"), stamp="20261231150003", own=own, sent=sent)
+        self.assertEqual(sent, [], "元旦看到的还是昨天的行情")
+        self.scan(bj("2026-12-31", "10:00"), own=own, sent=sent)
+        self.assertEqual(sent, ["[到价] x 跌到 0.704，你设的是 0.710"])
+
+
 class TestSignals(unittest.TestCase):
-    def fire(self, price: float, chg: float = -2.0, cfg: dict | None = None, state: dict | None = None, **snap) -> dict[str, dict]:
+    def fire(self, price: float, chg: float = -2.0, cfg: dict | None = None, state: dict | None = None, at: datetime = bj(TODAY, "10:45"), reached: tuple | None = None, **snap) -> dict[str, dict]:
         cfg = {**sentinel.default_sentinel_config(), **(cfg or {})}
         full = {"symbol": {"name": "科创半导体ETF", "price": price, "chg_pct": chg, "low": price, "high": 0.75, "est_amount_yi": 100.0}, "swing_protection": swing(price=price, low=price), "technicals": {}, "index": {}, **snap}
         full["targets"] = sentinel.build_targets(cfg, full)
-        return {s["key"]: s for s in sentinel.evaluate_sentinel_signals(cfg, full, {} if state is None else state, bj(TODAY, "10:45"))}
+        return {s["key"]: s for s in sentinel.evaluate_sentinel_signals(cfg, full, {} if state is None else state, at, reached)}
 
     def test_a_real_break_is_told_with_his_words(self) -> None:
         self.assertNotIn("stop_loss_breach", self.fire(0.680))
@@ -194,6 +221,31 @@ class TestSignals(unittest.TestCase):
         self.assertEqual(self.fire(0.70, cfg=synced(low_price=0.70, enabled=False)), {})
         self.assertEqual(set(self.fire(0.70, cfg={**synced(low_price=0.70), "levels_auto": False})), {"low_buy_zone"}, "不自动算的时候它就是箱体，不说两遍")
 
+    def test_the_own_box_is_told_in_danger_too(self) -> None:
+        """「高危防守」时不喊低吸，自己填的箱体下沿到了还是要说，只是不叫买。"""
+        mine, risk = {"levels_auto": False, "box_low": 0.70, "stop_loss": 0.66}, {"effective_state": "RISK"}
+        got = self.fire(0.70, cfg=mine, regime=risk)
+        self.assertEqual([s["title"] for s in got.values()], ["[到价] 科创半导体ETF 跌到 0.700，你设的是 0.700"])
+        self.assertEqual(self.fire(0.701, cfg=mine, regime=risk), {})
+        self.assertEqual(set(self.fire(0.70, cfg=mine, regime={"effective_state": "ADJUST"})), {"low_buy_zone"})
+        self.assertEqual(set(self.fire(0.66, cfg=mine, regime=risk)), {"stop_loss_breach"}, "一起跌穿的，说止损就够了")
+        self.assertEqual(self.fire(0.70, cfg={"levels_auto": False}, regime=risk), {}, "没填就没有")
+
+    def test_what_was_reached_since_the_last_look(self) -> None:
+        cfg = {"alerts": [{"code": "sh588170", "high_price": 0.72, "low_price": 0.69}]}
+        self.assertEqual(self.fire(0.705, cfg=cfg, reached=(0.719, 0.691)), {})
+        got = self.fire(0.705, cfg=cfg, reached=(0.721, 0.689))
+        self.assertEqual([s["title"][5:] for s in got.values()], ["科创半导体ETF 刚才涨到过 0.721，你设的是 0.720", "科创半导体ETF 刚才跌到过 0.689，你设的是 0.690"])
+        self.assertIn("现在 0.705", got["own_涨到_0.720"]["body"])
+        self.assertIn("跌到 0.688，", self.fire(0.688, cfg=cfg, reached=(0.70, 0.685))["own_跌到_0.690"]["title"], "现在就在下面，说现价")
+
+        with patch.object(sentinel, "fetch_minute_kline", return_value=[["202612280930", "9", "9", "9", "0.1", "1"], ["202612281000", "0.7", "0.7", "0.8", "0.6", "1"], ["202612281001", "0.7", "0.7", "0.71", "0.69", "1"]]):
+            self.assertEqual(sentinel.reached_since("x", 0.70, bj(TODAY, "10:00").timestamp(), bj(TODAY, "10:01")), (0.71, 0.69))
+            self.assertEqual(sentinel.reached_since("x", 0.70, 0.0, bj(TODAY, "10:01")), (0.8, 0.6), "当天第一次看，从开盘算起")
+        for bad in ({"side_effect": OSError("down")}, {"return_value": [["x"]]}):
+            with patch.object(sentinel, "fetch_minute_kline", **bad):
+                self.assertEqual(sentinel.reached_since("x", 0.70, 0.0, bj(TODAY, "10:01")), (0.70, 0.70), "拿不到就只看现价")
+
     def test_far_below_a_line_is_not_a_pullback_to_it(self) -> None:
         self.assertIn("low_buy_zone", self.fire(0.712, technicals={"ma13": 0.712}))
         self.assertIn("low_buy_zone", self.fire(0.706, technicals={"ma13": 0.712}))
@@ -213,9 +265,31 @@ class TestSignals(unittest.TestCase):
         self.assertNotIn("index_3600_breach", self.fire(0.71, index=index, regime={**fell, "index_prev_close": 3560.0}), "昨天就在下面了，不天天喊")
         self.assertNotIn("index_3600_breach", self.fire(0.71, index=index), "还没算出来")
         self.assertIn("index_3600_breach", self.fire(0.71, index=index, cfg={"levels_auto": False, "index_support": 3600.0}))
+        self.assertIn("昨天收盘还在 20 日线上面，现在到下面了", got["body"])
         under = {"below_ma144": True, "ma144": 3827.0, "index_prev_ma144": 3828.0, "index_prev_close": 3830.0}
         self.assertIn("ma144_breach", self.fire(0.71, index=index, regime=under))
         self.assertNotIn("ma144_breach", self.fire(0.71, index=index, regime={**under, "index_prev_close": 3560.0}), "在 144 日线下面几个星期了，也不天天喊")
+
+    def test_a_break_nobody_saw_is_told_at_the_next_look(self) -> None:
+        """最后两分钟才跌破的、那天没开机的，第二天补一次，只补一次。"""
+        index = lambda p: {"price": p, "chg_pct": -0.5, "consec_above_days": 0}  # noqa: E731
+        lines = {"index_ma20": 3619.0, "index_prev_ma20": 3620.0, "ma144": 3610.0, "index_prev_ma144": 3611.0}
+        up, down = {**lines, "index_prev_close": 3630.0, "below_ma144": False}, {**lines, "index_prev_close": 3600.0, "below_ma144": True}
+        both, state = {"index_3600_breach", "ma144_breach"}, {}
+        look = lambda day, p, regime, **k: self.fire(0.71, index=index(p), regime=regime, state=state, at=bj(day, "10:00"), **k)  # noqa: E731
+        self.assertEqual(look("2026-12-28", 3625.0, up), {})
+        got = look("2026-12-29", 3590.0, down)
+        self.assertEqual(set(got), both)
+        self.assertIn("上次看的时候还在 20 日线上面，昨天收盘已经在下面了。", got["index_3600_breach"]["body"])
+        self.assertEqual(look("2026-12-30", 3590.0, down), {}, "说过了")
+        self.assertEqual(look("2026-12-31", 3625.0, up), {})
+        self.assertEqual(set(look("2027-01-04", 3590.0, {**up, "below_ma144": True})), both, "回到上面以后又跌破，是新的一次")
+        self.assertEqual(look("2027-01-04", 3590.0, {**up, "below_ma144": True}), {})
+        self.assertEqual(look("2027-01-05", 3590.0, down), {}, "昨天说过了，今天不再说")
+        look("2027-01-06", 3625.0, up)
+        own = {"levels_auto": False, "index_support": 3500.0}
+        look("2027-01-07", 3590.0, down, cfg=own)
+        self.assertEqual(look("2027-01-08", 3590.0, down), {}, "中间用过自己填的防线，不翻旧账")
 
     def test_daguang_shrinks_at_his_number(self) -> None:
         gauge = lambda yi: {"name": "中际旭创", "price": 400.0, "prev_close": 402.0, "high": 404.0, "chg_pct": -0.5, "amount_yi": 60.0, "est_amount_yi": yi}  # noqa: E731
@@ -288,6 +362,7 @@ class TestManager(unittest.TestCase):
         cfg = {"web": {"password": "x"}, "sentinel": {"box_low": 0.766, "box_high": 0.831, "stop_loss": 0.753, "index_support": 3600.0, "gauge_shrink_yi": 135.0, "cost_price": 0.8, "position_shares": 1000, "sync_revision": 7, "alerts": [{"code": "sh588170", "enabled": True, "high_price": 0.831, "low_price": 0.766}]}}
         (self.dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
         self.mgr = MonitorManager(self.dir, self.dir / "config.json")
+        self.addCleanup(self.mgr.close)  # Windows 上日志还开着，临时目录就删不掉
         self.mgr.sentinel_snapshot = TestWords().snap()
 
     def test_saving_a_setting_does_not_bring_the_old_numbers_back(self) -> None:
@@ -307,6 +382,13 @@ class TestManager(unittest.TestCase):
         self.mgr.sentinel_snapshot = TestWords().snap(price=0.701)
         edge = self.mgr.get_sync_poll()["brief"]
         self.assertEqual((edge["signal_light"], edge["signal_text"]), ("neutral", "近箱底 0.700"), "碰到箱体的边不喊买")
+
+    def test_a_price_from_the_desktop_does_not_switch_it_off(self) -> None:
+        cfg = sync_schema.apply_sync_state_to_sentinel_cfg(self.mgr.get_sentinel_config(), {"alerts": [{"code": "sh588170", "high_price": 0.75}], "box_high": 0.75})
+        self.assertEqual((cfg["levels_auto"], cfg["box_high"], sentinel.upgrade_lines(cfg)["levels_auto"]), (True, 0.75, True))
+        no_alert = {**cfg, "alerts": []}
+        self.assertEqual(sync_schema.sentinel_cfg_to_sync_state(no_alert)["alerts"], [], "自动算的时候，不拿没人用的旧数编一条预警")
+        self.assertEqual(len(sync_schema.sentinel_cfg_to_sync_state({**no_alert, "levels_auto": False})["alerts"]), 1)
 
     def test_the_synced_ledger_is_left_alone(self) -> None:
         state = sync_schema.sentinel_cfg_to_sync_state(self.mgr.get_sentinel_config())

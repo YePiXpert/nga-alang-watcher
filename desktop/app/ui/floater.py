@@ -18,7 +18,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QHBoxLayout, QLabel, QMenu,
 
 from core.sync_schema import canonical_digest
 from app.account import AccountView, build_view
-from app.alerts import AlertEngine, Ma55Watcher, MoveWatcher, VolumeInflectionWatcher, rules_now
+from app.alerts import AlertEngine, Ma55Watcher, MoveWatcher, VolumeInflectionWatcher, rules_aloud, rules_now
 from app.cloud_client import CloudApiError, CloudClient
 from app.hotkey import GlobalHotkeyManager, HotkeySignalBridge, set_windows_autostart
 from app.portfolio import ORB_STYLES, SORT_MODES, PositionMetrics, PriceAlert, get_today_str
@@ -698,24 +698,10 @@ class FloaterApp(QObject):
 
         # 仅在连续竞价交易时段评估价格与异动预警（避免非交易时段昨日收盘价或 09:15 虚拟竞价烧掉当日冷却）
         if trading_now:
-            if cloud_auth:
-                # 主标的的「涨到 / 跌到」由云端提醒（server/sentinel.py 的 own_prices），其余标的的价格预警及全部涨跌幅预警仍由桌面端本地兜底
-                primary = str(getattr(s, "cloud_primary_symbol", "sh588170") or "sh588170").strip().lower()
-                local_rules = []
-                for rule in self.price_rules():
-                    if not rule.enabled:
-                        continue
-                    if rule.code == primary:
-                        if rule.pct_limit is not None:
-                            local_rules.append(PriceAlert(code=rule.code, enabled=True, pct_limit=rule.pct_limit))
-                    else:
-                        local_rules.append(rule)
-            else:
-                local_rules = self.price_rules()
-
+            primary = str(getattr(s, "cloud_primary_symbol", "sh588170") or "sh588170").strip().lower()
             fired += self.alerts.evaluate(
                 self.quotes,
-                local_rules,
+                rules_aloud(self.store.config.alerts, primary if cloud_auth else ""),
                 disguise_title=s.alert_disguise_title,
                 stealth=self.palette.stealth,
             )

@@ -280,6 +280,14 @@ def rules_now(alerts: List[PriceAlert], brief: Dict[str, Any]) -> List[PriceAler
     return out
 
 
+def rules_aloud(alerts: List[PriceAlert], cloud_code: str = "") -> List[PriceAlert]:
+    """盘中到了要弹提醒的规则：只有自己设的，云端算的箱体只画出来，碰到边不弹。
+
+    连着云端时，cloud_code 是云端盯的主标的：它的涨到、跌到由云端来说（server/sentinel.py 的 own_prices），这里只管它的涨跌幅。
+    """
+    return [replace(a, high_price=None, low_price=None) if a.code == cloud_code else a for a in rules_now(alerts, {})]
+
+
 class AlertEngine:
     """有状态的盘中预警评估器，每条规则在同日同阈值仅触发一次。"""
 

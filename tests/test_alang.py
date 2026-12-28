@@ -2128,7 +2128,7 @@ class TestWeb(unittest.TestCase):
                 self.m.update_alang({"push": False})
                 self.m._check_alang(at("10:00:03"))
                 self.assertEqual((send.call_count, self.m.alang.doc["unsent"]), (1, []))
-        self.assertEqual(json.loads((self.dir / "config.json").read_text())["alang_ai"], {"enabled": True, "push": False})
+        self.assertEqual(json.loads((self.dir / "config.json").read_text(encoding="utf-8"))["alang_ai"], {"enabled": True, "push": False})
         self.assertFalse(self.m.update_alang({"enabled": "yes"})[0])
 
     def call(self, now: datetime, head: str, urgent: bool = True) -> None:

@@ -94,7 +94,10 @@ def upgrade_lines(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def own_prices(s_cfg: dict[str, Any]) -> list[tuple[str, float]]:
-    """自己在悬浮窗里给主标的设的「涨到 / 跌到」。最早写死、同步来同步去的那组箱体没人设过，不算。"""
+    """自己给主标的设的价：悬浮窗里的「涨到 / 跌到」，或者自己填的箱体下沿。最早写死、同步来同步去的那组箱体没人设过，不算。"""
+    if not s_cfg.get("levels_auto", True):
+        low = float(s_cfg.get("box_low") or 0)
+        return [("跌到", low)] if low > 0 else []
     out: list[tuple[str, float]] = []
     for a in s_cfg.get("alerts") or []:
         if not isinstance(a, dict) or not a.get("enabled", True) or _normalize_stock_code(a.get("code")) != _normalize_stock_code(s_cfg.get("symbol")):
@@ -103,6 +106,19 @@ def own_prices(s_cfg: dict[str, Any]) -> list[tuple[str, float]]:
         if (high, low) != (FIRST_LINES["box_high"], FIRST_LINES["box_low"]):
             out += [(side, at) for side, at in (("涨到", high), ("跌到", low)) if at > 0]
     return out
+
+
+def reached_since(code: str, price: float, since: float, now_bj: datetime) -> tuple[float, float]:
+    """上次看过以后到过的最高和最低。隔一会儿才看一次，中间碰一下又回去的，从一分钟线里找回来；线拿不到，就只有现价。"""
+    seen = [price]
+    start = max(since, now_bj.replace(hour=9, minute=30, second=0, microsecond=0).timestamp())
+    try:
+        for row in fetch_minute_kline(code, "m1", count=240, timeout=4.0):
+            if datetime.strptime(str(row[0]), "%Y%m%d%H%M").replace(tzinfo=BEIJING_TZ).timestamp() > start:  # 写的是这一分钟结束的时间
+                seen += [p for p in (float(row[3]), float(row[4])) if p > 0]
+    except Exception:
+        pass
+    return max(seen), min(seen)
 
 
 def build_targets(s_cfg: dict[str, Any], snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -118,6 +134,7 @@ def build_targets(s_cfg: dict[str, Any], snapshot: dict[str, Any]) -> dict[str, 
     return {
         **lines,
         "auto": auto,
+        "own": {"box_high" if side == "涨到" else "box_low": at for side, at in own_prices(s_cfg)},
         "b_confirm_level": float(s_cfg.get("b_confirm_level") or 3700.0),
         "gauge_shrink_yi": float(s_cfg.get("gauge_shrink_yi") or 0),
         "gauge_pullback_pct": float(s_cfg.get("gauge_pullback_pct") or 0),
@@ -502,8 +519,9 @@ def evaluate_sentinel_signals(
     snapshot: dict[str, Any],
     sentinel_state: dict[str, Any],
     now_bj: datetime,
+    reached: tuple[float, float] | None = None,
 ) -> list[dict[str, Any]]:
-    """按交易规则评估当前盘面快照，返回需要推送的去重信号列表。"""
+    """按交易规则评估当前盘面快照，返回需要推送的去重信号列表。reached 是上次看过以后到过的最高和最低，只用来核对自己设的价。"""
     if not is_sentinel_alert_window(now_bj):
         return []
 
@@ -542,6 +560,7 @@ def evaluate_sentinel_signals(
     boll_upper = float(tech.get("boll_upper") or 0)
 
     elapsed = elapsed_trading_minutes(now_bj)
+    risk = regime.get("effective_state") == "RISK"
     signals: list[dict[str, Any]] = []
 
     def _can_fire(key: str, cooldown_sec: int = 0) -> bool:
@@ -585,7 +604,7 @@ def evaluate_sentinel_signals(
         # 2) 低吸 / 黄金坑区域（仅在未触发止损且非直线自由落体时提醒）。跌穿 1% 以上的线不叫回踩；
         #    「高危防守」时不喊，页面上那时写着禁止买T；
         #    跟着行情算的箱体碰到边不喊买卖：拿四只 ETF 试过，碰到边之后往哪走没有准头
-        if not stop_hit and (stop_loss <= 0 or price > stop_loss) and regime.get("effective_state") != "RISK":
+        if not stop_hit and (stop_loss <= 0 or price > stop_loss) and not risk:
             buy_reasons: list[str] = []
             if not auto and box_low > 0 and price <= box_low * 1.004:
                 buy_reasons.append(f"箱体下沿 {box_low:.3f}")
@@ -625,12 +644,16 @@ def evaluate_sentinel_signals(
                 level="timeSensitive",
             )
 
-        # 自己设的到价提醒。连着云端的时候悬浮窗自己不响，等的就是这里；箱体不是自动算的时候，它就是箱体，上面已经提醒过
-        for side, at in own_prices(s_cfg) if auto else ():
-            if (price >= at if side == "涨到" else price <= at) and _can_fire(f"own_{side}_{at:.3f}"):
+        # 自己设的价到了，说一声，不叫买卖。连着云端的时候悬浮窗自己不响，等的就是这里。
+        # 箱体是自己填的，平时低吸区、高抛区会说；「高危防守」时低吸区不喊，这里补上
+        top, bottom = reached or (price, price)
+        for side, at in own_prices(s_cfg) if auto or (risk and not stop_hit) else ():
+            up = side == "涨到"
+            if (max(top, price) >= at if up else min(bottom, price) <= at) and _can_fire(f"own_{side}_{at:.3f}"):
+                there = price >= at if up else price <= at
                 _emit(
                     f"own_{side}_{at:.3f}",
-                    f"[到价] {sym_name} {side} {price:.3f}，你设的是 {at:.3f}",
+                    f"[到价] {sym_name} {f'{side} {price:.3f}' if there else f'刚才{side}过 {top if up else bottom:.3f}'}，你设的是 {at:.3f}",
                     f"现在 {price:.3f} ({chg_pct:+.2f}%)，日内高低 {low:.3f}~{high:.3f}。同一个价一天只提醒一次。",
                     level="timeSensitive",
                 )
@@ -669,9 +692,16 @@ def evaluate_sentinel_signals(
                 level="timeSensitive",
             )
 
-    def _fell_today(line: str) -> bool:
-        """上证昨天收盘还在这条日线上面，今天掉下来了。一直在下面的，不用每天早上说一遍。"""
-        return 0 < float(regime.get(f"index_prev_{line}") or 0) <= float(regime.get("index_prev_close") or 0)
+    # 上证的两条日线，掉下来的时候说，不是每天早上说一遍。上次看的时候还在上面的记着：
+    # 最后两分钟才掉下去的，或者那天没开机的，下次看到再说
+    above = sentinel_state.setdefault("above", {})
+    if not auto:
+        above.pop("ma20", None)  # 防线是自己填的，不看这条
+    fell: dict[str, bool] = {}
+    for line, key in (("ma20", "index_3600_breach"), ("ma144", "ma144_breach")):
+        fell[line] = 0 < float(regime.get(f"index_prev_{line}") or 0) <= float(regime.get("index_prev_close") or 0)
+        if fell[line] and key not in sent_keys:
+            above[line] = True
 
     # 6) 上证 3700 突破 & 防线（跟着行情算的是 20 日线）
     idx_price = float(idx.get("price") or 0)
@@ -686,11 +716,12 @@ def evaluate_sentinel_signals(
                 f"[B反风向标] 上证站上 {b_level:.0f} ({idx_price:.2f}, 站稳 {consec_days}/3 天)",
                 f"上证已摸上/站上 {b_level:.0f}（当前 {idx_price:.2f}, {idx_chg:+.2f}%），此前已连续收盘站稳 {consec_days} 天，重点看收盘能否保住。",
             )
-        if 0 < idx_price < idx_support and (not auto or _fell_today("ma20")) and _can_fire("index_3600_breach"):
+        if 0 < idx_price < idx_support and (not auto or above.pop("ma20", False)) and _can_fire("index_3600_breach"):
+            when = "昨天收盘还在 20 日线上面，现在到下面了，收盘收不回来才算。" if fell["ma20"] else "上次看的时候还在 20 日线上面，昨天收盘已经在下面了。"
             _emit(
                 "index_3600_breach",
                 f"[指数预警] 上证跌破 {'20 日线 ' if auto else ''}{idx_support:.0f} ({idx_price:.2f}, {idx_chg:+.2f}%)",
-                f"昨天收盘还在 20 日线上面，现在到下面了，收盘收不回来才算。\n{INDEX_WORDS}" if auto else f"大盘跌破 {idx_support:.0f} 心理防线，注意控制满仓风险，看科技链是否联动补跌。",
+                f"{when}\n{INDEX_WORDS}" if auto else f"大盘跌破 {idx_support:.0f} 心理防线，注意控制满仓风险，看科技链是否联动补跌。",
                 level="timeSensitive" if idx_chg <= -1.2 else "",
             )
 
@@ -874,7 +905,7 @@ def evaluate_sentinel_signals(
             )
 
     # 11) 阿狼牛熊底线（日 K MA144）跌破预警（区分放量破位与缩量跌破观察）
-    if bool(regime.get("below_ma144")) and float(regime.get("ma144") or 0) > 0 and _fell_today("ma144"):
+    if bool(regime.get("below_ma144")) and float(regime.get("ma144") or 0) > 0 and above.pop("ma144", False):
         if _can_fire("ma144_breach"):
             ma144_val = float(regime["ma144"])
             bk = str(regime.get("break_kind") or "跌破144线")
@@ -1677,7 +1708,12 @@ def check_sentinel_once(
         "alerts_today": list(history),
     }
 
-    triggered = evaluate_sentinel_signals(s_cfg, snapshot, s_state, now_bj)
+    # 节假日行情还停在上一个交易日，那天该说的都说过了
+    triggered: list[dict[str, Any]] = []
+    if today_str in (trade_day([idx_q], today_str), trade_day([sym_q], today_str)) and is_sentinel_alert_window(now_bj):
+        reached = reached_since(sym_code, live_p, float(s_state.get("looked_ts") or 0), now_bj) if own_prices(s_cfg) else None
+        triggered = evaluate_sentinel_signals(s_cfg, snapshot, s_state, now_bj, reached)
+        s_state["looked_ts"] = cur_ts
     if triggered:
         ai_alert_on = bool(s_cfg.get("enable_ai_alert_brief", True)) and bool(
             str((cfg.get("ai") or {}).get("api_key", "")).strip()

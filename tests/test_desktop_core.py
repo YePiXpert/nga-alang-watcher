@@ -13,7 +13,7 @@ for _p in (str(_REPO / "desktop"), str(_REPO)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from app.alerts import AlertEngine, Ma55Watcher, MoveWatcher, VolumeInflectionWatcher, rules_now
+from app.alerts import AlertEngine, Ma55Watcher, MoveWatcher, VolumeInflectionWatcher, rules_aloud, rules_now
 from app.hotkey import parse_hotkey
 from app.portfolio import (
     AppConfig,
@@ -400,6 +400,20 @@ class TestCoreLogic(unittest.TestCase):
         self.assertEqual(sides([PriceAlert("sh588170", low_price=0.766)], {}), [(None, 0.766, None)], "只有一边一样，是自己设的")
         self.assertEqual(sides([PriceAlert("sh600036", high_price=0.831, low_price=0.766)], {"box_low": 0.768, "box_high": 0.831}), [(0.831, 0.766, None)], "别的股票不管；老服务器给的也是写死的，不用")
         self.assertEqual((old.high_price, old.low_price), (0.831, 0.766), "存着的记录不改，不然会当成改动同步出去")
+
+    def test_only_prices_set_by_hand_are_announced(self) -> None:
+        """云端算的箱体碰到边不叫，云端自己也不叫；主标的自己设的价，连着云端时由云端来说。"""
+        mine = [PriceAlert("sh588170", high_price=0.75), PriceAlert("sh588170", pct_limit=3.0), PriceAlert("sh600036", low_price=39.0), PriceAlert("sh600036", enabled=False, high_price=1.0)]
+        quotes = {c: Quote(c, c[2:], c, p, p, p, 0.0, chg, date="2026-12-28") for c, p, chg in (("sh588170", 0.84, 4.0), ("sh600036", 38.0, 0.0))}
+
+        def told(alerts: list, cloud_code: str = "") -> list:
+            return [body.split(" (")[0] for _, body in AlertEngine().evaluate(quotes, rules_aloud(alerts, cloud_code), today="2026-12-28")]
+
+        self.assertEqual(told([PriceAlert("sh588170", high_price=0.831, low_price=0.766)]), [], "写死的旧箱体")
+        alone, cloud = told(mine), told(mine, "sh588170")
+        self.assertEqual([len(alone), len(cloud)], [3, 2], (alone, cloud))
+        self.assertTrue(any("涨破目标价 0.75" in t for t in alone) and not any("涨破目标价" in t for t in cloud), (alone, cloud))
+        self.assertTrue(any("39" in t for t in cloud), "别的股票照旧由这里提醒")
 
     def test_format_orb_money(self) -> None:
         self.assertEqual(format_orb_money(-32.8), "-33")
