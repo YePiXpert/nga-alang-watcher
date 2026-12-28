@@ -191,6 +191,21 @@
     });
   }
 
+  /** 箱体、止损、止盈是怎么算的，和最近哪天买的、止损在哪。 */
+  function lines(s) {
+    const v = pick(s.lines);
+    const rows = listOf(v.entries);
+    $('linesNote').hidden = !v.note;
+    setText($('linesNote'), v.note || '');
+    $('linesFold').hidden = !rows.length;
+    if (!rows.length) return;
+    paint($('lines'), v, () => [
+      App.wolf.table(['买进的那天', '止损价', '离现价'], rows.map((e) => [e.when, [e.stop, e.broken && h('span', { class: 'tag tag-warn' }, '已跌破')], pct(e.dist_pct)])),
+      h('p', { class: 'note' }, v.how),
+      listOf(v.words).map(App.wolf.quote),
+    ]);
+  }
+
   // ------------------------------------------------------------ 市场与做 T
 
   function quotes(s) {
@@ -530,6 +545,7 @@
         : h('p', { class: 'empty wide' }, pick(s.config).enabled === false ? '盘面哨兵已关闭，可以在「设置 → 盘中提醒」打开。' : '还没有盘面数据，点「重新扫描」获取一次。')
     );
     ladder(s);
+    lines(s);
     quotes(s);
     signals(s);
     docs(s);

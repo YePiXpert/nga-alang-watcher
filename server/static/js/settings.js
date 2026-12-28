@@ -9,7 +9,19 @@
   const n = (src, key, label, opt) => f(src, key, label, { type: 'num', ...opt });
   const keyNote = (url, key) => () =>
     isDirty(`config:${url}`) && !isDirty(`config:${key}`) ? '换了接口地址后需要重新填写 Key；直接保存会清空原来的 Key，避免它被发到新地址。' : '';
-  const sw = (src, key, label, hint) => f(src, key, label, { type: 'switch', hint });
+  const sw = (src, key, label, hint, opt) => f(src, key, label, { type: 'switch', hint, ...opt });
+
+  // 箱体、止损、上证防线：自动算的时候不用填，藏起来
+  const ownLines = () => !ctrls.get(`${S}:levels_auto`).get();
+  /** 刚关掉自动的，把现在这几条线填进去当起点；又打开了，恢复原样。 */
+  function startLines() {
+    const auto = ctrls.get(`${S}:levels_auto`);
+    const now = (auto.base && !auto.get() && data.sentinel?.snapshot?.targets) || {};
+    for (const key of ['box_low', 'box_high', 'stop_loss', 'index_support']) {
+      const c = ctrls.get(`${S}:${key}`);
+      c.set(num(now[key]) > 0 ? num(now[key]) : c.base);
+    }
+  }
 
   const SECTIONS = [
     {
@@ -29,11 +41,12 @@
         { title: '辅助持仓', fields: [f(S, 'extra_holdings', '', { type: 'holdings', full: true })] },
         {
           title: '价位',
+          rows: [sw(S, 'levels_auto', '跟着行情自动算', '箱体是最近 5 个交易日的最高价和最低价，止损线在箱体下沿再往下 3%，上证防线是 20 日线。关掉就用你自己填的。', { changed: startLines })],
           fields: [
-            { type: 'pair', label: '箱体区间', of: [n(S, 'box_low', '箱体下沿'), n(S, 'box_high', '箱体上沿')], hint: '靠近下沿提示低吸，靠近上沿提示高抛。' },
-            n(S, 'stop_loss', '止损价', { hint: '跌到这里会触发风控提醒。' }),
+            { type: 'pair', label: '箱体区间', of: [n(S, 'box_low', '箱体下沿'), n(S, 'box_high', '箱体上沿')], hint: '靠近下沿提示低吸，靠近上沿提示高抛。', when: ownLines },
+            n(S, 'stop_loss', '止损价', { hint: '跌到这里会触发风控提醒。', when: ownLines }),
+            n(S, 'index_support', '上证防线', { hint: '跌破时提醒控制仓位。', when: ownLines }),
             n(S, 'b_confirm_level', '上证确认线', { hint: '连续 3 天收在上方才算站稳。' }),
-            n(S, 'index_support', '上证防线', { hint: '跌破时提醒控制仓位。' }),
           ],
         },
         {
@@ -70,7 +83,7 @@
           fields: [
             n(S, 'surge_pct_5m', '5 分钟急拉急杀', { unit: '%' }),
             n(S, 'gauge_pullback_pct', '风向标冲高回落', { unit: '%' }),
-            n(S, 'gauge_shrink_yi', '风向标缩量线', { unit: '亿' }),
+            n(S, 'gauge_shrink_yi', '风向标缩量线', { unit: '亿', hint: '他的原话（#2582）：「我的130E是非常精确的」。填 0 就不提醒。' }),
             n(S, 'poll_interval_sec', '扫描间隔', { unit: '秒', int: true, min: 20, hint: '最低 20 秒。' }),
           ],
         },
@@ -235,6 +248,7 @@
   // ------------------------------------------------------------ 控件
 
   const ctrls = new Map();
+  const gated = []; // [格子, 什么时候才显示]
   let built = false;
   let current = SECTIONS[0].id;
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -382,13 +396,14 @@
       append(box, [h('label', { for: ctrls.get(`${def.src}:${def.key}`).inputId }, def.label), el]);
     }
     if (def.hint) box.append(h('p', { class: 'hint' }, def.hint));
+    if (def.when) gated.push([box, def.when]);
     return box;
   }
 
   function rowNode(def) {
     const box = h('div', { class: 'row' });
     const id = `f-${def.src}-${def.key.replace(/\W+/g, '-')}`;
-    const el = h('input', { id, class: 'switch', type: 'checkbox', role: 'switch' });
+    const el = h('input', { id, class: 'switch', type: 'checkbox', role: 'switch', oninput: def.changed });
     register(def, id, box, { get: () => el.checked, set: (v) => (el.checked = !!v) });
     append(box, [h('label', { for: id }, def.label), el, def.hint && h('p', { class: 'hint' }, def.hint)]);
     return box;
@@ -533,6 +548,7 @@
         }
       }
     }
+    for (const [box, when] of gated) box.hidden = !when();
     for (const a of $('setNav').children) a.querySelector('.dirty').hidden = !secs.has(a.dataset.sec);
     $('saveBar').hidden = !dirty.length;
     setText($('saveNote'), dirty.length ? `${dirty.length} 项修改未保存` : '');

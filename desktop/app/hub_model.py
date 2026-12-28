@@ -241,8 +241,8 @@ def market_model(
     hit = market_view.build_level_alert(
         {
             "symbol": {"code": code, "price": m.price},
-            "position": {"shares": shares},
-            "targets": {k: brief.get(k) for k in ("stop_loss", "box_low", "box_high")},
+            "position": {"shares": shares, "cost_price": position.get("cost_price")},
+            "targets": {**{k: brief.get(k) for k in ("stop_loss", "box_low", "box_high")}, "auto": bool(brief.get("levels_auto"))},
             "swing_protection": swing,
         }
     )

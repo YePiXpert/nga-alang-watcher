@@ -886,7 +886,7 @@ class QuietBody(QWidget):
             if q.volume_ratio > 0:
                 vol_info.append(f"量比 {q.volume_ratio:.2f}")
             # 优先展示防守价距离，其次展示 MA5
-            low_alert = next((a.low_price for a in ctl.store.config.alerts if a.enabled and a.code == code and a.low_price), None)
+            low_alert = next((a.low_price for a in ctl.price_rules() if a.enabled and a.code == code and a.low_price), None)
             if low_alert is not None and low_alert > 0:
                 buf = (q.price / low_alert - 1.0) * 100.0
                 vol_info.append(f"防 {low_alert:.{pr}f}({buf:+.1f}%)")
@@ -931,7 +931,7 @@ class QuietBody(QWidget):
             pr = q.precision
             info.append(f"昨收 {q.prev_close:.{pr}f}")
             mas = ctl.ma_for(code)
-            has_low = any(a.enabled and a.code == code and a.low_price for a in ctl.store.config.alerts)
+            has_low = any(a.enabled and a.code == code and a.low_price for a in ctl.price_rules())
             if has_low and mas.get(5):
                 info.append(f"MA5 {mas[5]:.{pr}f}")
             if mas.get(13):

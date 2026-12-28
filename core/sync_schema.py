@@ -204,15 +204,7 @@ def sentinel_cfg_to_sync_state(sentinel_cfg: dict[str, Any], sync_meta: dict[str
                 }
             )
 
-    def _cfg_level(key: str, default: float) -> float:
-        raw_v = s.get(key)
-        if raw_v is None or raw_v == "":
-            return default
-        return round(max(0.0, _safe_float(raw_v, default)), 4)
-
-    box_low = _cfg_level("box_low", 0.766)
-    box_high = _cfg_level("box_high", 0.831)
-    stop_loss = _cfg_level("stop_loss", 0.753)
+    box_low, box_high, stop_loss = (round(max(0.0, _safe_float(s.get(k), 0.0)), 4) for k in ("box_low", "box_high", "stop_loss"))
 
     alerts = [dict(a) for a in (s.get("alerts") or []) if isinstance(a, dict)]
     if not any(normalize_code_loose(str(a.get("code") or "")) == primary for a in alerts):

@@ -62,7 +62,7 @@ class TestSentinel(unittest.TestCase):
         )
 
     def test_evaluate_signals_and_dedup(self) -> None:
-        s_cfg = sentinel.default_sentinel_config()
+        s_cfg = {**sentinel.default_sentinel_config(), "levels_auto": False, "box_low": 0.766, "box_high": 0.831, "stop_loss": 0.753, "index_support": 3600.0}
         s_state: dict = {}
         now_active = _bj(2026, 12, 11, 10, 45)  # elapsed = 75 min
 

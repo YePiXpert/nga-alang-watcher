@@ -1219,12 +1219,23 @@ def compute_moving_averages(
     return out
 
 
+BOX_DAYS, RANGE_DAYS = 5, 13  # 箱体、波段高低点各往回看几个交易日
+
+
 def compute_daily_technicals_from_rows(
     rows: list[list[Any]],
     live_price: Optional[float] = None,
     today_str: str = "",
+    *,
+    live_high: float = 0.0,
+    live_low: float = 0.0,
+    day_done: bool = False,
 ) -> dict[str, Any]:
-    """计算日线 MA5/10/13/20/34/60/144、BOLL(20,2)、前日高低收与 13 日波段高低点。"""
+    """计算日线 MA5/10/13/20/34/60/144、BOLL(20,2)、前日高低收、5 日箱体与 13 日波段高低点。
+
+    5 日、13 日高低点只看走完的日子：把没走完的今天算进去，低点会跟着价格一路往下挪，永远跌不破。
+    收盘以后传 ``day_done=True``，今天才算走完的一天。
+    """
     parsed: list[tuple[str, float, float, float, float, float]] = []
     for r in rows or []:
         if not isinstance(r, (list, tuple)) or len(r) < 3:
@@ -1241,6 +1252,7 @@ def compute_daily_technicals_from_rows(
             continue
 
     closes: list[tuple[str, float]] = [(d, c) for d, _o, c, _h, _lo, _v in parsed]
+    today_open = False  # 最后一根是还没走完的今天
 
     if live_price is not None and live_price > 0:
         d_str = today_str.strip()
@@ -1251,13 +1263,15 @@ def compute_daily_technicals_from_rows(
                 d_str = now_bj.strftime("%Y-%m-%d")
         if d_str:
             lp = float(live_price)
+            top, bottom = max(lp, live_high), min(lp, live_low) if live_low > 0 else lp
             if closes and closes[-1][0] == d_str:
                 closes[-1] = (d_str, lp)
                 d0, o0, _c0, h0, lo0, v0 = parsed[-1]
-                parsed[-1] = (d0, o0, lp, max(h0, lp) if h0 > 0 else lp, min(lo0, lp) if lo0 > 0 else lp, v0)
+                parsed[-1] = (d0, o0, lp, max(h0, top), min(lo0, bottom) if lo0 > 0 else bottom, v0)
             elif not closes or d_str > closes[-1][0]:
                 closes.append((d_str, lp))
-                parsed.append((d_str, lp, lp, lp, lp, 0.0))
+                parsed.append((d_str, lp, lp, top, bottom, 0.0))
+            today_open = not day_done and parsed[-1][0] == d_str
 
     vals = [c for _, c in closes if c > 0]
     out: dict[str, Any] = {
@@ -1276,8 +1290,12 @@ def compute_daily_technicals_from_rows(
         "prev_high": None,
         "prev_low": None,
         "prev_close": None,
+        "low_5d": None,
+        "high_5d": None,
+        "low_5d_date": "",
         "low_13d": None,
         "high_13d": None,
+        "range_to": "",
         "vol_ratio_20d": None,
     }
     if not vals:
@@ -1313,14 +1331,14 @@ def compute_daily_technicals_from_rows(
         if prev_bar[2] > 0:
             out["prev_close"] = round(prev_bar[2], 4)
 
-    # 近 13 个交易日波段低点/高点（阿狼 13 日止损保护线基础）
-    recent13 = parsed[-13:]
-    lows13 = [b[4] for b in recent13 if b[4] > 0]
-    highs13 = [b[3] for b in recent13 if b[3] > 0]
-    if lows13:
-        out["low_13d"] = round(min(lows13), 4)
-    if highs13:
-        out["high_13d"] = round(max(highs13), 4)
+    # 近 5 个、13 个走完的交易日的最高、最低
+    done = [b for b in (parsed[:-1] if today_open else parsed) if b[4] > 0]
+    if done:
+        out["range_to"] = done[-1][0]
+        for n in (BOX_DAYS, RANGE_DAYS):
+            out[f"low_{n}d"] = round(min(b[4] for b in done[-n:]), 4)
+            out[f"high_{n}d"] = round(max(b[3] for b in done[-n:]), 4)
+        out["low_5d_date"] = min(done[-BOX_DAYS:][::-1], key=lambda b: b[4])[0]  # 一样低的，取离得最近的那天
 
     vols_pos = [b[5] for b in parsed if b[5] > 0]
     if len(vols_pos) >= 21:

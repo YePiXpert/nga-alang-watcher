@@ -32,6 +32,11 @@ DEFAULT_USER_AGENT = (
 )
 
 
+# 2026-12-11 写进默认配置的几个价，之后没变过。老配置里还是这几个数的，就是没人动过，改成跟着行情算
+FIRST_LINES = {"box_low": 0.766, "box_high": 0.831, "stop_loss": 0.753, "index_support": 3600.0}
+FIRST_SHRINK_YI = 135.0
+
+
 def default_sentinel_config() -> dict[str, Any]:
     """返回盘面策略哨兵默认配置（围绕 588170 箱体/均线/BOLL + 3700 三日 + 大光风向标 + 晚间复盘）。"""
     return {
@@ -44,15 +49,16 @@ def default_sentinel_config() -> dict[str, Any]:
         "cash_available": 22256.70,
         "extra_holdings": [],
         "core_premises": "",
-        "box_low": 0.766,
-        "box_high": 0.831,
-        "stop_loss": 0.753,
+        "levels_auto": True,  # 箱体、止损、上证防线跟着行情算；关掉才用下面自己填的
+        "box_low": 0.0,
+        "box_high": 0.0,
+        "stop_loss": 0.0,
         "index_code": "sh000001",
         "b_confirm_level": 3700.0,
-        "index_support": 3600.0,
+        "index_support": 0.0,
         "gauge_code": "sz300308",
         "gauge_name": "中际旭创",
-        "gauge_shrink_yi": 135.0,
+        "gauge_shrink_yi": 130.0,  # 他的原话（#2582）：「我的130E是非常精确的」
         "gauge_pullback_pct": 3.0,
         "weight_codes": ["sh688012", "sz002371", "sh688072", "sh688019"],
         "surge_pct_5m": 1.5,
@@ -74,6 +80,48 @@ def default_sentinel_config() -> dict[str, Any]:
         "sync_revision": 0,
         "sync_updated_at": "",
         "sync_source": "",
+    }
+
+
+def upgrade_lines(raw: dict[str, Any]) -> dict[str, Any]:
+    """给老配置补上 levels_auto：几个价还是最早写死的，改成跟着行情算；自己改过的，照旧用自己的。"""
+    if "levels_auto" in raw:
+        return raw
+    out = {**raw, "levels_auto": all(raw.get(k, v) == v for k, v in FIRST_LINES.items())}
+    if raw.get("gauge_shrink_yi") == FIRST_SHRINK_YI:
+        out["gauge_shrink_yi"] = default_sentinel_config()["gauge_shrink_yi"]
+    return out
+
+
+def own_prices(s_cfg: dict[str, Any]) -> list[tuple[str, float]]:
+    """自己在悬浮窗里给主标的设的「涨到 / 跌到」。最早写死、同步来同步去的那组箱体没人设过，不算。"""
+    out: list[tuple[str, float]] = []
+    for a in s_cfg.get("alerts") or []:
+        if not isinstance(a, dict) or not a.get("enabled", True) or _normalize_stock_code(a.get("code")) != _normalize_stock_code(s_cfg.get("symbol")):
+            continue
+        high, low = (float(a.get(k) or 0) for k in ("high_price", "low_price"))
+        if (high, low) != (FIRST_LINES["box_high"], FIRST_LINES["box_low"]):
+            out += [(side, at) for side, at in (("涨到", high), ("跌到", low)) if at > 0]
+    return out
+
+
+def build_targets(s_cfg: dict[str, Any], snapshot: dict[str, Any]) -> dict[str, Any]:
+    """几条线现在在哪。
+
+    跟着行情算的时候：箱体是近 5 个走完的交易日的最高、最低，止损在箱体下沿再往下 3%，上证防线是 20 日线（他说的中轨）。
+    没走完的今天不算在内，不然线会跟着价格跑，永远跌不破。还没算出来的是 0，用的地方当作没有这条线。
+    """
+    auto = bool(s_cfg.get("levels_auto", True))
+    swing, regime = snapshot.get("swing_protection") or {}, snapshot.get("regime") or {}
+    live = {"box_low": swing.get("low_5d"), "box_high": swing.get("high_5d"), "stop_loss": swing.get("stop_13d_price"), "index_support": regime.get("index_ma20")}
+    lines = {k: round(float((v if auto else s_cfg.get(k)) or 0), 2 if k == "index_support" else 4) for k, v in live.items()}
+    return {
+        **lines,
+        "auto": auto,
+        "b_confirm_level": float(s_cfg.get("b_confirm_level") or 3700.0),
+        "gauge_shrink_yi": float(s_cfg.get("gauge_shrink_yi") or 0),
+        "gauge_pullback_pct": float(s_cfg.get("gauge_pullback_pct") or 0),
+        "core_premises": str(s_cfg.get("core_premises") or "").strip(),
     }
 
 
@@ -383,13 +431,23 @@ def _merged_closes(
     return closes
 
 
+def trade_day(quotes: list[dict[str, Any]], today_str: str) -> str:
+    """行情是哪个交易日的。周末、节假日和开盘前还停在上一个交易日，不能拿日历上的今天当成新的一天。"""
+    for q in quotes:
+        m = re.match(r"(20\d\d)(\d\d)(\d\d)\d{4,6}$", str(q.get("time") or ""))
+        if m:
+            return min("-".join(m.groups()), today_str)
+    return today_str
+
+
 def compute_technicals(
     rows: list[list[Any]],
     live_price: float | None = None,
     today_str: str = "",
+    **span: Any,
 ) -> dict[str, Any]:
     """复用 core.market_data.compute_daily_technicals_from_rows 计算日线均线（含 MA144）与 BOLL(20, 2)。"""
-    raw = market_data.compute_daily_technicals_from_rows(rows, live_price=live_price, today_str=today_str)
+    raw = market_data.compute_daily_technicals_from_rows(rows, live_price=live_price, today_str=today_str, **span)
     res: dict[str, Any] = {"count": int(raw.get("count") or 0)}
     for k in (
         "ma5",
@@ -435,6 +493,10 @@ def count_consecutive_above(
     return cnt
 
 
+STOP_WORDS = "阿狼 3月5日的原话：「13日内跌破波段低点的-3%没有收回 直接止损」。说的是买进还不到 13 天的，不是底仓。"
+INDEX_WORDS = "20 日线就是他说的中轨，2月13日的原话：「收破4113就减仓 今天中轨在4113」。"
+
+
 def evaluate_sentinel_signals(
     s_cfg: dict[str, Any],
     snapshot: dict[str, Any],
@@ -460,6 +522,7 @@ def evaluate_sentinel_signals(
     tech = snapshot.get("technicals") or {}
     idx = snapshot.get("index") or {}
     gauge = snapshot.get("gauge") or {}
+    regime = snapshot.get("regime") or {}
 
     sym_name = str(sym.get("name") or s_cfg.get("symbol_name") or s_cfg.get("symbol") or "588170")
     price = float(sym.get("price") or 0)
@@ -470,9 +533,9 @@ def evaluate_sentinel_signals(
     pct_5m = sym.get("pct_5m")
     rate_ratio = sym.get("rate_ratio_10m")
 
-    box_low = float(s_cfg.get("box_low", 0.766) or 0)
-    box_high = float(s_cfg.get("box_high", 0.831) or 0)
-    stop_loss = float(s_cfg.get("stop_loss", 0.753) or 0)
+    tgt = snapshot.get("targets") or build_targets(s_cfg, snapshot)
+    auto = bool(tgt.get("auto"))
+    box_low, box_high, stop_loss = (float(tgt.get(k) or 0) for k in ("box_low", "box_high", "stop_loss"))
     ma13 = float(tech.get("ma13") or 0)
     ma60 = float(tech.get("ma60") or 0)
     boll_lower = float(tech.get("boll_lower") or 0)
@@ -506,27 +569,31 @@ def evaluate_sentinel_signals(
         # 1) 破位红线预警（优先级高于低吸）
         stop_hit = stop_loss > 0 and price <= stop_loss and chg_pct <= -0.8
         if stop_hit and _can_fire("stop_loss_breach"):
+            low_day = str((snapshot.get("swing_protection") or {}).get("low_5d_date") or "")[5:]
+            why = (
+                f"近 5 个交易日最低 {box_low:.3f}（{low_day}），再往下 3% 是 {stop_loss:.3f}。\n{STOP_WORDS}\n"
+                if auto
+                else f"现价 {price:.3f} 已跌破你设的止损价 {stop_loss:.3f}。\n若伴随放量有效跌穿且无快速拉回，按预案控制仓位、切勿硬扛满仓。\n"
+            )
             _emit(
                 "stop_loss_breach",
-                f"[风控红线] {sym_name} 触及止损观察位 {price:.3f} ({chg_pct:+.2f}%)",
-                (
-                    f"现价 {price:.3f} 已跌破预设止损防线 {stop_loss:.3f}。\n"
-                    f"若伴随放量有效跌穿且无快速拉回，按预案控制仓位、切勿硬扛满仓。\n"
-                    f"日低 {low:.3f} | 预估成交 {est_amt:.1f} 亿"
-                ),
+                f"[风控红线] {sym_name} 跌破止损线 {stop_loss:.3f}，现价 {price:.3f} ({chg_pct:+.2f}%)",
+                f"{why}日低 {low:.3f} | 预估成交 {est_amt:.1f} 亿",
                 level="timeSensitive",
             )
 
-        # 2) 低吸 / 黄金坑区域（仅在未触发止损且非直线自由落体时提醒）
-        if not stop_hit and (stop_loss <= 0 or price > stop_loss):
+        # 2) 低吸 / 黄金坑区域（仅在未触发止损且非直线自由落体时提醒）。跌穿 1% 以上的线不叫回踩；
+        #    「高危防守」时不喊，页面上那时写着禁止买T；
+        #    跟着行情算的箱体碰到边不喊买卖：拿四只 ETF 试过，碰到边之后往哪走没有准头
+        if not stop_hit and (stop_loss <= 0 or price > stop_loss) and regime.get("effective_state") != "RISK":
             buy_reasons: list[str] = []
-            if box_low > 0 and price <= box_low * 1.004:
+            if not auto and box_low > 0 and price <= box_low * 1.004:
                 buy_reasons.append(f"箱体下沿 {box_low:.3f}")
-            if boll_lower > 0 and price <= boll_lower * 1.005:
+            if boll_lower * 0.99 <= price <= boll_lower * 1.005:
                 buy_reasons.append(f"BOLL下轨 {boll_lower:.3f}")
-            if ma13 > 0 and price <= ma13 * 1.003:
+            if ma13 * 0.99 <= price <= ma13 * 1.003:
                 buy_reasons.append(f"MA13 {ma13:.3f}")
-            if ma60 > 0 and price <= ma60 * 1.002 and chg_pct <= -1.5:
+            if ma60 * 0.99 <= price <= ma60 * 1.002 and chg_pct <= -1.5:
                 buy_reasons.append(f"MA60 {ma60:.3f}")
             not_crashing = pct_5m is None or float(pct_5m) > -1.2
             if buy_reasons and not_crashing and _can_fire("low_buy_zone"):
@@ -535,7 +602,7 @@ def evaluate_sentinel_signals(
                     f"[低吸区] {sym_name} 回踩 {' / '.join(buy_reasons[:2])} ({price:.3f})",
                     (
                         f"当前 {price:.3f} ({chg_pct:+.2f}%)，命中支撑：{'、'.join(buy_reasons)}。\n"
-                        f"若分时出现缩量企稳且未破 {stop_loss:.3f}，可观察分批动用机动现金低吸。\n"
+                        f"若分时出现缩量企稳{f'且未破 {stop_loss:.3f}' if stop_loss > 0 else ''}，可观察分批动用机动现金低吸。\n"
                         f"日内高低 {low:.3f}~{high:.3f} | 预估成交 {est_amt:.1f} 亿"
                     ),
                     level="timeSensitive",
@@ -543,7 +610,7 @@ def evaluate_sentinel_signals(
 
         # 3) 高抛 / 箱体上沿做 T 提醒
         sell_reasons: list[str] = []
-        if box_high > 0 and price >= box_high * 0.996:
+        if not auto and box_high > 0 and price >= box_high * 0.996:
             sell_reasons.append(f"箱体上沿 {box_high:.3f}")
         if boll_upper > 0 and price >= boll_upper * 0.996:
             sell_reasons.append(f"BOLL上轨 {boll_upper:.3f}")
@@ -557,6 +624,16 @@ def evaluate_sentinel_signals(
                 ),
                 level="timeSensitive",
             )
+
+        # 自己设的到价提醒。连着云端的时候悬浮窗自己不响，等的就是这里；箱体不是自动算的时候，它就是箱体，上面已经提醒过
+        for side, at in own_prices(s_cfg) if auto else ():
+            if (price >= at if side == "涨到" else price <= at) and _can_fire(f"own_{side}_{at:.3f}"):
+                _emit(
+                    f"own_{side}_{at:.3f}",
+                    f"[到价] {sym_name} {side} {price:.3f}，你设的是 {at:.3f}",
+                    f"现在 {price:.3f} ({chg_pct:+.2f}%)，日内高低 {low:.3f}~{high:.3f}。同一个价一天只提醒一次。",
+                    level="timeSensitive",
+                )
 
         # 4) 急跌后盘中“放转缩”信号
         if (
@@ -592,11 +669,15 @@ def evaluate_sentinel_signals(
                 level="timeSensitive",
             )
 
-    # 6) 上证 3700 突破 & 3600 防线
+    def _fell_today(line: str) -> bool:
+        """上证昨天收盘还在这条日线上面，今天掉下来了。一直在下面的，不用每天早上说一遍。"""
+        return 0 < float(regime.get(f"index_prev_{line}") or 0) <= float(regime.get("index_prev_close") or 0)
+
+    # 6) 上证 3700 突破 & 防线（跟着行情算的是 20 日线）
     idx_price = float(idx.get("price") or 0)
     idx_chg = float(idx.get("chg_pct") or 0)
-    b_level = float(s_cfg.get("b_confirm_level", 3700.0) or 3700.0)
-    idx_support = float(s_cfg.get("index_support", 3600.0) or 3600.0)
+    b_level = float(tgt.get("b_confirm_level") or 3700.0)
+    idx_support = float(tgt.get("index_support") or 0)
     consec_days = int(idx.get("consec_above_days") or 0)
     if idx_price > 0:
         if b_level > 0 and idx_price >= b_level and _can_fire("index_3700_break"):
@@ -605,11 +686,11 @@ def evaluate_sentinel_signals(
                 f"[B反风向标] 上证站上 {b_level:.0f} ({idx_price:.2f}, 站稳 {consec_days}/3 天)",
                 f"上证已摸上/站上 {b_level:.0f}（当前 {idx_price:.2f}, {idx_chg:+.2f}%），此前已连续收盘站稳 {consec_days} 天，重点看收盘能否保住。",
             )
-        if idx_support > 0 and idx_price < idx_support and _can_fire("index_3600_breach"):
+        if 0 < idx_price < idx_support and (not auto or _fell_today("ma20")) and _can_fire("index_3600_breach"):
             _emit(
                 "index_3600_breach",
-                f"[指数预警] 上证跌破 {idx_support:.0f} ({idx_price:.2f}, {idx_chg:+.2f}%)",
-                f"大盘跌破 {idx_support:.0f} 心理防线，注意控制满仓风险，看科技链是否联动补跌。",
+                f"[指数预警] 上证跌破 {'20 日线 ' if auto else ''}{idx_support:.0f} ({idx_price:.2f}, {idx_chg:+.2f}%)",
+                f"昨天收盘还在 20 日线上面，现在到下面了，收盘收不回来才算。\n{INDEX_WORDS}" if auto else f"大盘跌破 {idx_support:.0f} 心理防线，注意控制满仓风险，看科技链是否联动补跌。",
                 level="timeSensitive" if idx_chg <= -1.2 else "",
             )
 
@@ -621,7 +702,7 @@ def evaluate_sentinel_signals(
     g_chg = float(gauge.get("chg_pct") or 0)
     g_est = float(gauge.get("est_amount_yi") or 0)
     pb_th = float(s_cfg.get("gauge_pullback_pct", 3.0) or 0)
-    shrink_th = float(s_cfg.get("gauge_shrink_yi", 135.0) or 0)
+    shrink_th = float(s_cfg.get("gauge_shrink_yi") or 0)
     if g_price > 0 and g_high > 0:
         dd_from_high = (g_high - g_price) / g_high * 100.0
         if (
@@ -793,8 +874,7 @@ def evaluate_sentinel_signals(
             )
 
     # 11) 阿狼牛熊底线（日 K MA144）跌破预警（区分放量破位与缩量跌破观察）
-    regime = snapshot.get("regime") or {}
-    if isinstance(regime, dict) and bool(regime.get("below_ma144")) and float(regime.get("ma144") or 0) > 0:
+    if bool(regime.get("below_ma144")) and float(regime.get("ma144") or 0) > 0 and _fell_today("ma144"):
         if _can_fire("ma144_breach"):
             ma144_val = float(regime["ma144"])
             bk = str(regime.get("break_kind") or "跌破144线")
@@ -922,7 +1002,7 @@ def format_sentinel_context_for_ai(snapshot: dict[str, Any]) -> str:
     idx = snapshot.get("index") or {}
     gauge = snapshot.get("gauge") or {}
     weights = snapshot.get("weights") or []
-    s_cfg = snapshot.get("targets") or {}
+    tgt = snapshot.get("targets") or {}
 
     if not sym.get("price"):
         return ""
@@ -955,7 +1035,7 @@ def format_sentinel_context_for_ai(snapshot: dict[str, Any]) -> str:
     sym_55_suffix = f" | 兰斯洛t均线：{' '.join(sym_55_parts)}" if sym_55_parts else ""
     ma144_txt = f" MA144={tech['ma144']}" if tech.get("ma144") else ""
     lines.append(
-        f"技术与箱体：箱体 {s_cfg.get('box_low', 0.766)}~{s_cfg.get('box_high', 0.831)}（止损 {s_cfg.get('stop_loss', 0.753)}）| "
+        f"技术与箱体：箱体 {tgt.get('box_low', 0)}~{tgt.get('box_high', 0)}（止损 {tgt.get('stop_loss', 0)}）| "
         f"BOLL {tech.get('boll_lower', 0)}/{tech.get('boll_mid', 0)}/{tech.get('boll_upper', 0)}（位 {boll_pos}）| "
         f"MA5={tech.get('ma5', 0)} MA13={tech.get('ma13', 0)} MA60={tech.get('ma60', 0)}{ma144_txt}{sym_55_suffix}"
     )
@@ -1012,7 +1092,7 @@ def format_sentinel_context_for_ai(snapshot: dict[str, Any]) -> str:
             for eh in extra_holdings
         ]
         lines.append("辅助持仓：" + "；".join(eh_parts))
-    premises = str((s_cfg or {}).get("core_premises", "") or "").strip()
+    premises = str(tgt.get("core_premises") or "").strip()
     if premises:
         compact_p = re.sub(r"\s+", " ", premises)[:220]
         lines.append(f"当前大局观前提：{compact_p}")
@@ -1026,7 +1106,7 @@ def format_sentinel_context_for_ai(snapshot: dict[str, Any]) -> str:
     idx_55_suffix = f" {' '.join(idx_55_parts)}" if idx_55_parts else ""
     lines.append(
         f"风向标：上证 {idx.get('price', '--')} ({idx.get('chg_pct', 0):+.2f}%，"
-        f"≥{s_cfg.get('b_confirm_level', 3700):.0f}连续{idx.get('consec_above_days', 0)}/3天{idx_55_suffix}) | "
+        f"≥{tgt.get('b_confirm_level', 3700):.0f}连续{idx.get('consec_above_days', 0)}/3天{idx_55_suffix}) | "
         f"{gauge.get('name', '中际旭创')} {gauge.get('price', '--')}({gauge.get('chg_pct', 0):+.2f}% 预估{gauge.get('est_amount_yi', 0)}亿) | "
         f"权重 {w_str}"
     )
@@ -1295,8 +1375,8 @@ def check_sentinel_once(
     eff_int = poll_int if is_trading else 1800
 
     last_poll = float(s_state.get("last_poll_ts", 0.0) or 0.0)
-    if not force and last_poll > 0 and (cur_ts - last_poll) < eff_int and existing:
-        return existing
+    if not force and last_poll > 0 and (cur_ts - last_poll) < eff_int and "auto" in (existing.get("targets") or {}):
+        return existing  # 上一版留下的快照没有 auto，不等到点，马上重扫一次
 
     sym_code = str(s_cfg.get("symbol", "sh588170")).strip().lower()
     idx_code = str(s_cfg.get("index_code", "sh000001")).strip().lower()
@@ -1358,10 +1438,14 @@ def check_sentinel_once(
     sym_q["rate_ratio_10m"] = rate_ratio
 
     live_p = float(sym_q.get("price") or 0)
-    technicals = compute_technicals(sym_rows, live_price=live_p, today_str=today_str)
-
     idx_q = dict(quotes.get(idx_code) or {})
     idx_live = float(idx_q.get("price") or 0)
+
+    # 日线按行情那天算；收盘以后，那天才算走完
+    day = trade_day([idx_q, sym_q], today_str)
+    day_done = day < today_str or now_bj.time() >= dt_time(15, 0)
+    span = {"live_high": float(sym_q.get("high") or 0), "live_low": float(sym_q.get("low") or 0), "day_done": day_done}
+    technicals = compute_technicals(sym_rows, live_price=live_p, today_str=day, **span)
 
     # 15m / 60m 分钟 K 线进程内存缓存（每 180 秒刷新一次，四路各自容错避免单路失败丢弃其余成功结果）
     with _KLINE_CACHE_LOCK:
@@ -1418,14 +1502,13 @@ def check_sentinel_once(
         },
     }
 
-    b_level = float(s_cfg.get("b_confirm_level", 3700.0) or 3700.0)
-    include_today = now_bj.time() >= dt_time(14, 55)
+    b_level = float(s_cfg.get("b_confirm_level") or 3700.0)
     idx_q["consec_above_days"] = count_consecutive_above(
         idx_rows,
         level=b_level,
         live_price=idx_live,
-        today_str=today_str,
-        include_today_close=include_today,
+        today_str=day,
+        include_today_close=day_done or now_bj.time() >= dt_time(14, 55),
     )
 
     kc50_q = dict(quotes.get("sh000688") or {})
@@ -1522,7 +1605,6 @@ def check_sentinel_once(
 
     mv_delta_pct = market_volume_out.get("delta_pct")
     mv_vol_trend = str(market_volume_out.get("vol_trend") or "")
-    idx_support_val = float(s_cfg.get("index_support", 3600.0) or 3600.0)
 
     regime_out = core_strategy.evaluate_market_regime(
         idx_rows,
@@ -1531,17 +1613,17 @@ def check_sentinel_once(
         symbol_quote=sym_q,
         gauge_quote=gauge_q,
         market_vol_delta_pct=mv_delta_pct,
-        today_str=today_str,
+        today_str=day,
     )
     swing_protection_out = core_strategy.compute_swing_and_protection(
         sym_rows,
         live_p,
         cost_price=cost_p,
-        today_str=today_str,
+        today_str=day,
         live_open=float(sym_q.get("open") or 0),
-        live_high=float(sym_q.get("high") or 0),
-        live_low=float(sym_q.get("low") or 0),
+        **span,
     )
+    targets_out = build_targets(s_cfg, {"swing_protection": swing_protection_out, "regime": regime_out})
     intraday_t_out = core_strategy.evaluate_intraday_t_signals(
         now_bj,
         index_quote=idx_q,
@@ -1553,7 +1635,7 @@ def check_sentinel_once(
         market_vol_trend=mv_vol_trend,
         index_m15_rows=idx_m15_rows,
         symbol_m15_rows=sym_m15_rows,
-        index_support=idx_support_val,
+        index_support=targets_out["index_support"],
         b_confirm_level=b_level,
     )
 
@@ -1591,16 +1673,7 @@ def check_sentinel_once(
         "gauge": gauge_q,
         "weights": weights_out,
         "market_volume": market_volume_out,
-        "targets": {
-            "box_low": float(s_cfg.get("box_low", 0.766) or 0.766),
-            "box_high": float(s_cfg.get("box_high", 0.831) or 0.831),
-            "stop_loss": float(s_cfg.get("stop_loss", 0.753) or 0.753),
-            "b_confirm_level": b_level,
-            "index_support": idx_support_val,
-            "gauge_shrink_yi": float(s_cfg.get("gauge_shrink_yi", 135.0) or 135.0),
-            "gauge_pullback_pct": float(s_cfg.get("gauge_pullback_pct", 3.0) or 3.0),
-            "core_premises": str(s_cfg.get("core_premises", "") or "").strip(),
-        },
+        "targets": targets_out,
         "alerts_today": list(history),
     }
 
@@ -1960,7 +2033,7 @@ def build_nightly_review_prompt(
             f"总持仓市值：{float(pos.get('total_market_value', pos.get('market_value', 0))):.2f} 元 | "
             f"总资产：{float(pos.get('total_assets', 0)):.2f} 元 | "
             f"总仓位：{float(pos.get('pos_pct', 0)):.1f}% | "
-            f"主标的参考箱体：{tgt.get('box_low', 0.766)}~{tgt.get('box_high', 0.831)}（破位止损红线 {tgt.get('stop_loss', 0.753)}）"
+            f"主标的参考箱体：{tgt.get('box_low', 0)}~{tgt.get('box_high', 0)}（破位止损红线 {tgt.get('stop_loss', 0)}）"
         ),
         "\n【当前全部持仓明细与技术面】\n" + "\n".join(holding_lines),
         (

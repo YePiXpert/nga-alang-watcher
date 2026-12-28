@@ -142,10 +142,10 @@
     );
 
   const apart = (gap) => `${gap < 0 ? '低' : '高'} ${Math.abs(gap).toFixed(1)}%`;
-  const level = (c, digits) => [c.at.toFixed(digits), h('small', null, apart(c.gap))];
+  const level = (c, digits) => c && [c.at.toFixed(digits), h('small', null, apart(c.gap))];
   const levels = (v) => [
     table(['', '170', '上证'], v.rows.map((r) => [r.name, level(r.t, 3), level(r.sh, 0)])),
-    h('p', { class: 'note' }, `小字是现价比它高还是低。两条日线，是下一次收盘收在多少以上才算站上；都按${day(v.date)}收盘算。`),
+    h('p', { class: 'note' }, `小字是现价比它高还是低。${v.live ? `两条日线和当天的两条跟着价格动，前一天的是${day(v.date)}的` : `都按${day(v.date)}收盘算`}。`),
     v.quotes.map(quote),
     h('p', { class: 'note' }, `${v.note}。`),
   ];
@@ -222,6 +222,8 @@
       `${b.date === wolf.today ? '' : `${day(b.date)} `}${b.at} 提醒过做T买入，当时 170 是 `,
       h('span', { class: 'num' }, b.price.toFixed(3)),
       num(b.gain) !== null && ['，现在 ', h('b', { class: `num ${dir(b.gain)}` }, pct(b.gain))],
+      b.goal && ['，止盈看 ', h('span', { class: 'num' }, b.goal.toFixed(3))],
+      b.stop && ['，止损看 ', h('span', { class: 'num' }, b.stop.toFixed(3)), '（放量跌破才走）'],
     ]);
     syncList($('wolfPlans'), wolf.plans, { key: (p) => p.parts.map((c) => c.text).join(), sig: JSON.stringify, make: plan });
     $('wolfWait').hidden = !wolf.plans.length;
@@ -292,7 +294,7 @@
   };
   on('view', wake);
   document.addEventListener('visibilitychange', wake);
-  App.wolf = { quote, after };
+  App.wolf = { quote, after, table };
   App.views = App.views || {};
   App.views.alang = { title: 'AI 阿狼', needs: [], show: render };
   // 请求没有回音时，上面那条链就断了，靠这里发现停住了、再要一次

@@ -1357,6 +1357,11 @@ input[aria-invalid="true"] {
   text-align: right;
 }
 
+.lines-note {
+  margin: 10px 0 14px;
+  line-height: 1.6;
+}
+
 .ladder .own .lv-price,
 .ladder .own .lv-name {
   color: var(--t1);
@@ -1861,6 +1866,10 @@ input[aria-invalid="true"] {
 .wolf-table td,
 .wolf-table thead th {
   white-space: nowrap;
+}
+
+.wolf-table td .tag {
+  margin-left: 8px;
 }
 
 .wolf-table small {

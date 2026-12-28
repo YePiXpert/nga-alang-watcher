@@ -201,7 +201,7 @@ class TestAlangStrategyEngine(unittest.TestCase):
         )
         self.assertGreater(swp["f382"], swp["f618"])
         self.assertGreater(swp["stop_13d_price"], 0)
-        self.assertAlmostEqual(swp["stop_13d_price"], round(swp["low_13d"] * 0.97, 4), places=4)
+        self.assertAlmostEqual(swp["stop_13d_price"], round(swp["low_5d"] * 0.97, 4), places=4)
         self.assertTrue(swp["rubbing_line"]["triggered"])
         self.assertEqual(swp["rubbing_line"]["label"], "承接力度大但只承接不追高")
 
@@ -245,7 +245,7 @@ class TestAlangStrategyEngine(unittest.TestCase):
                 },
                 "index": {"m15": {}, "m60": {}},
             },
-            "regime": {"effective_state": "RISK", "state_label": "高危防守", "position_cap": "≤30%", "below_ma144": True, "ma144": 3620.0, "ma144_dist_pct": -1.1, "break_kind": "放量跌破144线", "stage": "破MA144"},
+            "regime": {"effective_state": "RISK", "state_label": "高危防守", "position_cap": "≤30%", "below_ma144": True, "ma144": 3620.0, "index_prev_ma144": 3621.0, "index_prev_close": 3634.0, "ma144_dist_pct": -1.1, "break_kind": "放量跌破144线", "stage": "破MA144"},
             "intraday_t": {
                 "window_label": "午后噪声段(止损避开13:00-14:30)",
                 "stop_loss_avoid_window": True,

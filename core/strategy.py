@@ -262,6 +262,27 @@ def _count_weekdays(start_iso: str, end_iso: str) -> int:
     return days
 
 
+# 他的原话（2026-03-05 21:25）：「13日内跌破波段低点的-3%没有收回 直接止损 …… 按我0.618买入的情况下 这样止损就是-6%左右」。
+# 13 天是买进以后盯多久；波段低点往回找几天他没说，取 5 天是程序定的：这样止损大约在买价下面 7%，取 13 天就到 10% 了。
+STOP_DROP = 0.03
+
+
+def entry_stops(lows: list[tuple[str, float]], price: float) -> list[dict[str, Any]]:
+    """最近 13 个交易日里，哪天买的止损在哪：那天往前 5 个交易日的最低价，再往下 3%。
+
+    ``lows`` 是每一天和那天的最低价，旧的在前，今天的只到现在为止。新的排前面，挨着又同价的并成一段。
+    """
+    out: list[dict[str, Any]] = []
+    for i in range(len(lows) - 1, max(-1, len(lows) - 1 - market_data.RANGE_DAYS), -1):
+        day, near = lows[i][0], lows[max(0, i + 1 - market_data.BOX_DAYS) : i + 1]
+        stop = round(min(low for _, low in near) * (1 - STOP_DROP), 4)
+        if out and out[-1]["stop"] == stop:
+            out[-1]["from"] = day
+        else:
+            out.append({"from": day, "to": day, "stop": stop, "broken": 0 < price <= stop})
+    return out
+
+
 def compute_swing_and_protection(
     rows: list[list[Any]] | None,
     live_price: float,
@@ -273,10 +294,16 @@ def compute_swing_and_protection(
     live_open: float = 0.0,
     live_high: float = 0.0,
     live_low: float = 0.0,
+    day_done: bool = False,
 ) -> dict[str, Any]:
-    """计算阿狼体系的黄金分割回调位、13 日止损线、记忆点日/周通道线、5 日线被动止盈与揉搓线。"""
-    tech = market_data.compute_daily_technicals_from_rows(rows or [], live_price=live_price, today_str=today_str)
-    swing = find_macd_swing_high_low(rows, window_size=30, exclude_date=today_str)
+    """计算阿狼体系的黄金分割回调位、13 日止损线、记忆点日/周通道线、5 日线被动止盈与揉搓线。
+
+    波段高低点、止损线都按走完的日子算；``day_done`` 表示今天已经收盘，可以算进来了。
+    """
+    tech = market_data.compute_daily_technicals_from_rows(
+        rows or [], live_price=live_price, today_str=today_str, live_high=live_high, live_low=live_low, day_done=day_done
+    )
+    swing = find_macd_swing_high_low(rows, window_size=30, exclude_date="" if day_done else today_str)
     sw_high = float(swing["high"] or 0.0)
     sw_low = float(swing["low"] or 0.0)
     if live_high > sw_high > 0:
@@ -308,9 +335,14 @@ def compute_swing_and_protection(
 
     low_13d = float(tech.get("low_13d") or 0.0)
     high_13d = float(tech.get("high_13d") or 0.0)
-    stop_13d_price = round(low_13d * 0.97, 4) if low_13d > 0 else 0.0
+    low_5d = float(tech.get("low_5d") or 0.0)
+    stop_13d_price = round(low_5d * (1 - STOP_DROP), 4)
+    today = today_str[:10]
+    lows = {b["date"]: b["low"] for b in _parse_ohlcv_rows(rows)}
+    if today and live_low > 0:  # 今天买的，先按今天到现在的最低价算，收盘才定下来
+        lows[today] = min(live_low, lows.get(today, live_low))
 
-    mem_high = max(float(high_since_entry or 0.0), high_13d if cost_price > 0 else 0.0, live_price)
+    mem_high = max(float(high_since_entry or 0.0), *((high_13d, live_high) if cost_price > 0 else ()), live_price)
     day_channel_stop = round(mem_high * 0.97, 4) if mem_high > 0 else 0.0
     week_channel_stop = round(mem_high * 0.95, 4) if mem_high > 0 else 0.0
 
@@ -357,6 +389,11 @@ def compute_swing_and_protection(
         "fib_zone": fib_zone,
         "low_13d": low_13d,
         "high_13d": high_13d,
+        "low_5d": low_5d,
+        "high_5d": float(tech.get("high_5d") or 0.0),
+        "low_5d_date": tech["low_5d_date"],
+        "range_to": tech["range_to"],
+        "entry_stops": entry_stops(sorted(lows.items()), live_price),
         "stop_13d_price": stop_13d_price,
         "stop_13d_breached": stop_13d_breached,
         "day_channel_stop": day_channel_stop,
@@ -402,11 +439,8 @@ def _classify_layer_state(
     low_13d = tech.get("low_13d")
     vol_ratio_20d = tech.get("vol_ratio_20d")
 
-    prev_ma20: Optional[float] = None
-    if len(bars) >= 21:
-        prev_closes = [b["close"] for b in bars[:-1] if b["close"] > 0]
-        if len(prev_closes) >= 20:
-            prev_ma20 = sum(prev_closes[-20:]) / 20.0
+    done = [b for b in bars if b["date"] != today_str[:10]] if today_str else bars[:-1]
+    prev_ma20, prev_ma144 = (sum(b["close"] for b in done[-n:]) / n if len(done) >= n else None for n in (20, 144))
 
     is_vol_expand = (vol_ratio_20d is not None and vol_ratio_20d >= 1.20) or (
         intraday_delta_pct is not None and intraday_delta_pct >= 15.0
@@ -472,6 +506,8 @@ def _classify_layer_state(
         "is_vol_expand": is_vol_expand,
         "is_vol_shrink": is_vol_shrink,
         "ma20": ma20,
+        "prev_ma20": prev_ma20,
+        "prev_ma144": prev_ma144,
         "ma60": ma60,
         "prev_high": tech.get("prev_high"),
         "prev_close": tech.get("prev_close"),
@@ -535,6 +571,8 @@ def evaluate_market_regime(
         "below_ma144": idx_layer["below_ma144"],
         "break_kind": idx_layer["break_kind"],
         "index_ma20": idx_layer["ma20"],
+        "index_prev_ma20": idx_layer["prev_ma20"],
+        "index_prev_ma144": idx_layer["prev_ma144"],
         "index_ma60": idx_layer["ma60"],
         "index_prev_high": idx_layer["prev_high"],
         "index_prev_close": idx_layer["prev_close"],

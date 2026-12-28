@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import time
 from collections import deque
-from typing import Callable, Deque, Dict, Iterable, List, Optional, Set, Tuple
+from dataclasses import replace
+from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Set, Tuple
 
 from app.portfolio import PriceAlert, get_today_str
 from app.quote_service import INDEX_LABEL_MAP, Ma55Snapshot, MarketVolumeSnapshot, Quote, VolumeTrend, is_etf_or_fund
@@ -255,6 +256,28 @@ class MoveWatcher:
                 buf.clear()
                 buf.append((now, q.price))
         return out
+
+
+# 云端 2026-12-11 写死在默认配置里的箱体（代码、上沿、下沿），同步下来成了一条预警，没人设过，也一直没变
+OLD_BOX = ("sh588170", 0.831, 0.766)
+
+
+def rules_now(alerts: List[PriceAlert], brief: Dict[str, Any]) -> List[PriceAlert]:
+    """现在用哪些预警规则：自己设的照旧，关掉的还是关着；云端写死的旧箱体不用了，主标的没设过的那一边，用云端现在的箱体。"""
+    code, high, low = OLD_BOX
+    mine = [a for a in alerts if a.code == code]
+    out = list(alerts)
+    if any(a.high_price == high for a in mine) and any(a.low_price == low for a in mine):
+        out = [
+            replace(a, high_price=None if a.high_price == high else a.high_price, low_price=None if a.low_price == low else a.low_price) if a.code == code and a.enabled else a
+            for a in alerts
+        ]
+    if "levels_auto" in brief:  # 老服务器给的还是写死的数
+        code = str(brief.get("symbol_code") or "")
+        own = [a for a in out if a.code == code]
+        top, bottom = (float(brief.get(k) or 0) or None for k in ("box_high", "box_low"))
+        out.append(PriceAlert(code=code, high_price=None if any(a.high_price for a in own) else top, low_price=None if any(a.low_price for a in own) else bottom))
+    return out
 
 
 class AlertEngine:

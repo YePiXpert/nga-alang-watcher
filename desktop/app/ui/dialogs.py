@@ -36,7 +36,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.market_view import price_digits
 from app import paths
+from app.alerts import rules_now
 from app.hotkey import parse_hotkey
 from app.portfolio import ORB_STYLES, AppConfig, FeeRates, PriceAlert, detect_security_type, estimate_trade_fee
 from app.quote_service import AVAILABLE_INDICES, BEIJING_TZ, Quote, SearchHit, fetch_quotes, normalize_a_share_code, search_securities
@@ -2019,12 +2021,13 @@ class AlertDialog(_Dialog):
 
     KINDS = (("high", "价格涨到", "元"), ("low", "价格跌到", "元"), ("pct", "涨跌幅超过", "%"))
 
-    def __init__(self, store: Store, quotes: Dict[str, Quote], palette: Palette, code: str, parent: Optional[QWidget] = None) -> None:
+    def __init__(self, store: Store, quotes: Dict[str, Quote], palette: Palette, code: str, parent: Optional[QWidget] = None, brief: Optional[dict] = None) -> None:
         super().__init__(palette, "预警", parent)
         self.store = store
         self.code = code
         self._quotes: Dict[str, Quote] = dict(quotes or {})
-        existing = [a for a in store.config.alerts if a.code == code]
+        existing = [a for a in rules_now(store.config.alerts, {}) if a.code == code and (a.high_price or a.low_price or a.pct_limit)]
+        live = next((a for a in rules_now([], brief or {}) if a.code == code and a.high_price and a.low_price), None)
 
         self.title_extra.addStretch(1)
         self.btn_clear = _link("全部关掉", danger=True, tip="删掉这只股票的所有预警")
@@ -2062,7 +2065,11 @@ class AlertDialog(_Dialog):
                     ed.setText(f"{val:g}")
                     tog.setChecked(bool(a.enabled) or tog.isChecked())
 
-        self.lbl_info = _label("交易时间里跟着行情检查，同一个条件一天只提醒一次。提醒条的标题可以在设置里改成不显眼的字。", "hint", wrap=True)
+        info = "交易时间里跟着行情检查，同一个条件一天只提醒一次。提醒条的标题可以在设置里改成不显眼的字。"
+        if live is not None:
+            d = price_digits(code)
+            info += f"涨到和跌到不填的话，用云端跟着行情算的箱体，现在是 {live.low_price:.{d}f} 到 {live.high_price:.{d}f}。"
+        self.lbl_info = _label(info, "hint", wrap=True)
         f.add(self.lbl_info, 10)
         self.lbl_status = _label("", "hint", wrap=True)
         self.status_row = f.add(self.lbl_status, 6)

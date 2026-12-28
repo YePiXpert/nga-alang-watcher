@@ -53,6 +53,7 @@ class TestWebFrontend(unittest.TestCase):
         cfg = watcher.default_config()
         cfg["web"]["password"] = "secret123"
         cfg["web"]["auto_start"] = False
+        cfg["sentinel"].update({"levels_auto": False, **SNAPSHOT["targets"]})
         watcher.save_config(base / "config.json", cfg)
         cls.manager = web_ui.MonitorManager(base, base / "config.json")
         cls.manager.sentinel_snapshot = json.loads(json.dumps(SNAPSHOT))

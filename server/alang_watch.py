@@ -19,6 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import logging
+import math
 from pathlib import Path
 import re
 import threading
@@ -66,6 +67,7 @@ HEAD_BACK = "做T：卖掉的，可以接回"  # 今天先叫过卖的，再叫�
 NOT_BOUGHT = "程序没有记着要卖的那一笔，这句是说给低位接过的人的。没接过别拿底仓去卖，他说「没有抄底进去的人没有做T的资格」（#160）。"
 UNHEARD = "{} 提醒买的那条没推到手机上，这句是说给低位接过的人的。没接过别拿底仓去卖，他说「没有抄底进去的人没有做T的资格」（#160）。"
 BACK = "今天 {} 提醒过卖，这句是说给那时候卖了的人的：接回来，今天这次T就做完了，不再叫卖，他说「一天就一次」（#1378）。没卖过、这时候新买的，程序不盯，卖点要自己看。"
+CUT = "止损：照他 3月5日说的（旧1104），今天买的，13 个交易日里跌破 {:.3f} 没收回来就走。这是最近 5 天最低再往下 3%，往前找 5 天是程序定的。底仓他不看价格，看份额（#2790）。"
 CHASING = "170 现在 {}，离今天最高点 {}，别追高。他说「当你们选择追高进来之后 无论后面是涨还是跌 你的钱大概会亏出去」（#2578）。"
 CAUTION = "AI 按他的话推演，不是他本人说的，会错。"
 
@@ -191,6 +193,8 @@ class AlangWatch:
         self._sessions: list[str] = []  # 最近的交易日，今天之前的
         self.problem = ""
         self.values: dict[str, Any] = {}
+        self._lines: dict[str, dict[str, float]] = {}  # 盘中跟着现价动的关键价位
+        self._stop: float | None = None  # 今天买的，止损放在哪
         self.seen: datetime | None = None
         self.doc = read_json_dict(path)
         self.doc.setdefault("posts", [])
@@ -216,7 +220,7 @@ class AlangWatch:
                 return self._lost(now)
         tape, ticket = self.tape.at(now, bursts), self.doc["ticket"]
         tape.bought = ticket["slot"] if ticket and ticket["date"] == f"{now:%Y-%m-%d}" else -1
-        values = facts.measure(tape)
+        values, stop = facts.measure(tape), facts.buy_stop(tape, facts.T170)
         with self._lock:
             self.problem = ""
             self._sessions = [b.at for b in tape.daily.get(facts.SH, [])]
@@ -224,7 +228,7 @@ class AlangWatch:
             self._mark_t(values)
             self._mark_on(now, values)
             fresh = self._keep_posts(posts, now)
-            self.values, self.seen = values, now
+            self.values, self.seen, self._stop = values, now, stop
             alerts: list[Alert] = []
             if f"{now:%H:%M}" < CLOSED:
                 alerts = self._back(now) + self._take_answer(now, values) + self._mind_risk(now, values) + self._check_plans(now, values) + self._mind_sell(now, values, ai_cfg)
@@ -365,10 +369,14 @@ class AlangWatch:
         return {_plan_key(b): b for b in self.book.board if b.get("kind") in alang_score.WANT and not b.get("bought") and all(c["m"] != "t_open" for c in b["if"])}
 
     def _mark_daily(self, tape: facts.Tape) -> bool:
-        """按最近一次收盘算的几个数：关键价位，和上证连着几天站上他说的点位。存着，不开盘的时候也看得到。返回变没变。"""
-        bars = {k: facts.closed_bars(tape, code) for k, code in (("t", facts.T170), ("sh", facts.SH))}
+        """按最近一次收盘算的几个数：关键价位，和上证连着几天站上他说的点位。存着，不开盘的时候也看得到。返回变没变。
+        盘中跟着现价动的那一份不存，收盘以后也不用它。"""
+        codes = {"t": facts.T170, "sh": facts.SH}
+        bars = {k: facts.closed_bars(tape, code) for k, code in codes.items()}
         if not all(bars.values()):
             return False
+        self._lines = {k: facts.key_levels(bars[k], facts.price_now(tape, code)) for k, code in codes.items()}
+        self._lines["t"].update(facts.t_levels(tape, facts.T170))
         new: dict[str, Any] = {"date": bars["sh"][-1].at, "close": {k: b[-1].close for k, b in bars.items()}, "levels": {k: facts.key_levels(b) for k, b in bars.items()}}
         if size := self.book.size:
             new["stood"], new["reached"] = facts.days_above(bars["sh"], size["level"], size["days"], size["since"])
@@ -633,8 +641,9 @@ class AlangWatch:
         self._mark_t(values)  # 做T到哪一步变了，后面接着判断的都要用新的
         if full:
             return []
-        buying = [*self._buy_points(values, f"{now:%H:%M}"), f"仓位：{self._size_text()}" if self.book.size else ""] if "加仓" in acts else []
-        lines = [t for t in (text, *buying, *self._side_notes(alone, acts, values), *score) if t]
+        buying = [*self._buy_points(values, f"{now:%H:%M}"), CUT.format(self._stop) if self._stop else "", f"仓位：{self._size_text()}" if self.book.size else ""] if "加仓" in acts else []
+        leave = self._exit_text(self.doc["ticket"]) if "T进" in acts and not back and price else ""
+        lines = [t for t in (text, leave, *buying, *self._side_notes(alone, acts, values), *score) if t]
         if quote:
             lines.append(f"他的原话（{quote['at'][5:16]} {quote['src']}）：「{quote['q']}」")
         quotes = [f"{name} {facts.show(facts.METRIC[p], values[p])}（{facts.show(facts.METRIC[c], values[c])}）" for name, p, c in (("170", "t_price", "t_pct"), ("大光", "dg_price", "dg_pct")) if p in values and c in values]
@@ -706,6 +715,22 @@ class AlangWatch:
         held = ai.points(self.book, values, clock, "buy")
         short = [n for n in names if n not in held]
         return [f"他提过的买入条件，到了 {len(held)} 个：{'、'.join(held)}{'；没到：' + '、'.join(short) if short else ''}。"] if held else []
+
+    def _exits(self, ticket: dict[str, Any]) -> dict[str, tuple[float, str]]:
+        """提醒买的那一笔，到哪个价走，是他哪一条说的：涨够几个点，和跌破买的时候的当天最低。规矩里没有的就没有。"""
+        said = {(c["m"], c["op"]): (c["v"], b["quote"]["src"]) for b in self.book.board if b.get("bought") for c in b["if"]}
+        out = {}
+        if ("t_gain", ">=") in said:
+            want, src = said["t_gain", ">="]  # 涨幅只看到小数点后两位，差半分也算到了
+            out["goal"] = (math.ceil(ticket["price"] * (1 + (want - 0.005) / 100) * 1000 - 1e-6) / 1000, f"+{want:g}%，{src}")
+        if ("t_stop", "=") in said:
+            out["stop"] = (ticket["low"], f"买的时候的当天最低，放量跌破才走，{said['t_stop', '='][1]}")
+        return out
+
+    def _exit_text(self, ticket: dict[str, Any]) -> str:
+        names = {"goal": "止盈", "stop": "止损"}
+        told = [f"{names[k]}看 {at:.3f}（{why}）" for k, (at, why) in self._exits(ticket).items()]
+        return "，".join(told) + "。" if told else ""
 
     def _side_notes(self, alone: str, acts: list[str], values: dict[str, Any]) -> list[str]:
         """容易理解错的两句，由程序补上：没提醒过买就说卖，是对谁说的；买入条件到的时候已经涨上去了。"""
@@ -789,13 +814,13 @@ class AlangWatch:
                 "risk": [{"name": b["name"], "note": b.get("note", ""), "quote": b["quote"]} for b in self._risks(now, self.values)] if today else [],
                 "plans": [self._plan_out(p, clock) for p in self.doc.get("plans", [])] if today else [],
                 "board": [self._board_out(b, clock) for b in ai.board_now(self.book, clock, self.values)],
-                "bought": {"date": ticket["date"], "at": ticket["at"], "price": ticket["price"], "gain": self.values.get("t_gain")} if ticket else None,
+                "bought": {**{k: ticket[k] for k in ("date", "at", "price")}, "gain": self.values.get("t_gain"), **{k: at for k, (at, _) in self._exits(ticket).items()}} if ticket else None,
                 "log": list(reversed(self.doc.get("log", []))) if today else [],
                 "spent": {"calls": self.doc["calls"], "yuan": round(self.doc["yuan"], 2)} if today else {"calls": 0, "yuan": 0.0},
                 "fast": {"name": name_of(fast["base_url"]), "calls": self.doc.get("fast", 0) if today else 0, "why": self._fast_why if usual(ai_cfg) else ""} if fast else None,
                 "past": self.doc["past"][:PAST_DAYS],
                 "size": {"text": self._size_text(), "note": self.book.size["note"], "quotes": self.book.size["quotes"]} if self.book.size else None,
-                "levels": self._levels_out(),
+                "levels": self._levels_out(now),
                 "score": self.score.page(self._judged()),
                 "rules": len(self.book.rules),
                 "rules_to": self.book.until,
@@ -860,15 +885,16 @@ class AlangWatch:
         once = f"{_day(reached)}满过 {days} 天，后来又跌回去了，他没说过跌回去怎么办。" if reached else ""
         return f"{rule}{once}现在 {stood} 天，{_day(seen['date'])}收在 {seen['close']['sh']:.0f}。"
 
-    def _levels_out(self) -> dict[str, Any] | None:
-        """关键价位，和现价比它高还是低；没在看盘就拿最近一次收盘比。"""
+    def _levels_out(self, now: datetime) -> dict[str, Any] | None:
+        """关键价位，和现价比它高还是低。盘中跟着现价动；收了盘、还没开盘的时候，按最近一次收盘算。"""
         seen = self.doc.get("daily")
         if not seen or not self.book.lines:
             return None
-        price = {k: self.values.get(f"{k}_price") or seen["close"][k] for k in ("t", "sh")}
-        cell = lambda k, at: {"at": at, "gap": round((price[k] / at - 1) * 100, 1)}  # noqa: E731
-        both = {name: {k: seen["levels"][k].get(name) for k in price} for name in seen["levels"]["t"]}
-        return {"date": seen["date"], "rows": [{"name": name, **{k: cell(k, at) for k, at in one.items()}} for name, one in both.items() if all(one.values())], **self.book.lines}
+        live = bool(self._lines) and self.doc["date"] == f"{now:%Y-%m-%d}" > seen["date"] and f"{now:%H:%M}" < CLOSED
+        lines = self._lines if live else seen["levels"]
+        price = {k: (live and self.values.get(f"{k}_price")) or close for k, close in seen["close"].items()}
+        cell = lambda k, at: {"at": at, "gap": round((price[k] / at - 1) * 100, 1)} if at else None  # noqa: E731
+        return {"date": seen["date"], "live": live, "rows": [{"name": name, **{k: cell(k, lines[k].get(name)) for k in lines}} for name in lines["t"]], **self.book.lines}
 
     def _plan_out(self, plan: dict[str, Any], clock: str) -> dict[str, Any]:
         return {

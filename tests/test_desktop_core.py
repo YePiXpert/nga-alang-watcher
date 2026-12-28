@@ -13,7 +13,7 @@ for _p in (str(_REPO / "desktop"), str(_REPO)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from app.alerts import AlertEngine, Ma55Watcher, MoveWatcher, VolumeInflectionWatcher
+from app.alerts import AlertEngine, Ma55Watcher, MoveWatcher, VolumeInflectionWatcher, rules_now
 from app.hotkey import parse_hotkey
 from app.portfolio import (
     AppConfig,
@@ -381,6 +381,25 @@ class TestCoreLogic(unittest.TestCase):
         out3 = engine.evaluate(quotes, rules, disguise_title="日程提醒", stealth=True, today="2026-11-24")
         self.assertEqual(len(out3), 2)
         self.assertIn("#0036", out3[0][1])
+
+    def test_the_old_box_gives_way_to_the_live_one(self) -> None:
+        old = PriceAlert(code="sh588170", high_price=0.831, low_price=0.766)
+        brief = {"symbol_code": "sh588170", "levels_auto": True, "box_low": 0.70, "box_high": 0.81, "stop_loss": 0.679}
+
+        def sides(alerts: list, now: dict) -> list:
+            return [(a.high_price, a.low_price, a.pct_limit) for a in rules_now(alerts, now) if a.high_price or a.low_price or a.pct_limit]
+
+        self.assertEqual(sides([old], brief), [(0.81, 0.70, None)])
+        self.assertEqual(sides([old], {}), [], "连不上云端，也不再拿写死的数来画")
+        split = [PriceAlert("sh588170", high_price=0.831), PriceAlert("sh588170", low_price=0.766), PriceAlert("sh588170", pct_limit=3.0)]
+        self.assertEqual(sides(split, brief), [(None, None, 3.0), (0.81, 0.70, None)], "在预警窗口里存过一次的，拆成了几条")
+        self.assertEqual(sides([PriceAlert("sh588170", low_price=0.65)], brief), [(None, 0.65, None), (0.81, None, None)], "自己设的价不动，没设的那一边用云端的")
+        self.assertEqual(sides([PriceAlert("sh588170", high_price=0.75)], brief), [(0.75, None, None), (None, 0.70, None)])
+        off = rules_now([PriceAlert("sh588170", enabled=False, high_price=0.831), PriceAlert("sh588170", low_price=0.766)], brief)
+        self.assertEqual([(a.high_price, a.low_price) for a in off if a.enabled and (a.high_price or a.low_price)], [(None, 0.70)], "自己关掉的那一边，换了新数也还是关着")
+        self.assertEqual(sides([PriceAlert("sh588170", low_price=0.766)], {}), [(None, 0.766, None)], "只有一边一样，是自己设的")
+        self.assertEqual(sides([PriceAlert("sh600036", high_price=0.831, low_price=0.766)], {"box_low": 0.768, "box_high": 0.831}), [(0.831, 0.766, None)], "别的股票不管；老服务器给的也是写死的，不用")
+        self.assertEqual((old.high_price, old.low_price), (0.831, 0.766), "存着的记录不改，不然会当成改动同步出去")
 
     def test_format_orb_money(self) -> None:
         self.assertEqual(format_orb_money(-32.8), "-33")

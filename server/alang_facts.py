@@ -18,7 +18,7 @@ import statistics
 from typing import Any, Iterable
 from urllib import request as urllib_request
 
-from core import market_data
+from core import market_data, strategy
 
 DAGUANG = "sz300308"
 T170 = "sh588170"
@@ -560,10 +560,25 @@ def days_above(bars: Iterable[Bar], level: float, want: int, since: str) -> tupl
     return count, first
 
 
-def key_levels(bars: list[Bar]) -> dict[str, float]:
-    """下一次收盘要看的几个价：收在多少以上才算站上 20 日线（他说的中轨）、5 日线，和前一天的最高、最低。"""
-    lines = {f"{n} 日线": statistics.fmean(b.close for b in bars[1 - n :]) for n in LEVEL_DAYS if len(bars) >= n}
+def key_levels(bars: list[Bar], price: float | None = None) -> dict[str, float]:
+    """20 日线（他说的中轨）、5 日线，和前一天的最高、最低。盘中给上现价，两条日线就跟着动，和行情软件上看到的一样。"""
+    closes = [b.close for b in bars] + ([price] if price else [])
+    lines = {f"{n} 日线": statistics.fmean(closes[-n:]) for n in LEVEL_DAYS if len(closes) >= n}
     return {k: round(v, 3) for k, v in {**lines, "前一天最高": bars[-1].high, "前一天最低": bars[-1].low}.items()} if bars else {}
+
+
+def t_levels(tape: Tape, code: str) -> dict[str, float]:
+    """今天做T看的两个价：最高往下、最低往上 3%。他说「不管上去还是下来都是对于ETF来说3%就是极限了」（#2858）。"""
+    high, low = today_high(tape, code), today_low(tape, code)
+    return {"当天最高 −3%": round(high * 0.97, 3), "当天最低 +3%": round(low * 1.03, 3)} if high and low else {}
+
+
+def buy_stop(tape: Tape, code: str) -> float | None:
+    """今天买的，止损放在哪。和「盘面」那张表同一个算法。"""
+    price, low = price_now(tape, code), today_low(tape, code)
+    if not price or not low:
+        return None
+    return strategy.entry_stops([*((b.at, b.low) for b in _past(tape, code)), (f"{tape.now:%Y-%m-%d}", low)], price)[0]["stop"]
 
 
 # ---------------------------------------------------------------- 指标表

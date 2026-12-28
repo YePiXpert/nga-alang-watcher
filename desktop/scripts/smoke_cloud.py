@@ -33,7 +33,7 @@ def run_smoke(out_dir: Path) -> list[Path]:
         store.set_account(principal=100000.0, cash=5226.14, note="smoke")
         store.set_position("sh588170", 110000, 0.8013, name="科创半导体ETF")
         store.set_position("sz300570", 100, 131.2925, name="太辰光")
-        store.config.alerts = [PriceAlert(code="sh588170", enabled=True, high_price=0.831, low_price=0.766)]
+        store.config.alerts = [PriceAlert(code="sz300570", enabled=True, high_price=140.0, low_price=125.0)]
         store.config.watchlist = ["sz300308", "sh688012"]
         store.save_config()
 
@@ -54,8 +54,12 @@ def run_smoke(out_dir: Path) -> list[Path]:
                 "symbol_name": "科创半导体ETF",
                 "symbol_price": 0.821,
                 "symbol_chg": 0.37,
-                "signal_light": "caution",
-                "signal_text": "近高抛 0.831",
+                "signal_light": "neutral",
+                "signal_text": "偏强运行",
+                "levels_auto": True,
+                "box_low": 0.79,
+                "box_high": 0.835,
+                "stop_loss": 0.766,
                 "sentiment": {"score": 62, "label": "回暖", "summary": "情绪62分(回暖) | 涨停54 跌停20 炸板22%"},
                 "market_volume": {"total_amount_yi": 14820.0, "vol_trend_label": "↗缩转放"},
             },
@@ -64,7 +68,7 @@ def run_smoke(out_dir: Path) -> list[Path]:
                     "id": 12,
                     "time_str": "2026-12-16 14:30:10",
                     "category": "sentinel",
-                    "title": "[高抛区] 科创半导体ETF 触及 箱体上沿 0.831",
+                    "title": "[高抛区] 科创半导体ETF 触及 BOLL上轨 0.824",
                     "body": "当前 0.821 (+0.37%)，上方逼近压力区。",
                     "ai_brief": "中际旭创拉升抽血，可逢高先把机动仓减回底仓。",
                 },

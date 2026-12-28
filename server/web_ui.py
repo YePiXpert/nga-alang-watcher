@@ -974,6 +974,7 @@ class MonitorManager:
                 "config": self.get_sentinel_config(),
                 "snapshot": dict(self.sentinel_snapshot),
                 "key_levels": market_view.build_key_levels(self.sentinel_snapshot),
+                "lines": market_view.explain_lines(self.sentinel_snapshot),
                 "position_gauge": market_view.build_position_gauge(self.sentinel_snapshot),
                 "ai_summary": _with_blocks(self.latest_ai_summary),
                 "nightly_review": _with_blocks(self.latest_nightly_review),
@@ -1220,6 +1221,7 @@ class MonitorManager:
             "enable_market_volume_alert",
             "enable_t_window_alerts",
             "enable_profit_guard_alert",
+            "levels_auto",
             "push_alerts",
             "nightly_review_enabled",
             "nightly_review_push",
@@ -1386,16 +1388,7 @@ class MonitorManager:
             "pnl_pct": pnl_pct,
             "pos_pct": round((total_mkt / total_a * 100.0) if total_a > 0 else 0.0, 1),
         }
-        snap["targets"] = {
-            "box_low": float(s_cfg.get("box_low", 0.766)),
-            "box_high": float(s_cfg.get("box_high", 0.831)),
-            "stop_loss": float(s_cfg.get("stop_loss", 0.753)),
-            "b_confirm_level": float(s_cfg.get("b_confirm_level", 3700.0)),
-            "index_support": float(s_cfg.get("index_support", 3600.0)),
-            "gauge_shrink_yi": float(s_cfg.get("gauge_shrink_yi", 135.0)),
-            "gauge_pullback_pct": float(s_cfg.get("gauge_pullback_pct", 3.0)),
-            "core_premises": str(s_cfg.get("core_premises", "") or "").strip(),
-        }
+        snap["targets"] = sentinel.build_targets(s_cfg, snap)
         self.sentinel_snapshot = snap
         sentinel.save_sentinel_snapshot(self.sentinel_snapshot_path, snap)
 
@@ -1461,9 +1454,8 @@ class MonitorManager:
 
         price = float(sym.get("price") or 0)
         chg = float(sym.get("chg_pct") or 0)
-        stop = float(s_cfg.get("stop_loss", 0.753) or 0)
-        box_low = float(s_cfg.get("box_low", 0.766) or 0)
-        box_high = float(s_cfg.get("box_high", 0.831) or 0)
+        tgt = sentinel.build_targets(s_cfg, snap)
+        stop, box_low, box_high = tgt["stop_loss"], tgt["box_low"], tgt["box_high"]
 
         reg = snap.get("regime") or {}
         t_sig = snap.get("intraday_t") or {}
@@ -1478,9 +1470,9 @@ class MonitorManager:
             elif str(reg.get("effective_state") or "") == "RISK":
                 light, sig_text = "danger", f"RISK·{reg.get('break_kind') or '控仓≤30%'}"
             elif box_high > 0 and price >= box_high * 0.996:
-                light, sig_text = "caution", f"近高抛 {box_high:.3f}"
+                light, sig_text = ("neutral", f"近箱顶 {box_high:.3f}") if tgt["auto"] else ("caution", f"近高抛 {box_high:.3f}")
             elif box_low > 0 and price <= box_low * 1.004:
-                light, sig_text = "bull", f"近低吸 {box_low:.3f}"
+                light, sig_text = ("neutral", f"近箱底 {box_low:.3f}") if tgt["auto"] else ("bull", f"近低吸 {box_low:.3f}")
             elif chg >= 1.5:
                 light, sig_text = "bull", "偏强运行"
 
@@ -1509,6 +1501,7 @@ class MonitorManager:
             "symbol_chg": chg,
             "index_price": float(idx.get("price") or 0),
             "index_chg": float(idx.get("chg_pct") or 0),
+            "levels_auto": tgt["auto"],
             "box_low": box_low,
             "box_high": box_high,
             "stop_loss": stop,
@@ -1564,6 +1557,7 @@ class MonitorManager:
             nightly = dict(self.latest_nightly_review)
             cur_rev = int(s_cfg.get("sync_revision", 0) or 0)
             snap = dict(self.sentinel_snapshot)
+            tgt = sentinel.build_targets(s_cfg, snap)
         return {
             "ok": True,
             "state_revision": cur_rev,
@@ -1585,10 +1579,11 @@ class MonitorManager:
             "sentinel_config": {
                 "symbol": s_cfg.get("symbol"),
                 "symbol_name": s_cfg.get("symbol_name"),
-                "box_low": s_cfg.get("box_low"),
-                "box_high": s_cfg.get("box_high"),
-                "stop_loss": s_cfg.get("stop_loss"),
-                "b_confirm_level": s_cfg.get("b_confirm_level"),
+                "levels_auto": tgt["auto"],
+                "box_low": tgt["box_low"],
+                "box_high": tgt["box_high"],
+                "stop_loss": tgt["stop_loss"],
+                "b_confirm_level": tgt["b_confirm_level"],
                 "core_premises": s_cfg.get("core_premises", ""),
             },
         }

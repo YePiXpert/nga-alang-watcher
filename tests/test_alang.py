@@ -131,19 +131,30 @@ class TestFacts(unittest.TestCase):
         t.today[DAGUANG].volumes = {s: v * 100 for s, v in t.today[DAGUANG].volumes.items()}
         self.assertAlmostEqual(facts.vs_average(t, DAGUANG), (106 / 103 - 1) * 100, delta=0.05, msg="科创板个股的成交量给的是股")
 
-    def test_prices_to_look_at_for_the_next_close(self) -> None:
+    def test_daily_lines_follow_the_price(self) -> None:
         past = [Bar(f"2026-12-{d:02d}", c, c, c + 1, c - 1) for d, c in zip(range(1, 24), [100.0] * 18 + [110, 120, 130, 140, 150])]
         t = tape("14:59", **{SH: day(TODAY, 150, 0)})
         t.daily = {SH: [*past, Bar(TODAY, 1, 1, 1, 1)]}  # 日K里有没走完的今天，不要
         self.assertEqual(facts.closed_bars(t, SH), past)
-        got = facts.key_levels(past)
-        self.assertEqual(got, {"20 日线": round((100 * 14 + 650) / 19, 3), "5 日线": 135.0, "前一天最高": 151, "前一天最低": 149})
-        self.assertAlmostEqual((got["5 日线"] + 120 + 130 + 140 + 150) / 5, got["5 日线"], msg="正好收在这个价，就正好在线上")
-        self.assertEqual(facts.key_levels([]), {})
+        self.assertEqual(facts.key_levels(past), {"20 日线": 107.5, "5 日线": 130.0, "前一天最高": 151, "前一天最低": 149}, "收盘的")
+        self.assertEqual(facts.key_levels(past, 140), {"20 日线": 109.5, "5 日线": 136.0, "前一天最高": 151, "前一天最低": 149}, "把现价当成今天的收盘，和行情软件上一样")
+        self.assertEqual(facts.key_levels(past, 135)["5 日线"], 135.0, "价格正好在线上")
+        self.assertEqual((facts.key_levels([]), facts.key_levels([], 140)), ({}, {}))
         t = tape("15:00", **{SH: day(TODAY, 150, line({"09:30": 0, "10:30": 4, "15:00": 2}))})
         t.daily = {SH: past}
         last = facts.closed_bars(t, SH)[-1]
         self.assertEqual((last.at, last.close, last.high, last.low), (TODAY, 153.0, 156.0, 150.0), "收盘以后，今天也算")
+
+    def test_prices_that_move_with_the_day(self) -> None:
+        t = tape("10:30", **{T170: day(TODAY, 0.700, line({"09:30": 0, "10:00": 2, "10:30": -2}))})
+        self.assertEqual(facts.t_levels(t, T170), {"当天最高 −3%": round(0.714 * 0.97, 3), "当天最低 +3%": round(0.686 * 1.03, 3)})
+        t.daily = {T170: [Bar(f"2026-12-{d}", 0.7, 0.7, 0.72, low) for d, low in (("17", 0.60), ("18", 0.69), ("21", 0.70), ("22", 0.70), ("23", 0.69))]}
+        self.assertEqual(facts.buy_stop(t, T170), round(0.686 * 0.97, 4), "今天的最低也算进去；12-17 那天已经出了 5 天")
+        t.lows[T170] = 0.68
+        self.assertEqual(facts.buy_stop(t, T170), round(0.68 * 0.97, 4), "今天又跌出新低，跟着往下")
+        t.lows[T170], t.daily[T170][3] = 0.70, Bar("2026-12-22", 0.7, 0.7, 0.72, 0.65)
+        self.assertEqual(facts.buy_stop(t, T170), round(0.65 * 0.97, 4))
+        self.assertEqual((facts.buy_stop(tape("10:30"), T170), facts.t_levels(tape("10:30"), T170)), (None, {}))
 
     def test_days_closed_above_a_level(self) -> None:
         def count(*closes: float) -> tuple[int, str]:
@@ -1075,13 +1086,13 @@ class FakeTape:
     def __init__(self) -> None:
         self.values: dict = {"vol_gap": 420, "t_price": 1.0, "t_pct": 0.5, "dg_price": 380.0, "dg_pct": 1.0, "lead": "都没有"}
         self.values.update({"vol_turn": "缩转放", "t_second": "否", "dg_new_low": "否"})  # 做T买的条件到着，卖的没到
-        self.ok, self.closed, self.daily = True, False, {}
+        self.ok, self.closed, self.daily, self.today = True, False, {}, {}
 
     def update(self, now: datetime) -> bool:
         return self.ok
 
     def at(self, now: datetime, bursts: list) -> Tape:
-        self.tape = Tape(now, daily=self.daily)
+        self.tape = Tape(now, self.today, daily=self.daily)
         return self.tape
 
 
@@ -1183,6 +1194,7 @@ class TestLoop(LoopCase):
         self.assertEqual([a.title[7:] for a in alerts], ["做T：低位接过的，该卖了", "做T：卖掉的，可以接回"])
         self.assertIn("没有抄底进去的人没有做T的资格", alerts[0].body, "没提醒过买的，说清楚这句是给谁的")
         self.assertNotIn("没有做T的资格", alerts[1].body)
+        self.assertNotIn("止损看", alerts[1].body, "接回就算做完，不盯了")
         self.assertIn("\n今天 10:00 提醒过卖，这句是说给那时候卖了的人的", alerts[1].body)
 
     def sell_then_buy(self, *more: str) -> list[aw.Alert]:
@@ -1251,7 +1263,7 @@ class TestLoop(LoopCase):
         names = lambda: [b["name"] for b in self.watch.payload(at("10:00:13"), {})["board"]]  # noqa: E731
         self.assertEqual({k: self.watch.values[k] for k in ("t_open", "t_gain", "t_stop")}, {"t_open": "上午的", "t_gain": 0.0, "t_stop": "否"})
         self.assertIn("跌破买入时的最低", names())
-        self.assertEqual(self.watch.payload(at("10:00:13"), {})["bought"], {"date": TODAY, "at": "10:00", "price": 1.0, "gain": 0.0})
+        self.assertEqual(self.watch.payload(at("10:00:13"), {})["bought"], {"date": TODAY, "at": "10:00", "price": 1.0, "gain": 0.0, "stop": 0.9804}, "规矩里没有涨够几个点的，就只有止损")
         self.replies = [answer(plans=[], t="该卖了")] * 2
         self.tape.values.update({"t_price": 0.979, "vol_turn": "没有"})
         titles = [a.title for a in self.run_loop("10:00:15", "10:00:45")]
@@ -1259,6 +1271,24 @@ class TestLoop(LoopCase):
         self.assertEqual(self.watch.values["t_open"], "买卖都做完了", "提醒过卖，这一笔就结束了")
         self.assertNotIn("跌破买入时的最低", names())
         self.assertIsNone(self.watch.payload(at("10:00:50"), {})["bought"])
+
+    def test_says_at_which_price_to_leave_the_t(self) -> None:
+        self.watch.book.board.append({"kind": "t_sell", "bought": True, "name": "涨够了", "if": [{"m": "t_gain", "op": ">=", "v": 3}], "quote": {"q": "3个点左右都可以", "at": "2026-08-25 10:25", "src": "#484"}})
+        self.tape.values["t_low"] = 2.0
+        self.replies = [answer(plans=[], t="可以买")] * 2
+        (buy,) = self.run_loop("10:00:00", "10:00:12")
+        self.assertIn("\n止盈看 1.030（+3%，#484），止损看 0.980（买的时候的当天最低，放量跌破才走，#699）。\n", buy.body)
+        got = self.watch.payload(at("10:00:13"), {})["bought"]
+        self.assertEqual((got["goal"], got["stop"]), (1.03, 0.9804))
+        self.tape.values["t_price"] = 1.03
+        self.run_loop("10:00:15", "10:00:15")
+        self.assertGreaterEqual(self.watch.values["t_gain"], 3, "到了这个价，他那条卖点就到")
+        self.watch.book = ai.load_book()
+        for price in (0.667, 0.7, 0.704, 0.715, 0.758, 1.234):
+            goal = self.watch._exits({"price": price, "low": price})["goal"][0]
+            gains = [round((p / price - 1) * 100, 2) for p in (goal - 0.001, goal)]
+            self.assertTrue(gains[0] < 3 <= gains[1], (price, goal, gains))
+        self.assertEqual(self.watch._exit_text({"price": 0.715, "low": 0.703}), "止盈看 0.737（+3%，#484），止损看 0.703（买的时候的当天最低，放量跌破才走，旧609）。")
 
     def test_the_t_it_called_is_kept_over_night_for_three_days(self) -> None:
         self.replies = [answer(plans=[], t="可以买")] * 2
@@ -1815,6 +1845,7 @@ class TestLoop(LoopCase):
         self.replies = [answer(plans=[], buy="到了")] * 9
         (add,) = self.run_loop("10:00:00", "10:00:12")
         self.assertIn("\n仓位：熊市里，总仓位只放牛市的 1/4；", add.body)
+        self.assertIn("\n止损：照他 3月5日说的（旧1104），今天买的，13 个交易日里跌破 0.102 没收回来就走。", add.body)
         self.assertIn("\n战绩（买入条件到了）：上线前拿 40 天行情试跑 1 笔，赚 1 笔，拿 5 天平均 +2.0%（随便哪天买，平均也有 +2.5%）。\n", add.body)
         self.assertEqual([(r["first"], r["how"]) for r in self.watch.score.doc["rounds"]], [("加", "")])
 
@@ -1838,6 +1869,7 @@ class TestLoop(LoopCase):
         dates = ["2026-12-11", "2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18", "2026-12-21", "2026-12-22", YESTERDAY][-len(closes) :]
         self.tape.daily = {code: [Bar(d, c * k, c * k, c * k * 1.01, c * k * 0.99) for d, c in zip(dates, closes)] for code, k in ((SH, 1.0), (T170, 0.001))}
         self.tape.values["sh_price"] = today
+        self.tape.today = {SH: day(TODAY, today), T170: day(TODAY, 0.105)}
 
     def test_how_much_to_hold(self) -> None:
         text = lambda: self.watch.payload(at("10:00:07"), {})["size"]["text"]  # noqa: E731
@@ -1867,14 +1899,19 @@ class TestLoop(LoopCase):
         self.tape.values["t_price"] = 0.105
         self.run_loop("10:00:00", "10:00:03")
         got = self.watch.payload(at("10:00:04"), {})["levels"]
-        self.assertEqual((got["date"], got["rows"][0]), (YESTERDAY, {"name": "5 日线", "t": {"at": 0.103, "gap": 1.9}, "sh": {"at": 102.5, "gap": -3.4}}), "没有 20 天日K就不列 20 日线")
-        self.assertEqual([r["name"] for r in got["rows"]], ["5 日线", "前一天最高", "前一天最低"])
+        first = {"name": "5 日线", "t": {"at": 0.103, "gap": 1.9}, "sh": {"at": 101.8, "gap": -2.8}}
+        self.assertEqual((got["date"], got["live"], got["rows"][0]), (YESTERDAY, True, first), "跟着现价动；没有 20 天日K就不列 20 日线")
+        self.assertEqual([r["name"] for r in got["rows"]], ["5 日线", "前一天最高", "前一天最低", "当天最高 −3%", "当天最低 +3%"])
+        self.assertEqual(got["rows"][3], {"name": "当天最高 −3%", "t": {"at": 0.102, "gap": 2.9}, "sh": None}, "3% 说的是 ETF，不是指数")
+        after = self.watch.payload(at("20:00:00"), {})["levels"]
+        self.assertEqual((after["live"], [r["name"] for r in after["rows"]], after["rows"][0]["sh"]), (False, ["5 日线", "前一天最高", "前一天最低"], {"at": 102.0, "gap": 7.8}), "没在盘中，就都按最近一次收盘算")
+        self.assertEqual(self.watch.payload(at("08:30:00") + timedelta(days=1), {})["levels"]["live"], False, "第二天开盘前，不能还拿昨天盘中的")
         self.watch = self.make()
         self.with_size(*[100.0] * 4, 110.0, today=99.0)
-        self.assertEqual(self.watch.payload(at("20:00:00"), {})["levels"]["rows"][0]["sh"]["gap"], 7.3, "没在看盘，就拿最近一次收盘比")
+        self.assertEqual(self.watch.payload(at("10:00:05"), {})["levels"]["live"], False, "刚重启，还没看过盘")
         self.tape.daily[SH] = self.tape.daily[SH][-3:]
         self.run_loop("10:00:06", "10:00:06")
-        self.assertEqual([r["name"] for r in self.watch.payload(at("10:00:07"), {})["levels"]["rows"]], ["前一天最高", "前一天最低"], "两边都有的才列")
+        self.assertIsNone(self.watch.payload(at("10:00:07"), {})["levels"]["rows"][0]["sh"], "少了一边的，那一格空着")
 
     def test_goes_on_after_a_restart_and_starts_over_next_day(self) -> None:
         self.replies = [answer(t="可以买")] * 2

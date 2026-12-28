@@ -2855,6 +2855,8 @@ def load_config(config_path: Path) -> dict[str, Any]:
         save_config(config_path, cfg)
         return cfg
     data = json.loads(config_path.read_text(encoding="utf-8"))
+    if isinstance(data.get("sentinel"), dict):
+        data["sentinel"] = sentinel.upgrade_lines(data["sentinel"])
     merged = default_config()
     for k, v in data.items():
         if isinstance(v, dict) and isinstance(merged.get(k), dict):

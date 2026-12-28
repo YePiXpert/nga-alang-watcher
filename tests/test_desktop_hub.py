@@ -77,6 +77,14 @@ class TestMarketModel(unittest.TestCase):
         self.assertEqual(live.headline, "已跌破止损价 0.753")
         self.assertEqual([lv["text"] for lv in live.levels if lv["broken"]], ["0.753"])
 
+    def test_lines_that_follow_the_market(self) -> None:
+        hub = _hub()
+        hub["brief"].update(levels_auto=True, stop_loss=0.679, box_low=0.70, box_high=0.81, swing_protection={"stop_13d_price": 0.679, "ma5_profit_guard": 0.755})
+        self.assertEqual(model.market_model(hub, live=(0.678, -3.0)).headline, "已跌破止损线 0.679")
+        self.assertNotIn("止盈", model.market_model(hub, live=(0.754, -1.0)).headline, "还亏着，没有止盈")
+        hub["market"]["position"]["cost_price"] = 0.70
+        self.assertEqual(model.market_model(hub, live=(0.754, -1.0)).headline, "已跌破止盈线 0.755")
+
     def test_position_over_cap_and_privacy(self) -> None:
         m = model.market_model(_hub())
         self.assertTrue(m.over)

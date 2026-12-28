@@ -18,10 +18,10 @@ from PySide6.QtWidgets import QApplication, QDialog, QHBoxLayout, QLabel, QMenu,
 
 from core.sync_schema import canonical_digest
 from app.account import AccountView, build_view
-from app.alerts import AlertEngine, Ma55Watcher, MoveWatcher, VolumeInflectionWatcher
+from app.alerts import AlertEngine, Ma55Watcher, MoveWatcher, VolumeInflectionWatcher, rules_now
 from app.cloud_client import CloudApiError, CloudClient
 from app.hotkey import GlobalHotkeyManager, HotkeySignalBridge, set_windows_autostart
-from app.portfolio import ORB_STYLES, SORT_MODES, PositionMetrics, get_today_str
+from app.portfolio import ORB_STYLES, SORT_MODES, PositionMetrics, PriceAlert, get_today_str
 from app.sync_bridge import apply_remote_sync_state, build_local_sync_state, holding_differences
 from concurrent.futures import ThreadPoolExecutor
 from app.quote_service import (
@@ -699,10 +699,10 @@ class FloaterApp(QObject):
         # 仅在连续竞价交易时段评估价格与异动预警（避免非交易时段昨日收盘价或 09:15 虚拟竞价烧掉当日冷却）
         if trading_now:
             if cloud_auth:
-                # 云端仅监控主标的箱体高/低价，其余非主标的价格预警及全部涨跌幅预警仍由桌面端本地兜底
+                # 主标的的「涨到 / 跌到」由云端提醒（server/sentinel.py 的 own_prices），其余标的的价格预警及全部涨跌幅预警仍由桌面端本地兜底
                 primary = str(getattr(s, "cloud_primary_symbol", "sh588170") or "sh588170").strip().lower()
                 local_rules = []
-                for rule in self.store.config.alerts:
+                for rule in self.price_rules():
                     if not rule.enabled:
                         continue
                     if rule.code == primary:
@@ -711,7 +711,7 @@ class FloaterApp(QObject):
                     else:
                         local_rules.append(rule)
             else:
-                local_rules = self.store.config.alerts
+                local_rules = self.price_rules()
 
             fired += self.alerts.evaluate(
                 self.quotes,
@@ -963,14 +963,26 @@ class FloaterApp(QObject):
             return VolumeTrend()
         return compute_stock_volume_trend(data)
 
+    def price_rules(self) -> List[PriceAlert]:
+        """现在生效的价格预警：自己设的，加上云端跟着行情算的箱体。"""
+        return rules_now(self.store.config.alerts, self._cloud_brief)
+
+    def cloud_stop(self, code: str) -> float:
+        """云端跟着行情算的止损线；不是主标的，或者云端还没给，就是 0。"""
+        b = self._cloud_brief
+        return float(b.get("stop_loss") or 0) if "levels_auto" in b and b.get("symbol_code") == code else 0.0
+
     def alert_levels_for(self, code: str) -> List[PriceLevel]:
-        """返回该标的已启用的涨破（压力）/ 跌破（防守）预警及 15m/60m MA55 参考线，叠加到图表上。"""
+        """返回该标的已启用的涨破（压力）/ 跌破（防守）预警、止损线及 15m/60m MA55 参考线，叠加到图表上。"""
         pal = self.palette
         q = self.quotes.get(code)
         prec = q.precision if q is not None else 2
         levels: List[PriceLevel] = []
         seen: Set[Tuple[str, float]] = set()
-        for a in self.store.config.alerts:
+        stop = self.cloud_stop(code)
+        if stop > 0:
+            levels.append(PriceLevel(price=stop, label=f"S {stop:.{prec}f}" if pal.stealth else f"止损 {stop:.{prec}f}", color=pal.t2 if pal.stealth else pal.warn))
+        for a in self.price_rules():
             if not a.enabled or a.code != code:
                 continue
             if a.low_price is not None and a.low_price > 0 and ("low", a.low_price) not in seen:
@@ -1287,7 +1299,11 @@ class FloaterApp(QObject):
                 c = pal.up if diff >= 0 else pal.down
                 ma_bits.append(f"MA{n} {_b(f'{v:.{pr}f}', c)}<span style='color:{pal.t3}'>({fmt.signed_pct(diff, 1)})</span>")
         alert_bits: List[str] = []
-        for a in self.store.config.alerts:
+        stop = self.cloud_stop(code)
+        if stop > 0:
+            buf = (q.price / stop - 1.0) * 100.0
+            alert_bits.append(f"止损 {_b(f'{stop:.{pr}f}', pal.down if buf <= 1.5 else pal.t2)}<span style='color:{pal.t3}'>({fmt.signed_pct(buf, 1)})</span>")
+        for a in self.price_rules():
             if not a.enabled or a.code != code:
                 continue
             if a.low_price is not None and a.low_price > 0:
@@ -1688,7 +1704,7 @@ class FloaterApp(QObject):
     def open_alert(self, code: str) -> None:
         from app.ui.dialogs import AlertDialog
 
-        dlg = AlertDialog(self.store, self.quotes, self.palette, code)
+        dlg = AlertDialog(self.store, self.quotes, self.palette, code, brief=self._cloud_brief)
         if self._exec(dlg) == QDialog.Accepted:
             self.alerts.reset()
             self._after_change(getattr(dlg, "message", ""), "预警已保存")
