@@ -1719,6 +1719,11 @@ input[aria-invalid="true"] {
   font-size: 15px;
 }
 
+.wolf-why .wolf-size {
+  color: var(--t2);
+  font-size: 15px;
+}
+
 .wolf summary .icon {
   color: var(--t3);
   transition: rotate 0.15s;
@@ -1811,6 +1816,84 @@ input[aria-invalid="true"] {
 
 .wolf-how p {
   margin: 0;
+}
+
+.wolf-part {
+  display: grid;
+  gap: 8px;
+  padding-bottom: 14px;
+}
+
+.wolf-part > p:not(.note) {
+  color: var(--t2);
+  font-size: 15px;
+}
+
+.wolf-part .wolf-quote {
+  margin: 0;
+}
+
+.wolf-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 15px;
+}
+
+.wolf-table th,
+.wolf-table td {
+  padding: 7px 0 7px 8px;
+  border-bottom: 1px solid var(--line);
+  text-align: right;
+  vertical-align: top;
+}
+
+.wolf-table th {
+  color: var(--t2);
+  font-size: 14px;
+  font-weight: 400;
+}
+
+.wolf-table th:first-child {
+  padding-left: 0;
+  text-align: left;
+}
+
+.wolf-table td,
+.wolf-table thead th {
+  white-space: nowrap;
+}
+
+.wolf-table small {
+  display: block;
+  color: var(--t3);
+  font-size: 13px;
+}
+
+.wolf-table b,
+.wolf-rows b {
+  font-weight: 600;
+}
+
+.wolf-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.wolf-rows li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: start;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+  color: var(--t2);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.wolf-rows li:last-child {
+  border-bottom: 0;
 }
 
 .wolf .burst-push {

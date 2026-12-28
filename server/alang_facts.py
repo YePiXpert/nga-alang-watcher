@@ -53,6 +53,7 @@ RATIO_SPAN = 5  # 看缩量、放量用的时间段（分钟）
 CROSS_SPAN = 5  # 穿过日均线之后这么多分钟里，都算「刚」站上或跌破
 TURN_STEP = 0.1  # 前后两段至少差 0.1 倍才算量能拐点，免得在昨天的水平上下来回跳
 NEW_LOW_DAYS = 20
+LEVEL_DAYS = (20, 5)  # 关键价位里列哪几条日线，都是他提过的
 WATER_EDGE, WATER_SPAN = 0.1, 5  # 上水面：先跌到昨收下方 0.1%，再涨到上方 0.1%；比的是上去之前那 5 分钟的成交
 
 FORECAST_LEAN = 0.12  # 推全天成交时往平常水平靠的力度，照 ashare-volpulse 的默认值
@@ -541,14 +542,28 @@ def full_day_amount(tape: Tape, code: str) -> float | None:
     return (done + pace * usual * (1 - share)) / 1e8
 
 
-def days_above(tape: Tape, code: str, level: float) -> int:
-    """收盘连续几天站在某个点位上方，不含今天。"""
-    count = 0
-    for bar in reversed(_past(tape, code)):
-        if bar.close < level:
-            break
-        count += 1
-    return count
+def closed_bars(tape: Tape, code: str) -> list[Bar]:
+    """已经收完的日K，旧的在前；收盘以后，今天的也算进来。"""
+    past, price = _past(tape, code), price_now(tape, code)
+    if tape.slot < DAY_END or not price:
+        return past
+    return [*past, Bar(f"{tape.now:%Y-%m-%d}", price, price, today_high(tape, code) or price, today_low(tape, code) or price)]
+
+
+def days_above(bars: Iterable[Bar], level: float, want: int, since: str) -> tuple[int, str]:
+    """收盘连着几天站上某个点位；since 之后头一次站满 want 天是哪一天，没有就是空的。"""
+    count, first = 0, ""
+    for bar in bars:
+        count = count + 1 if bar.close >= level else 0
+        if count >= want and bar.at > since:
+            first = first or bar.at
+    return count, first
+
+
+def key_levels(bars: list[Bar]) -> dict[str, float]:
+    """下一次收盘要看的几个价：收在多少以上才算站上 20 日线（他说的中轨）、5 日线，和前一天的最高、最低。"""
+    lines = {f"{n} 日线": statistics.fmean(b.close for b in bars[1 - n :]) for n in LEVEL_DAYS if len(bars) >= n}
+    return {k: round(v, 3) for k, v in {**lines, "前一天最高": bars[-1].high, "前一天最低": bars[-1].low}.items()} if bars else {}
 
 
 # ---------------------------------------------------------------- 指标表

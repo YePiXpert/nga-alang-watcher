@@ -7,6 +7,7 @@ import gzip
 import json
 import logging
 from pathlib import Path
+import pickle
 import re
 import sys
 import tempfile
@@ -22,8 +23,9 @@ if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
 
 from core import event_bus, market_data  # noqa: E402
-from server import alang_ai as ai, alang_day, alang_facts as facts, alang_tape, alang_watch as aw  # noqa: E402
+from server import alang_ai as ai, alang_day, alang_facts as facts, alang_score, alang_tape, alang_watch as aw  # noqa: E402
 from server.alang_facts import Bar, DAGUANG, Day, SH, SZ, T170, Tape  # noqa: E402
+from tools import alang_replay  # noqa: E402
 import watcher  # noqa: E402
 import web_ui  # noqa: E402
 
@@ -128,6 +130,29 @@ class TestFacts(unittest.TestCase):
         self.assertAlmostEqual(facts.vs_average(t, DAGUANG), (106 / 103 - 1) * 100, delta=0.05)
         t.today[DAGUANG].volumes = {s: v * 100 for s, v in t.today[DAGUANG].volumes.items()}
         self.assertAlmostEqual(facts.vs_average(t, DAGUANG), (106 / 103 - 1) * 100, delta=0.05, msg="科创板个股的成交量给的是股")
+
+    def test_prices_to_look_at_for_the_next_close(self) -> None:
+        past = [Bar(f"2026-12-{d:02d}", c, c, c + 1, c - 1) for d, c in zip(range(1, 24), [100.0] * 18 + [110, 120, 130, 140, 150])]
+        t = tape("14:59", **{SH: day(TODAY, 150, 0)})
+        t.daily = {SH: [*past, Bar(TODAY, 1, 1, 1, 1)]}  # 日K里有没走完的今天，不要
+        self.assertEqual(facts.closed_bars(t, SH), past)
+        got = facts.key_levels(past)
+        self.assertEqual(got, {"20 日线": round((100 * 14 + 650) / 19, 3), "5 日线": 135.0, "前一天最高": 151, "前一天最低": 149})
+        self.assertAlmostEqual((got["5 日线"] + 120 + 130 + 140 + 150) / 5, got["5 日线"], msg="正好收在这个价，就正好在线上")
+        self.assertEqual(facts.key_levels([]), {})
+        t = tape("15:00", **{SH: day(TODAY, 150, line({"09:30": 0, "10:30": 4, "15:00": 2}))})
+        t.daily = {SH: past}
+        last = facts.closed_bars(t, SH)[-1]
+        self.assertEqual((last.at, last.close, last.high, last.low), (TODAY, 153.0, 156.0, 150.0), "收盘以后，今天也算")
+
+    def test_days_closed_above_a_level(self) -> None:
+        def count(*closes: float) -> tuple[int, str]:
+            return facts.days_above([Bar(f"2026-12-{8 + i:02d}", c, c, c, c) for i, c in enumerate(closes)], 3700, 3, "2026-12-10")
+
+        self.assertEqual(count(3701, 3702, 3703, 3699), (0, ""), "他说这句话之前的不算")
+        self.assertEqual(count(3600, 3600, 3600, 3700, 3701), (2, ""))
+        self.assertEqual(count(3600, 3600, 3600, 3700, 3701, 3702, 3703), (4, "2026-12-13"))
+        self.assertEqual(count(3600, 3600, 3600, 3700, 3701, 3702, 3650, 3710), (1, "2026-12-13"))
 
     def test_quarter_hour_closes_over_lunch(self) -> None:
         self.assertEqual([facts.next_bar_close(slot(c)) for c in ("09:31", "11:29", "11:30", "13:00", "13:14", "14:59")], ["09:45", "11:30", "13:15", "13:15", "13:15", "15:00"])
@@ -864,6 +889,183 @@ class TestShippedRules(unittest.TestCase):
                 self.assertTrue(any(src == s and quote in q for s, q in said), f"{src} 里没有「{quote}」")
 
 
+    def test_the_trial_was_run_with_the_rules_in_use(self) -> None:
+        """规矩改了要重跑 tools/alang_replay.py，不然成绩单说的是旧规矩。"""
+        tested, judged = json.loads(alang_score.TESTED_PATH.read_text(encoding="utf-8")), set(aw.AlangWatch(LOG, Path(tempfile.mkdtemp()) / "a.json")._judged())
+        self.assertEqual({h["k"] for h in tested["hits"]} - judged, set())
+        self.assertTrue(0 < tested["usual"]["涨"] < 1 and 0 < tested["usual"]["跌"] < 1 and tested["usual"]["加"])
+        self.assertTrue(all(r["how"] and r["end_price"] and tested["from"] <= r["date"] <= r["end_date"] <= tested["to"] for r in tested["rounds"]))
+
+    def test_what_is_only_for_the_page_never_reaches_the_model(self) -> None:
+        shipped = ai.load_book()
+        for part in (shipped.size, shipped.lines):
+            self.assertTrue(part["note"] and all(q["q"] and re.fullmatch(r"2026-\d\d-\d\d \d\d:\d\d", q["at"]) and q["src"] for q in part["quotes"]))
+        asked = json.dumps(ai.build_messages(shipped, [], "盘面", None, []), ensure_ascii=False)
+        self.assertNotIn(shipped.size["note"], asked)
+        self.assertNotIn(shipped.lines["note"], asked)
+        early = ai.load_book(before="2026-12-24")
+        self.assertEqual((early.size, early.lines), ({}, {}), "只用某天以前的话去回放时，不给这两样")
+
+
+# ---------------------------------------------------------------- 成绩单
+
+
+class TestScore(unittest.TestCase):
+    def setUp(self) -> None:
+        self.path = Path(tempfile.mkdtemp()) / "score.json"
+        self.score = self.make()
+
+    def make(self, **tested: Any) -> alang_score.Score:
+        file = self.path.with_name("tested.json")
+        file.write_text(json.dumps(tested), encoding="utf-8")
+        return alang_score.Score(self.path, LOG, tested=file)
+
+    def close(self, date: str, price: float) -> None:
+        self.score.see(at("15:00:03", date), price, set(), set())
+
+    def rounds(self) -> list[tuple]:
+        return [(r["first"], r["date"][8:], r["price"], r.get("end_date", "")[8:], r.get("end_price"), r["how"]) for r in self.score.doc["rounds"]]
+
+    def test_buy_first_or_sell_first(self) -> None:
+        self.score.start("买", at("10:00:00"), 1.0)
+        self.assertEqual(alang_score.gain(self.score.finish("买", at("13:30:00"), 1.03)), 3.0)
+        self.score.start("卖", at("10:00:00", "2026-12-25"), 1.02)
+        self.assertEqual(alang_score.gain(self.score.finish("卖", at("11:00:00", "2026-12-25"), 1.0)), 2.0, "卖得比接回来贵才算赚")
+        self.assertEqual(self.rounds(), [("买", "24", 1.0, "24", 1.03, "叫卖"), ("卖", "25", 1.02, "25", 1.0, "接回")])
+        self.assertIsNone(self.score.finish("买", at("14:00:00", "2026-12-25"), 1.0), "没有要卖的那一笔")
+
+    def test_a_sale_that_was_never_bought_back_ends_at_the_close(self) -> None:
+        self.score.start("卖", at("10:00:00"), 1.0)
+        self.close(TODAY, 1.05)
+        self.close(TODAY, 1.04)  # 收盘价还会跳一下
+        self.score.new_day(False)
+        self.close("2026-12-25", 0.9)
+        self.assertEqual(self.rounds(), [("卖", "24", 1.0, "24", 1.04, "收盘")])
+        self.assertEqual(alang_score.total(self.score.doc["rounds"], "卖"), {"name": "先卖后接回", "n": 1, "won": 0, "sum": -3.85, "worst": {"gain": -3.85, "date": TODAY}})
+
+    def test_a_buy_is_followed_until_it_is_sold_or_given_up(self) -> None:
+        self.score.start("买", at("14:00:00"), 1.0)
+        self.close(TODAY, 0.99)
+        self.score.new_day(True)
+        self.assertEqual(alang_score.total(self.score.doc["rounds"], "买")["n"], 0, "没走完的不算")
+        self.close("2026-12-25", 0.98)
+        self.score.new_day(False)
+        self.close("2026-12-28", 0.5)
+        self.assertEqual(self.rounds(), [("买", "24", 1.0, "25", 0.98, "收盘")], "不再盯的那天，按最后一次收盘算")
+
+    def test_selling_an_old_one_and_buying_it_back_are_two(self) -> None:
+        self.score.start("买", at("14:00:00"), 1.0)
+        self.score.new_day(True)
+        self.score.finish("买", at("09:50:00", "2026-12-25"), 1.04)
+        self.assertEqual(alang_score.gain(self.score.finish("卖", at("10:30:00", "2026-12-25"), 1.0)), 4.0)
+        self.assertEqual(self.rounds(), [("买", "24", 1.0, "25", 1.04, "叫卖"), ("卖", "25", 1.04, "25", 1.0, "接回")])
+
+    def test_a_sale_nobody_heard_of_does_not_end_it(self) -> None:
+        self.score.start("买", at("14:00:00"), 1.0)
+        self.score.finish("买", at("14:30:00"), 0.9)
+        self.score.reopen(TODAY, "14:00")
+        self.close(TODAY, 0.95)
+        self.score.new_day(True)
+        self.score.finish("买", at("10:00:00", "2026-12-25"), 1.1)
+        self.assertEqual(self.rounds(), [("买", "24", 1.0, "25", 1.1, "叫卖")])
+        self.score.start("买", at("10:00:00", "2026-12-28"), 1.0)
+        self.score.finish("买", at("10:30:00", "2026-12-28"), 0.9)
+        self.score.reopen("2026-12-28", "10:00")
+        self.score.new_day(False)
+        self.assertEqual((self.rounds()[1], alang_score.total(self.score.doc["rounds"], "买")["n"]), (("买", "28", 1.0, "", None, "收盘"), 1), "没记到收盘价的，不算数")
+
+    def test_adding_is_kept_five_days_and_counts_once_a_day(self) -> None:
+        days = ["2026-12-24", "2026-12-25", "2026-12-28", "2026-12-29", "2026-12-30", "2026-12-31", "2027-01-04"]
+        self.score.start("加", at("10:00:00", days[0]), 1.0)
+        self.score.start("加", at("13:00:00", days[0]), 1.2)
+        for i, d in enumerate(days):
+            self.score.new_day(False)
+            self.close(d, 1 + i / 100)
+        self.assertEqual(self.rounds(), [("加", "24", 1.0, "31", 1.05, "收盘")])
+
+    def test_a_condition_counts_from_the_moment_it_has_held(self) -> None:
+        see = lambda clock, price, on, held: self.score.see(at(clock), price, {"a"} if on else set(), {"a"} if held else set())  # noqa: E731
+        see("10:00:00", 1.0, True, False)
+        self.assertEqual(self.score.doc["hits"], [])
+        see("10:00:09", 1.0, True, True)
+        see("10:10:00", 1.01, False, False)
+        see("10:20:00", 1.01, True, True)  # 隔得太近，还是那一次
+        see("10:30:00", 1.02, False, False)
+        see("11:20:00", 1.0, True, True)
+        see("11:29:00", 1.0, True, True)
+        self.score = self.make()  # 重启过，条件一直到着的，不当成又来了一次
+        see("13:10:00", 0.98, True, True)
+        see("13:20:00", 0.99, True, True)
+        self.score = self.make()
+        see("14:30:00", 0.97, True, True)
+        self.assertEqual([(h["slot"], h["price"], h["half"]) for h in self.score.doc["hits"]], [(slot("10:00"), 1.0, 2.0), (slot("11:20"), 1.0, -1.0)], "半小时后按开着盘的分钟数，中午不算")
+        self.assertEqual([alang_score.tally(self.score.doc["hits"], "a", want) for want in ("涨", "跌")], [{"n": 2, "right": 1}] * 2)
+
+    def test_a_gap_in_the_quotes_leaves_the_half_hour_out(self) -> None:
+        self.score.see(at("10:00:00"), 1.0, {"a"}, {"a"})
+        self.score.see(at("10:41:00"), 1.1, {"a"}, {"a"})
+        self.assertIsNone(self.score.doc["hits"][0]["half"])
+        self.assertEqual(alang_score.tally(self.score.doc["hits"], "a", "涨"), {"n": 0, "right": 0})
+
+    def test_better_than_any_other_moment(self) -> None:
+        self.assertEqual([alang_score.verdict(*x) for x in ((19, 19, 0.5), (47, 30, 0.56), (47, 34, 0.56), (47, 19, 0.56))], ["次数太少", "和随便挑差不多", "比随便挑准", "不如随便挑"])
+
+    def test_what_the_push_and_the_page_say(self) -> None:
+        self.assertEqual(self.score.line("买"), "", "一笔都没有的不说")
+        one = lambda price, end, date: {"first": "买", "date": date, "at": "10:00", "price": price, "how": "叫卖", "end_date": date, "end_at": "11:00", "end_price": end}  # noqa: E731
+        self.score = self.make(days=40, **{"from": "2026-11-02", "to": "2026-12-25"}, usual={"涨": 0.4, "跌": 0.5, "加": 2.5},
+                               rounds=[one(1.0, 1.01, "2026-11-03"), one(1.0, 0.97, "2026-11-04")], hits=[{"k": "a", "date": "2026-11-03", "slot": 9, "price": 1.0, "half": -0.1}] * 20)  # fmt: skip
+        self.assertEqual(self.score.line("买"), "战绩（先买后卖）：上线前拿 40 天行情试跑 2 笔，赚 1 笔，合计 -2.0%。")
+        self.score.start("买", at("10:00:00"), 1.0)
+        self.score.finish("买", at("10:30:00"), 1.02)
+        self.assertEqual(self.score.line("买"), "战绩（先买后卖）：上线前拿 40 天行情试跑 2 笔，赚 1 笔，合计 -2.0%；上线后 1 笔，赚 1 笔，合计 +2.0%。")
+        self.close(TODAY, 1.0)
+        self.score.tested["rounds"].append({**one(1.0, 1.03, "2026-11-05"), "first": "加", "how": "收盘"})
+        self.score.start("卖", at("14:00:00"), 1.0)
+        self.close(TODAY, 1.01)
+        self.assertEqual([r["at"] for r in self.score.page({})["rounds"]], ["14:00", "10:00"], "新的在前")
+        self.score.doc["rounds"].pop()
+        self.assertEqual(self.score.line("加"), "战绩（买入条件到了）：上线前拿 40 天行情试跑 1 笔，赚 1 笔，拿 5 天平均 +3.0%（随便哪天买，平均也有 +2.5%）。")
+        page = self.score.page({"a": {"kind": "t_sell", "name": "甲"}})
+        self.assertEqual((page["since"], page["days"], [r["gain"] for r in page["rounds"]], page["sums"][0]["n"], page["tested"]["sums"][0]["worst"], page["add"][:10]), (TODAY, 1, [2.0], 1, {"gain": -3.0, "date": "2026-11-04"}, "战绩（买入条件到了）"))
+        self.assertEqual(page["conds"], [{"name": "甲", "want": "跌", "word": "比随便挑准", "tested": {"n": 20, "right": 20, "any": 10}, "live": {"n": 0, "right": 0}}])
+
+
+class TestReplay(unittest.TestCase):
+    """拿以前的行情试跑：5 分钟线补成分钟线，截到某一刻只看得到那一刻以前的。"""
+
+    def history(self) -> alang_replay.History:
+        ends = [facts.clock_of(s) for s in (*range(5, 121, 5), *range(126, 242, 5))]
+        row = lambda date, i, end: {"day": f"{date} {end}:00", "open": str(1 + i / 100), "close": str(1 + (i + 1) / 100), "high": str(1.02 + i / 100), "low": str(0.99 + i / 100), "volume": "50000", "amount": "500000"}  # noqa: E731
+        rows = [row(date, i, end) for date in (YESTERDAY, TODAY) for i, end in enumerate(ends)] + [row("2026-12-25", i, end) for i, end in enumerate(ends[:9])]
+        daily = [[YESTERDAY, "1", "1.48", "1.5", "0.9", "1"], [TODAY, "1", "1.48", "1.5", "0.9", "1"]]
+        with patch.object(alang_replay, "five_minutes", return_value=rows), patch.object(market_data, "fetch_daily_kline_rows", return_value=daily):
+            got = alang_replay.read(T170)
+        path = Path(tempfile.mkdtemp()) / "q.pickle"
+        path.write_bytes(pickle.dumps({T170: got}))
+        return alang_replay.History(path)
+
+    def test_a_day_out_of_five_minute_bars(self) -> None:
+        history = self.history()
+        self.assertEqual(history.dates, [YESTERDAY, TODAY], "没走完的那天不要")
+        t = history.at(at("13:05:30"), [])
+        now = t.today[T170]
+        self.assertEqual((now.prev_close, max(now.minutes), len(now.minutes), [d.date for d in t.before[T170]], [b.at for b in t.daily[T170]]), (1.48, slot("13:05"), 127, [YESTERDAY], [YESTERDAY]))
+        self.assertEqual([round(now.minutes[slot(c)][0], 4) for c in ("09:30", "09:33", "09:35", "11:30", "13:00", "13:05")], [1.0, 1.006, 1.01, 1.24, 1.24, 1.25])
+        self.assertEqual([round(now.minutes[slot(c)][1]) for c in ("09:33", "11:30", "13:00", "13:05")], [300000, 12000000, 12000000, 12500000])
+        self.assertAlmostEqual(now.volumes[slot("13:05")], 25 * 500)
+        bar = t.bars[T170][-1]
+        self.assertEqual((bar.at, bar.open, bar.close, round(bar.high, 2), round(bar.low, 2)), (f"{TODAY.replace('-', '')}1130", 1.21, 1.24, 1.25, 1.2))
+
+    def test_any_moment_of_the_day(self) -> None:
+        history = self.history()
+        self.assertEqual(alang_replay.usual(history, [TODAY]), {"涨": 1.0, "跌": 0.0, "加": 0.0})
+        with patch.object(alang_score, "KEEP_DAYS", 1):
+            self.assertAlmostEqual(alang_replay.usual(history, [YESTERDAY, TODAY])["加"], 20.9, delta=0.1, msg="1 元匀速涨到 1.48 元，每一刻买的都拿到收盘：1.48 × ln 1.48 ÷ 0.48")
+        clocks = [f"{c:%H:%M:%S}" for c in alang_replay.clocks(TODAY, timedelta(minutes=30))]
+        self.assertEqual(clocks, ["09:30:00", "10:00:00", "10:30:00", "11:00:00", "11:30:00", "13:00:00", "13:30:00", "14:00:00", "14:30:00", "15:00:00"])
+
+
 # ---------------------------------------------------------------- 盘中循环
 
 
@@ -1566,6 +1768,113 @@ class TestLoop(LoopCase):
         self.tape.values["t_price"] = 0.99
         self.run_loop("15:00:03", "15:00:06")
         self.assertEqual(self.watch.doc["log"][0]["after"], {"half": 2.0, "close": -1.0})
+
+    def test_every_call_tells_how_such_calls_went(self) -> None:
+        done = {"first": "买", "date": "2026-11-03", "at": "10:00", "price": 1.0, "how": "叫卖", "end_date": "2026-11-03", "end_at": "11:00", "end_price": 0.99}
+        self.watch.score.tested = {"days": 40, "rounds": [done, {**done, "first": "卖", "how": "接回"}]}
+        first, second = self.sell_then_buy()
+        self.assertIn("\n战绩（先卖后接回）：上线前拿 40 天行情试跑 1 笔，赚 1 笔，合计 +1.0%。\n", first.body)
+        self.assertIn("\n这一笔：10:00 卖 1.000，现在接回 0.970，+3.09%，没算手续费。\n", second.body)
+        self.fresh()
+        self.watch.score.tested = {"days": 40, "rounds": [done]}
+        self.replies = [answer(plans=[], t="可以买")] * 2 + [answer(plans=[], t="拿着")] * 9
+        self.tape.values.update({"t_price": 1.0, "t_second": "否"})
+        (buy,) = self.run_loop("10:00:00", "10:00:12")
+        self.assertIn("\n战绩（先买后卖）：上线前拿 40 天行情试跑 1 笔，赚 0 笔，合计 -1.0%。\n", buy.body)
+        self.watch._new_day(at("09:29:00", "2026-12-25"))
+        self.tape.values.update({"t_price": 1.02, "t_second": "是"})
+        (sell,) = [a for t in range(9, 90, 3) for a in self.watch.step(at("10:00:00", "2026-12-25") + timedelta(seconds=t), {}, [], [])]
+        self.assertIn("\n这一笔：12月24日 10:00 买 1.000，现在卖 1.020，+2.00%，没算手续费。\n", sell.body)
+        self.assertEqual([r["how"] for r in self.watch.score.doc["rounds"]], ["叫卖"])
+
+    def test_a_sale_that_did_not_get_out_is_not_a_finished_round(self) -> None:
+        self.replies = [answer(plans=[], t="可以买")] * 2 + [answer(plans=[], t="拿着")] * 99
+        self.run_loop("10:00:00", "10:00:12")
+        self.tape.values["t_second"] = "是"
+        self.assertEqual(len(self.run_loop("10:01:00", "10:02:30")), 1)
+        self.assertEqual(self.watch.score.doc["rounds"][0]["how"], "叫卖")
+        self.watch.to_send(at("15:30:00"))
+        self.assertEqual((self.watch.score.doc["rounds"][0]["how"], bool(self.watch.doc["ticket"])), ("", True), "没人听到，那一笔接着算")
+
+    def test_a_buy_that_is_given_up_ends_at_the_last_close(self) -> None:
+        self.replies = [answer(plans=[], t="可以买")] * 2 + [answer(plans=[], t="拿着")] * 99
+        self.run_loop("10:00:00", "10:00:12")
+        self.tape.values["t_price"] = 0.9
+        self.run_loop("15:00:00", "15:00:03")
+        self.watch._new_day(at("09:29:00", "2026-12-29"))
+        self.assertEqual(self.watch.score.doc["rounds"][0]["how"], "", "还在盯")
+        self.watch._new_day(at("09:29:00", "2026-12-30"))
+        self.assertEqual((self.watch.doc["ticket"], self.watch.score.doc["rounds"][0]["how"], self.watch.score.doc["rounds"][0]["end_price"]), (None, "收盘", 0.9))
+
+    def test_an_add_says_how_much_and_how_it_went(self) -> None:
+        self.with_size(3600, 3690, today=3720)
+        done = {"first": "加", "date": "2026-11-03", "at": "10:00", "price": 1.0, "how": "收盘", "end_date": "2026-11-10", "end_at": "15:00", "end_price": 1.02}
+        self.watch.score.tested = {"days": 40, "rounds": [done], "usual": {"加": 2.5}}
+        self.watch.book.board.append({"kind": "buy", "name": "大光站稳", "if": [{"m": "dg_hold", "op": ">=", "v": 3}], "quote": {"q": "x", "at": "", "src": ""}})
+        self.tape.values["dg_hold"] = 3
+        self.replies = [answer(plans=[], buy="到了")] * 9
+        (add,) = self.run_loop("10:00:00", "10:00:12")
+        self.assertIn("\n仓位：熊市里，总仓位只放牛市的 1/4；", add.body)
+        self.assertIn("\n战绩（买入条件到了）：上线前拿 40 天行情试跑 1 笔，赚 1 笔，拿 5 天平均 +2.0%（随便哪天买，平均也有 +2.5%）。\n", add.body)
+        self.assertEqual([(r["first"], r["how"]) for r in self.watch.score.doc["rounds"]], [("加", "")])
+
+    def test_only_what_he_calls_for_or_against_a_t_is_scored(self) -> None:
+        self.tape.values.update({"vol_gap": 600, "dg_new_low": "是"})
+        self.run_loop("10:00:00", "10:00:06")
+        self.assertEqual(self.watch.score.doc["hits"], [], "一闪而过的不算")
+        self.run_loop("10:00:09", "10:00:12")
+        self.assertEqual({(h["k"], h["price"]) for h in self.watch.score.doc["hits"]}, {("vol_turn=缩转放", 1.0), ("dg_new_low=是", 1.0)}, "买够不够量的，看加仓那几笔")
+        self.assertEqual([c["name"] for c in self.watch.payload(at("10:00:13"), {})["score"]["conds"]], ["缩转放", "二次不过高", "大光新低"])
+        self.tape.values["t_price"] = 0.95
+        self.run_loop("10:30:00", "10:30:06")
+        self.assertEqual([h["half"] for h in self.watch.score.doc["hits"]], [-5.0, -5.0])
+        self.watch = self.make()
+        self.assertEqual(len(self.watch.score.doc["hits"]), 2, "存着的，重启不丢")
+
+    def with_size(self, *closes: float, today: float) -> None:
+        said = {"q": "过3700三天就可以确认B反开启了", "at": "2026-12-10 11:02", "src": "#2571"}
+        self.watch.book.size = {"level": 3700, "days": 3, "since": "2026-12-10", "quotes": [said], "note": "x"}
+        self.watch.book.lines = {"note": "y", "quotes": [said]}
+        dates = ["2026-12-11", "2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18", "2026-12-21", "2026-12-22", YESTERDAY][-len(closes) :]
+        self.tape.daily = {code: [Bar(d, c * k, c * k, c * k * 1.01, c * k * 0.99) for d, c in zip(dates, closes)] for code, k in ((SH, 1.0), (T170, 0.001))}
+        self.tape.values["sh_price"] = today
+
+    def test_how_much_to_hold(self) -> None:
+        text = lambda: self.watch.payload(at("10:00:07"), {})["size"]["text"]  # noqa: E731
+        self.with_size(3600, 3690, 3702, 3710, today=3720)
+        self.assertEqual(text(), "熊市里，总仓位只放牛市的 1/4；上证收盘连着 3 天站上 3700，才加到一半。", "还没读到行情")
+        self.assertEqual(self.run_loop("10:00:00", "10:00:06"), [])
+        self.assertEqual(text(), "熊市里，总仓位只放牛市的 1/4；上证收盘连着 3 天站上 3700，才加到一半。现在 2 天，12月23日收在 3710。")
+        self.fresh()
+        self.with_size(3690, 3702, 3710, 3705, today=3720)
+        (told,) = self.run_loop("10:00:00", "10:00:30")
+        self.assertEqual(told.title, "[AI阿狼] 上证连着 3 天站上 3700")
+        self.assertIn("总仓位可以加到牛市的一半。\n他的原话（12-10 11:02 #2571）：「过3700三天就可以确认B反开启了」\n", told.body)
+        self.watch = self.make()
+        self.with_size(3690, 3702, 3710, 3705, today=3720)
+        self.assertEqual(self.run_loop("10:01:00", "10:01:30"), [], "重启也不再说一遍")
+        self.watch.doc["sent"].clear()
+        self.watch.doc["daily"]["date"] = TODAY
+        self.assertEqual(self.watch._mind_size(at("15:00:03")), [], "当天收盘已经来不及动手，第二天开盘再说")
+        self.fresh()
+        self.with_size(3702, 3710, 3705, 3720, 3650, today=3720)
+        self.assertEqual(self.run_loop("10:00:00", "10:00:30"), [])
+        self.assertEqual(text(), "熊市里，总仓位只放牛市的 1/4；上证收盘连着 3 天站上 3700，才加到一半。12月21日满过 3 天，后来又跌回去了，他没说过跌回去怎么办。现在 0 天，12月23日收在 3650。")
+
+    def test_key_prices_of_the_day(self) -> None:
+        self.assertIsNone(self.watch.payload(at("10:00:00"), {})["levels"])
+        self.with_size(*[100.0] * 4, 110.0, today=99.0)
+        self.tape.values["t_price"] = 0.105
+        self.run_loop("10:00:00", "10:00:03")
+        got = self.watch.payload(at("10:00:04"), {})["levels"]
+        self.assertEqual((got["date"], got["rows"][0]), (YESTERDAY, {"name": "5 日线", "t": {"at": 0.103, "gap": 1.9}, "sh": {"at": 102.5, "gap": -3.4}}), "没有 20 天日K就不列 20 日线")
+        self.assertEqual([r["name"] for r in got["rows"]], ["5 日线", "前一天最高", "前一天最低"])
+        self.watch = self.make()
+        self.with_size(*[100.0] * 4, 110.0, today=99.0)
+        self.assertEqual(self.watch.payload(at("20:00:00"), {})["levels"]["rows"][0]["sh"]["gap"], 7.3, "没在看盘，就拿最近一次收盘比")
+        self.tape.daily[SH] = self.tape.daily[SH][-3:]
+        self.run_loop("10:00:06", "10:00:06")
+        self.assertEqual([r["name"] for r in self.watch.payload(at("10:00:07"), {})["levels"]["rows"]], ["前一天最高", "前一天最低"], "两边都有的才列")
 
     def test_goes_on_after_a_restart_and_starts_over_next_day(self) -> None:
         self.replies = [answer(t="可以买")] * 2

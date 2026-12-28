@@ -92,6 +92,8 @@ class Book:
     board: list[dict[str, Any]] = field(default_factory=list)  # 他一直盯的条件：{"kind", "name", "if", "quote", "from", "to", "note"}
     trades: list[dict[str, Any]] = field(default_factory=list)  # 他贴过图的买卖：{"at", "what", "price", "scene", "src"}
     traps: dict[str, dict[str, str]] = field(default_factory=dict)
+    size: dict[str, Any] = field(default_factory=dict)  # 总仓位放多少：看哪个点位、站满几天、从他哪天说的算起，和他的原话。下面这两样只给人看，不给模型
+    lines: dict[str, Any] = field(default_factory=dict)  # 关键价位那几条日线，他是怎么用的
     until: str = ""  # 收到哪一天为止的话
 
     def get(self, rule_id: str) -> Rule | None:
@@ -112,6 +114,7 @@ def load_book(logger: logging.Logger | None = None, path: Path = RULES_PATH, bef
         book.words = [w for w in raw.get("words", []) if not before or w.get("at", "") < before]
         book.traps = {t["id"]: t for t in raw.get("traps", []) if not before or t.get("at", "") < before}
         book.trades = [t for t in raw.get("trades", []) if not before or t["at"] < before]
+        book.size, book.lines = ({} if before else raw.get(k) or {} for k in ("size", "lines"))
         for item in raw.get("board", []):
             conds = [facts.clean_cond(c) for c in item["if"]]
             if None not in conds and item["quote"]["q"] and (not before or item["quote"]["at"] < before):

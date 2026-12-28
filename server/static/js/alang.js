@@ -48,8 +48,11 @@
 
   const risks = () => wolf.risk.map((r) => h('details', { class: 'wolf-why', data: { key: r.name } }, h('summary', { class: 'wolf-risk' }, `小心：${r.name}`, icon('down')), h('p', null, r.note), quote(r.quote)));
 
+  /** 总仓位放多少：他说的两档，和上证现在站了几天。 */
+  const size = () => wolf.size && h('details', { class: 'wolf-why', data: { key: 'size' } }, h('summary', { class: 'wolf-size' }, `仓位：${wolf.size.text}`, icon('down')), wolf.size.quotes.map(quote), h('p', null, `${wolf.size.note}。`));
+
   function now(v) {
-    if (!v) return [h('p', { class: 'muted' }, '开盘后一分钟给出第一次判断。'), risks()];
+    if (!v) return [h('p', { class: 'muted' }, '开盘后一分钟给出第一次判断。'), risks(), size()];
     const today = v.at.slice(0, 10) === wolf.today; // 不是今天的，不能看着像现在的
     return [
       !today && h('p', { class: 'note' }, '上一个交易日的判断，开盘后一分钟换新的'),
@@ -67,6 +70,7 @@
         v.quotes.map(quote),
         v.odd.length > 0 && [h('p', { class: 'flag' }, '下面这条和他以前反复说的相反，可能是故意写反的，先没采用：'), v.odd.map(quote)]
       ),
+      size(),
     ];
   }
 
@@ -127,6 +131,60 @@
       h('div', { class: 'wolf-more' }, quote(r.quote))
     );
 
+  // ------------------------------------------------------------ 关键价位、成绩单
+
+  const table = (head, rows) =>
+    h(
+      'table',
+      { class: 'wolf-table' },
+      h('thead', null, h('tr', null, head.map((t) => h('th', { scope: 'col' }, t)))),
+      h('tbody', null, rows.map(([name, ...cells]) => h('tr', null, h('th', { scope: 'row' }, name), cells.map((c) => h('td', { class: 'num' }, c)))))
+    );
+
+  const apart = (gap) => `${gap < 0 ? '低' : '高'} ${Math.abs(gap).toFixed(1)}%`;
+  const level = (c, digits) => [c.at.toFixed(digits), h('small', null, apart(c.gap))];
+  const levels = (v) => [
+    table(['', '170', '上证'], v.rows.map((r) => [r.name, level(r.t, 3), level(r.sh, 0)])),
+    h('p', { class: 'note' }, `小字是现价比它高还是低。两条日线，是下一次收盘收在多少以上才算站上；都按${day(v.date)}收盘算。`),
+    v.quotes.map(quote),
+    h('p', { class: 'note' }, `${v.note}。`),
+  ];
+
+  const gain = (v) => h('b', { class: dir(v) }, pct(v));
+  const sums = (rows) => table(['', '赚的', '合计', '最差一笔'], rows.map((s) => [s.name, `${s.won} / ${s.n} 笔`, gain(s.sum), gain(s.worst.gain)]));
+
+  const ENDS = { 叫卖: '卖', 接回: '接回', 收盘: '收盘' };
+  const round = (r) =>
+    h(
+      'li',
+      null,
+      h('span', { class: 'num' }, `${day(r.date)} ${r.at} ${r.first === '卖' ? '卖' : '买'} ${r.price.toFixed(3)}，${r.end_date === r.date ? '' : `${day(r.end_date)} `}${r.end_at} ${ENDS[r.how]} ${r.end_price.toFixed(3)}`),
+      gain(r.gain)
+    );
+
+  const WORDS = { 比随便挑准: 'tag-accent', 不如随便挑: 'tag-warn' };
+  const rate = (c) => [
+    [c.name, h('small', null, `该${c.want}`), WORDS[c.word] && h('span', { class: `tag ${WORDS[c.word]}` }, c.word)],
+    [`${c.tested.right} / ${c.tested.n}`, h('small', null, `随便挑 ${c.tested.any}`)],
+    c.live.n ? `${c.live.right} / ${c.live.n}` : '',
+  ];
+
+  function score(s) {
+    const better = s.conds.filter((c) => c.word === '比随便挑准').length;
+    return [
+      h('h4', null, s.since ? `上线后，${day(s.since)}起 ${s.days} 个交易日` : '上线后'),
+      s.sums.length > 0 && sums(s.sums),
+      s.rounds.length ? h('ul', { class: 'wolf-rows' }, s.rounds.map(round)) : h('p', { class: 'note' }, '还没有走完的一笔。'),
+      s.tested.sums.length > 0 && [h('h4', null, `上线前试跑，${day(s.tested.from)}到${day(s.tested.to)} ${s.tested.days} 个交易日`), sums(s.tested.sums)],
+      s.add && h('p', null, s.add),
+      h('h4', null, '他盯的条件到了，半小时后 170 走对没有'),
+      h('p', null, `${s.conds.length} 条里，${better ? `${better} 条比随便挑一刻准` : '没有一条比随便挑一刻明显准'}。下面是对的次数 / 一共几次。`),
+      table(['', '试跑', '上线后'], s.conds.map(rate)),
+      h('p', { class: 'note' }, '按提醒那一刻的价格算，没算手续费，每笔当作同样多的钱，合计是一笔一笔加起来。先卖的没等到接回，按当天收盘算；买了没等到卖的，按盯的最后一天收盘算；「买入条件到了」他没说什么时候卖，拿几天是程序定的。'),
+      h('p', { class: 'note' }, '试跑是拿以前的 5 分钟行情把程序从头跑一遍，没有问 AI，条件够了就当它同意，和盘中真跑的有出入。'),
+    ];
+  }
+
   // ------------------------------------------------------------ 整块
 
   function note() {
@@ -157,7 +215,7 @@
     }
     const folds = () => [...$('wolfNow').querySelectorAll('details')];
     const open = folds().filter((d) => d.open).map((d) => d.dataset.key); // 正看着依据的，换了新判断也还开着
-    if (paint($('wolfNow'), [wolf.view, wolf.today, wolf.risk], () => now(wolf.view))) for (const d of folds()) d.open = open.includes(d.dataset.key);
+    if (paint($('wolfNow'), [wolf.view, wolf.today, wolf.risk, wolf.size], () => now(wolf.view))) for (const d of folds()) d.open = open.includes(d.dataset.key);
     const b = wolf.bought;
     $('wolfBought').hidden = !b;
     if (b) paint($('wolfBought'), b, () => [
@@ -171,6 +229,13 @@
     $('wolfBoardFold').hidden = !wolf.board.length;
     setText($('wolfBoardNote'), wolf.live ? `${done} / ${wolf.board.length} 到了` : '上次看盘时的'); // 没在看盘，到没到都是旧的
     syncList($('wolfBoard'), byKind(wolf.board), { key: (b) => b.head || b.name, sig: JSON.stringify, make: boardRow });
+    $('wolfLevelsFold').hidden = !wolf.levels;
+    if (wolf.levels) {
+      setText($('wolfLevelsNote'), `现在比 ${wolf.levels.rows[0].name}${apart(wolf.levels.rows[0].t.gap)}`);
+      paint($('wolfLevels'), wolf.levels, () => levels(wolf.levels));
+    }
+    setText($('wolfScoreNote'), `上线后做T ${wolf.score.sums.reduce((n, s) => n + s.n, 0)} 笔`);
+    paint($('wolfScore'), wolf.score, () => score(wolf.score));
     $('wolfLogFold').hidden = !wolf.log.length;
     setText($('wolfLogNote'), `${wolf.log.length} 次`);
     syncList($('wolfLog'), wolf.log, { key: (r) => r.id, sig: JSON.stringify, make: logRow });

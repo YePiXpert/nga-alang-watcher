@@ -7,7 +7,8 @@
 - 提醒过买的那一笔由程序记着，盯到提醒卖为止，隔天也接着盯；行情断了盯不了，也要说一声；
 - 当天先叫过卖、后面再叫买的，是接回：接回来这次T就做完了，不当成新买的一笔去盯，当天不再叫卖；
 - 大光破前低这种要小心的事，程序看到就说一声，一天一次；他没说过这时候要减 170，所以不叫人减；
-- 每条提醒都记下当时 170 的价格，半小时后和收盘各对一次，页面上看得到对错；
+- 每条提醒都记下当时 170 的价格，半小时后和收盘各对一次，页面上看得到对错；每一笔、每个条件的对错另外记在成绩单里，一直留着；
+- 总仓位放多少，按他说的两档：上证收盘站满他说的天数，第二天一开盘说一声；关键价位每天收盘后换新的；
 - 同一件事不重复提醒；只是线索的一天最多推 15 条，要动手的不限；收盘以后不再叫；
 - 要推的排成一队，先发生的先推：没推出去的隔一会儿再推，被新说法盖过的、来不及动手的就不推了；
 - 当天的记录、没推出去的、说过「断了」还没说「接上了」的，都存在文件里，重启后接着来。
@@ -27,7 +28,7 @@ from urllib import parse as urllib_parse
 
 from core import market_data
 from core.storage import read_json_dict, write_json_atomic
-from server import alang_ai as ai, alang_day, alang_facts as facts, alang_tape
+from server import alang_ai as ai, alang_day, alang_facts as facts, alang_score, alang_tape
 
 POLL_SEC = 3.0
 EVERY_SEC = 180  # 没有变化时，隔这么久重看一次
@@ -166,6 +167,7 @@ class AlangWatch:
         self.path = path
         self.tape: TapeSource = tape or alang_tape.LiveTape(logger)
         self.lines = alang_day.Lines(logger)
+        self.score = alang_score.Score(path.with_name("alang_score.json"), logger)
         self.inline = inline
         self.book = book or ai.load_book(logger)
         self._ask_model = ask
@@ -182,7 +184,7 @@ class AlangWatch:
         self._why = ""  # 模型为什么没答上来
         self._first: dict[str, Any] | None = None  # 第一遍说要动手的判断，等第二遍
         self._alone: datetime | None = None  # 模型不在、卖点又到了，是从什么时候开始的
-        self._risky: dict[str, datetime] = {}  # 要小心的事，是从什么时候到的
+        self._on: dict[str, datetime] = {}  # 他盯的条件里现在到了的，各是从什么时候到的
         self._nudge = False
         self._tried: datetime | None = None  # 上一次看盘的时刻，看没看成都算
         self._gone: datetime | None = None  # 行情从什么时候断的
@@ -220,13 +222,18 @@ class AlangWatch:
             self._sessions = [b.at for b in tape.daily.get(facts.SH, [])]
             self._new_day(now)
             self._mark_t(values)
+            self._mark_on(now, values)
             fresh = self._keep_posts(posts, now)
             self.values, self.seen = values, now
             alerts: list[Alert] = []
             if f"{now:%H:%M}" < CLOSED:
                 alerts = self._back(now) + self._take_answer(now, values) + self._mind_risk(now, values) + self._check_plans(now, values) + self._mind_sell(now, values, ai_cfg)
-            looked = self._look_back(now, values)
-            if fresh or alerts or looked:
+            looked, daily = self._look_back(now, values), self._mark_daily(tape)
+            alerts += self._mind_size(now)
+            on = self._on.keys() & self._judged().keys()
+            held = {k for k in on if (now - self._on[k]).total_seconds() >= HOLD_SEC and f"{now:%H:%M}" < LAST_ASK}
+            self.score.see(now, values.get("t_price"), on, held)
+            if fresh or alerts or looked or daily:
                 self._save()
             why = self._due(now, values, len(bursts), ai_cfg)
             if not why:
@@ -293,7 +300,7 @@ class AlangWatch:
     def _forget(self) -> None:
         self._asking, self._answer, self._first, self._alone, self._gone = None, None, None, None, None
         self._nudge = False
-        self._risky.clear()
+        self._on.clear()
 
     # ------------------------------------------------------------ 什么时候问模型
 
@@ -347,6 +354,27 @@ class AlangWatch:
         values["t_gain"] = round((price / ticket["price"] - 1) * 100, 2)
         values["t_stop"] = "是" if price < ticket["low"] else "否"
         values["t_days"] = days
+
+    def _mark_on(self, now: datetime, values: dict[str, Any]) -> None:
+        clock = f"{now:%H:%M}"
+        met = [_plan_key(b) for b in ai.board_now(self.book, clock, values) if facts.all_met(b["if"], values, clock)]
+        self._on = {k: self._on.get(k, now) for k in met}
+
+    def _judged(self) -> dict[str, dict[str, Any]]:
+        """成绩单要对准不准的条件。看的是做T到哪一步的不算，那些看每一笔；加仓的要放几天才看得出，也看每一笔。"""
+        return {_plan_key(b): b for b in self.book.board if b.get("kind") in alang_score.WANT and not b.get("bought") and all(c["m"] != "t_open" for c in b["if"])}
+
+    def _mark_daily(self, tape: facts.Tape) -> bool:
+        """按最近一次收盘算的几个数：关键价位，和上证连着几天站上他说的点位。存着，不开盘的时候也看得到。返回变没变。"""
+        bars = {k: facts.closed_bars(tape, code) for k, code in (("t", facts.T170), ("sh", facts.SH))}
+        if not all(bars.values()):
+            return False
+        new: dict[str, Any] = {"date": bars["sh"][-1].at, "close": {k: b[-1].close for k, b in bars.items()}, "levels": {k: facts.key_levels(b) for k, b in bars.items()}}
+        if size := self.book.size:
+            new["stood"], new["reached"] = facts.days_above(bars["sh"], size["level"], size["days"], size["since"])
+        changed = new != self.doc.get("daily")
+        self.doc["daily"] = new
+        return changed
 
     def _sold_at(self, values: dict[str, Any]) -> str:
         """今天几点提醒过卖、还没接回。没推到手机上的不算：没人听到，也就没人卖。"""
@@ -535,14 +563,21 @@ class AlangWatch:
 
     def _mind_risk(self, now: datetime, values: dict[str, Any]) -> list[Alert]:
         """要小心的事一到就说一声，一天一次，不等模型。"""
-        held = self._risks(now, values)
-        self._risky = {b["name"]: self._risky.get(b["name"], now) for b in held}
         alerts: list[Alert] = []
-        for item in held:
+        for item in self._risks(now, values):
             key = "plan:" + _plan_key(item)  # 模型也拿它当线索的，不再推一遍
-            if key not in self.doc["sent"] and (now - self._risky[item["name"]]).total_seconds() >= HOLD_SEC:
+            if key not in self.doc["sent"] and (now - self._on.get(_plan_key(item), now)).total_seconds() >= HOLD_SEC:
                 alerts += self._remind(f"小心：{item['name']}", item.get("note", ""), item["quote"], [], key, "程序提醒", now, values)
         return alerts
+
+    def _mind_size(self, now: datetime) -> list[Alert]:
+        """上证收盘站满他说的天数，第二天一开盘说一声：总仓位可以加了。"""
+        size, seen, date = self.book.size, self.doc.get("daily") or {}, f"{now:%Y-%m-%d}"
+        if not size or seen.get("stood") != size["days"] or seen["date"] >= date or "仓位" in self.doc["sent"]:
+            return []
+        self.doc["sent"]["仓位"] = _stamp(now)
+        said = "\n".join(f"他的原话（{q['at'][5:]} {q['src']}）：「{q['q']}」" for q in size["quotes"][:2])
+        return self._tell(f"上证连着 {size['days']} 天站上 {size['level']}", f"{self._size_text()}\n{said}\n{CAUTION}", now, "仓位")
 
     # ------------------------------------------------------------ 提醒
 
@@ -577,25 +612,36 @@ class AlangWatch:
             view = self.doc.get("view") or {}
             view = view if view.get("at", "")[:10] == self.doc["date"] else {"t": "等", "buy": "没到", "plans": []}
             self.doc["view"] = {**view, **dict(ai.ACTS[a] for a in acts), "at": _stamp(now), "look": "", "say": text, "miss": "", "cite": [], "odd": [], "doubt": False, "quote": quote}
+        price, score = values.get("t_price"), []  # score 是推送里那几句战绩
         if back:  # 接回就算做完：不记成新的一笔，等着卖的预案也作废
             self.doc["plans"] = [p for p in self.doc["plans"] if p["for"] != "T出"]
-        elif "T进" in acts and values.get("t_price"):
-            low = round(values["t_price"] / (1 + values.get("t_low", 0) / 100), 4)  # 当时的当天最低，止损看它
-            self.doc["ticket"] = {"date": f"{now:%Y-%m-%d}", "at": f"{now:%H:%M}", "slot": _slot(now), "price": values["t_price"], "low": low, "id": entry["id"]}
+            score.append(_result(self.score.finish("卖", now, price) if price else None))
+        elif "T进" in acts and price:
+            low = round(price / (1 + values.get("t_low", 0) / 100), 4)  # 当时的当天最低，止损看它
+            self.doc["ticket"] = {"date": f"{now:%Y-%m-%d}", "at": f"{now:%H:%M}", "slot": _slot(now), "price": price, "low": low, "id": entry["id"]}
             self.doc["sent"].pop("T出", None)
+            score.append(self.score.line("买"))
+            self.score.start("买", now, price)
         elif "T出" in acts:
             self.doc["ticket"], sold = None, ticket
+            score.append(self.score.line("卖") if not ticket else _result(self.score.finish("买", now, price) if price else None))
+            if not ticket and price:
+                self.score.start("卖", now, price)
+        if "加仓" in acts and price:
+            score.append(self.score.line("加"))
+            self.score.start("加", now, price)
         self._mark_t(values)  # 做T到哪一步变了，后面接着判断的都要用新的
         if full:
             return []
-        lines = [text, *(self._buy_points(values, f"{now:%H:%M}") if "加仓" in acts else []), *self._side_notes(alone, acts, values)]
+        buying = [*self._buy_points(values, f"{now:%H:%M}"), f"仓位：{self._size_text()}" if self.book.size else ""] if "加仓" in acts else []
+        lines = [t for t in (text, *buying, *self._side_notes(alone, acts, values), *score) if t]
         if quote:
             lines.append(f"他的原话（{quote['at'][5:16]} {quote['src']}）：「{quote['q']}」")
-        price = [f"{name} {facts.show(facts.METRIC[p], values[p])}（{facts.show(facts.METRIC[c], values[c])}）" for name, p, c in (("170", "t_price", "t_pct"), ("大光", "dg_price", "dg_pct")) if p in values and c in values]
-        lines += ["现在 " + "，".join(price)] if price else []
+        quotes = [f"{name} {facts.show(facts.METRIC[p], values[p])}（{facts.show(facts.METRIC[c], values[c])}）" for name, p, c in (("170", "t_price", "t_pct"), ("大光", "dg_price", "dg_pct")) if p in values and c in values]
+        lines += ["现在 " + "，".join(quotes)] if quotes else []
         alert = Alert(f"[AI阿狼] {head}", "\n".join([*lines, CAUTION]), bool(acts), entry["id"])
         about = {"加仓" if a == "加仓" else "做T" for a in acts}
-        return [self._queue(alert, now, about, price=values.get("t_price"), buy=bool({"T进", "加仓"} & set(acts)), sold=sold)]
+        return [self._queue(alert, now, about, price=price, buy=bool({"T进", "加仓"} & set(acts)), sold=sold)]
 
     # ------------------------------------------------------------ 往手机上推
 
@@ -610,7 +656,9 @@ class AlangWatch:
         """来不及动手的不推了。卖的那条始终没推到手机上，就不算提醒过，那一笔隔天接着盯。"""
         late = [u for u in self.doc["unsent"] if not _worth(u, now)]
         for item in late:
-            self.doc["ticket"] = self.doc["ticket"] or item.get("sold")
+            if (sold := item.get("sold")) and not self.doc["ticket"]:
+                self.doc["ticket"] = sold
+                self.score.reopen(sold["date"], sold["at"])
         self.doc["unsent"] = [u for u in self.doc["unsent"] if u not in late]
         return bool(late)
 
@@ -696,6 +744,7 @@ class AlangWatch:
         self.doc.setdefault("view", None)
         if self.doc["ticket"] and self._passed(self.doc["ticket"]["date"], date) > HOLD_DAYS:
             self.doc["ticket"] = None
+        self.score.new_day(bool(self.doc["ticket"]))
         self._forget()
         self._errors, self._pause = 0, None
         self._save()
@@ -745,6 +794,9 @@ class AlangWatch:
                 "spent": {"calls": self.doc["calls"], "yuan": round(self.doc["yuan"], 2)} if today else {"calls": 0, "yuan": 0.0},
                 "fast": {"name": name_of(fast["base_url"]), "calls": self.doc.get("fast", 0) if today else 0, "why": self._fast_why if usual(ai_cfg) else ""} if fast else None,
                 "past": self.doc["past"][:PAST_DAYS],
+                "size": {"text": self._size_text(), "note": self.book.size["note"], "quotes": self.book.size["quotes"]} if self.book.size else None,
+                "levels": self._levels_out(),
+                "score": self.score.page(self._judged()),
                 "rules": len(self.book.rules),
                 "rules_to": self.book.until,
             }
@@ -796,6 +848,28 @@ class AlangWatch:
         note = " ".join(self._side_notes(self._alone_note(view), [act for act, (k, v) in ai.ACTS.items() if view[k] == v], self.values))
         return {**{k: view[k] for k in ("at", "look", "say", "buy", "miss")}, "t": self._t_word(view), "note": note, "doubt": bool(view.get("doubt")), "quotes": cites, "odd": odd}
 
+    def _size_text(self) -> str:
+        """总仓位放多少：他说的两档，和上证现在站了几天。"""
+        level, days, seen = self.book.size["level"], self.book.size["days"], self.doc.get("daily") or {}
+        stood, reached = seen.get("stood"), seen.get("reached")
+        if stood is not None and stood >= days:
+            return f"上证收盘已经连着 {stood} 天站上 {level}，按他说的，B 反开启了，总仓位可以加到牛市的一半。"
+        rule = f"熊市里，总仓位只放牛市的 1/4；上证收盘连着 {days} 天站上 {level}，才加到一半。"
+        if stood is None:
+            return rule
+        once = f"{_day(reached)}满过 {days} 天，后来又跌回去了，他没说过跌回去怎么办。" if reached else ""
+        return f"{rule}{once}现在 {stood} 天，{_day(seen['date'])}收在 {seen['close']['sh']:.0f}。"
+
+    def _levels_out(self) -> dict[str, Any] | None:
+        """关键价位，和现价比它高还是低；没在看盘就拿最近一次收盘比。"""
+        seen = self.doc.get("daily")
+        if not seen or not self.book.lines:
+            return None
+        price = {k: self.values.get(f"{k}_price") or seen["close"][k] for k in ("t", "sh")}
+        cell = lambda k, at: {"at": at, "gap": round((price[k] / at - 1) * 100, 1)}  # noqa: E731
+        both = {name: {k: seen["levels"][k].get(name) for k in price} for name in seen["levels"]["t"]}
+        return {"date": seen["date"], "rows": [{"name": name, **{k: cell(k, at) for k, at in one.items()}} for name, one in both.items() if all(one.values())], **self.book.lines}
+
     def _plan_out(self, plan: dict[str, Any], clock: str) -> dict[str, Any]:
         return {
             "by": plan["by"],
@@ -820,6 +894,19 @@ class AlangWatch:
 
 def _plan_key(plan: dict[str, Any]) -> str:
     return "&".join(sorted(f"{c['m']}{c['op']}{c['v']}" for c in plan["if"]))
+
+
+def _result(one: dict[str, Any] | None) -> str:
+    """这一笔走完了，赚了多少。"""
+    if not one:
+        return ""
+    first, then = ("卖", "接回") if one["first"] == "卖" else ("买", "卖")
+    day = "" if one["date"] == one["end_date"] else _day(one["date"]) + " "
+    return f"这一笔：{day}{one['at']} {first} {one['price']:.3f}，现在{then} {one['end_price']:.3f}，{alang_score.gain(one):+.2f}%，没算手续费。"
+
+
+def _day(date: str) -> str:
+    return f"{int(date[5:7])}月{int(date[8:10])}日"
 
 
 def _worth(item: dict[str, Any], now: datetime) -> bool:
