@@ -40,7 +40,7 @@
   };
 
   const STATES = [
-    ['做T', 't', { 可以买: 'tag-accent', 可以接回: 'tag-accent', 该卖了: 'tag-warn' }],
+    ['做T', 't', { 可以买: 'tag-accent', 可以接回: 'tag-accent', 该卖了: 'tag-warn', '低位接过的，该卖了': 'tag-warn' }],
     ['买入', 'buy', { 到了: 'tag-accent' }],
   ];
 
@@ -118,6 +118,9 @@
     return parts.length > 0 && h('span', { class: 'wolf-after' }, parts.map((p, i) => [i > 0 && '，', p]));
   }
 
+  /** 没推到手机上的，说清为什么。要动手的里只有「没提醒过买就叫卖」不推。 */
+  const unsent = (r) => (r.lost || r.quiet) && h('span', { class: `tag ${r.lost ? 'tag-warn' : ''}` }, r.lost ? '没推出去' : r.acts.length ? '只在网页说' : '太多了，没推');
+
   const logRow = (r) =>
     h(
       'details',
@@ -126,9 +129,9 @@
         'summary',
         null,
         h('span', null, h('time', { class: 'num' }, r.at), h('b', null, r.head), h('span', { class: 'wolf-do' }, r.text), after(r.after)),
-        h('span', { class: 'sig-end' }, (r.lost || r.quiet) && h('span', { class: `tag ${r.lost ? 'tag-warn' : ''}` }, r.lost ? '没推出去' : '太多了，没推'), icon('down'))
+        h('span', { class: 'sig-end' }, unsent(r), icon('down'))
       ),
-      h('div', { class: 'wolf-more' }, quote(r.quote))
+      h('div', { class: 'wolf-more' }, r.alone && h('p', null, r.alone), quote(r.quote))
     );
 
   // ------------------------------------------------------------ 关键价位、成绩单
@@ -180,7 +183,7 @@
       h('h4', null, '他盯的条件到了，半小时后 170 走对没有'),
       h('p', null, `${s.conds.length} 条里，${better ? `${better} 条比随便挑一刻准` : '没有一条比随便挑一刻明显准'}。下面是对的次数 / 一共几次。`),
       table(['', '试跑', '上线后'], s.conds.map(rate)),
-      h('p', { class: 'note' }, '按提醒那一刻的价格算，没算手续费，每笔当作同样多的钱，合计是一笔一笔加起来。先卖的没等到接回，按当天收盘算；买了没等到卖的，按盯的最后一天收盘算；「买入条件到了」他没说什么时候卖，拿几天是程序定的。'),
+      h('p', { class: 'note' }, '按提醒那一刻的价格算，没算手续费，每笔当作同样多的钱，合计是一笔一笔加起来。先卖的（没提醒过买就叫卖）只在网页说，没等到接回，按当天收盘算；买了没等到卖的，按盯的最后一天收盘算；「买入条件到了」他没说什么时候卖，拿几天是程序定的。'),
       h('p', { class: 'note' }, '试跑是拿以前的 5 分钟行情把程序从头跑一遍，没有问 AI，条件够了就当它同意，和盘中真跑的有出入。'),
     ];
   }
@@ -294,7 +297,7 @@
   };
   on('view', wake);
   document.addEventListener('visibilitychange', wake);
-  App.wolf = { quote, after, table };
+  App.wolf = { quote, after, table, unsent };
   App.views = App.views || {};
   App.views.alang = { title: 'AI 阿狼', needs: [], show: render };
   // 请求没有回音时，上面那条链就断了，靠这里发现停住了、再要一次

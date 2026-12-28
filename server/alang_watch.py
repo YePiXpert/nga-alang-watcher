@@ -5,7 +5,8 @@
 - 说法变成「可以买 / 该卖了 / 买入条件到了」时先让它再看一遍，两次一样、那一刻的盘面也还站得住，才算；
 - 做T的买，程序和模型都同意才叫，他说一天就做一次T，所以一天最多叫一次；做T的卖，他说「果断走」，条件到了就叫；
 - 提醒过买的那一笔由程序记着，盯到提醒卖为止，隔天也接着盯；行情断了盯不了，也要说一声；
-- 当天先叫过卖、后面再叫买的，是接回：接回来这次T就做完了，不当成新买的一笔去盯，当天不再叫卖；
+- 没提醒过买就到了卖点的，只写在网页上，不推手机，也不算做过T：后面到了买点，照样当新买的一笔来叫、来盯；
+- 前几天提醒买的那一笔，今天叫过卖、后面再叫买的，是接回：接回来这次T就做完了，不当成新买的一笔去盯，当天不再叫卖；
 - 大光破前低这种要小心的事，程序看到就说一声，一天一次；他没说过这时候要减 170，所以不叫人减；
 - 每条提醒都记下当时 170 的价格，半小时后和收盘各对一次，页面上看得到对错；每一笔、每个条件的对错另外记在成绩单里，一直留着；
 - 总仓位放多少，按他说的两档：上证收盘站满他说的天数，第二天一开盘说一声；关键价位每天收盘后换新的；
@@ -63,8 +64,9 @@ JUMPS = {"dg_pct": 0.8, "t_pct": 0.6, "vol_gap": 200.0, "sh_pct": 0.4}
 CLUE = "条件到了"
 HEAD = {"T进": "做T：可以买", "T出": "做T：该卖了", "加仓": "买入条件到了"}
 HEAD_ALONE = "做T：低位接过的，该卖了"  # 没提醒过买就说卖，标题里先讲清楚是对谁说的
+LONE = "先卖"  # 没提醒过买的卖，今天写过了；和推到手机上的 T出 分开记
 HEAD_BACK = "做T：卖掉的，可以接回"  # 今天先叫过卖的，再叫买也一样要讲清楚
-NOT_BOUGHT = "程序没有记着要卖的那一笔，这句是说给低位接过的人的。没接过别拿底仓去卖，他说「没有抄底进去的人没有做T的资格」（#160）。"
+NOT_BOUGHT = "程序没有记着要卖的那一笔，这句是说给低位接过的人的，只写在网页上，不推手机。没接过别拿底仓去卖，他说「没有抄底进去的人没有做T的资格」（#160）。"
 UNHEARD = "{} 提醒买的那条没推到手机上，这句是说给低位接过的人的。没接过别拿底仓去卖，他说「没有抄底进去的人没有做T的资格」（#160）。"
 BACK = "今天 {} 提醒过卖，这句是说给那时候卖了的人的：接回来，今天这次T就做完了，不再叫卖，他说「一天就一次」（#1378）。没卖过、这时候新买的，程序不盯，卖点要自己看。"
 CUT = "止损：照他 3月5日说的（旧1104），今天买的，13 个交易日里跌破 {:.3f} 没收回来就走。这是最近 5 天最低再往下 3%，往前找 5 天是程序定的。底仓他不看价格，看份额（#2790）。"
@@ -243,7 +245,8 @@ class AlangWatch:
             if not why:
                 return alerts
             board = facts.describe(tape, values) + "\n\n" + ai.board_text(self.book, values, f"{now:%H:%M}")
-            messages = ai.build_messages(self.book, self.doc["posts"], board, self.doc.get("view"), [e for e in self.doc["log"] if e["price"]][-6:])
+            told = [e for e in self.doc["log"] if e["price"] and not (e["acts"] and e.get("quiet"))]  # 只写在网页上的不算提醒过
+            messages = ai.build_messages(self.book, self.doc["posts"], board, self.doc.get("view"), told[-6:])
             self._asking, self._asked, self._nudge = Answer(now, now, values, list(self.doc["posts"]), board), now, False
             self._basis = (values, self._newest(), len(bursts))
             job = (dict(ai_cfg), messages, self._asking)
@@ -443,7 +446,7 @@ class AlangWatch:
         if self._errors != AWAY_TIMES or self.doc["away"] == f"{now:%Y-%m-%d}":
             return []
         self.doc["away"] = f"{now:%Y-%m-%d}"
-        return self._tell("AI 没在答，判断先停了", f"连着 {self._errors} 次没答上来：{self._why}。程序还在盯条件，做T的卖点到了照样叫；买点要 AI 也同意才叫，这会儿不会叫。", now, "AI")
+        return self._tell("AI 没在答，判断先停了", f"连着 {self._errors} 次没答上来：{self._why}。程序还在盯条件，提醒过买的那一笔，卖点到了照样叫；买点要 AI 也同意才叫，这会儿不会叫。", now, "AI")
 
     def _take_answer(self, now: datetime, values: dict[str, Any]) -> list[Alert]:
         if self._asking and (now - self._asking.asked).total_seconds() > LATE_SEC:
@@ -594,7 +597,15 @@ class AlangWatch:
         if not acts:
             return []
         quote = next((q for q in (ai.quote_of(c, self.book, self.doc["posts"]) for c in view["cite"]) if q), None)
-        return self._remind("，".join(HEAD[a] for a in acts), view["say"], quote, acts, "", "判断变了", now, values)
+        if view["t"] != "该卖了" or self.doc["ticket"]:
+            return self._remind("，".join(HEAD[a] for a in acts), view["say"], quote, acts, "", "判断变了", now, values)
+        if "T出" in acts:  # 没提醒过买的，只写在网页上
+            self._remind(HEAD["T出"], view["say"], quote, ["T出"], "", "判断变了", now, values)
+        if "加仓" not in acts:
+            return []
+        names = ai.points(self.book, values, f"{now:%H:%M}", "buy")  # 买入条件也到着的照推，只是它那句话里带着卖，不能用
+        quote = next((b["quote"] for b in self.book.board if b["name"] in names), None)
+        return self._remind(HEAD["加仓"], ai.standing({**view, "t": "等"}), quote, ["加仓"], "", "判断变了", now, values)
 
     def _heard(self, plan: dict[str, Any], now: datetime) -> bool:
         """刚提醒过的预案里，已经有这里面的某个条件。"""
@@ -606,15 +617,17 @@ class AlangWatch:
         return bool(last and (now - _time(last)).total_seconds() < AGAIN_MIN * 60)
 
     def _remind(self, head: str, text: str, quote: dict[str, str] | None, acts: list[str], key: str, kind: str, now: datetime, values: dict[str, Any]) -> list[Alert]:
-        if all(self._told(k, now) for k in (acts or [key])):  # 要动手的看这个动作叫过没有，换个条件又到了也是同一件事
-            return []
         ticket, sold = self.doc["ticket"], None
+        lone = "T出" in acts and not ticket  # 没提醒过买的卖：只写在网页上，一天写一次
+        told = LONE in self.doc["sent"] if lone else all(self._told(k, now) for k in (acts or [key]))  # 要动手的看这个动作叫过没有，换个条件又到了也是同一件事
+        if told:
+            return []
         back = self._sold_at(values) if "T进" in acts else ""  # 今天先卖后买的，是接回
         alone = BACK.format(back) if back else "" if "T出" not in acts else NOT_BOUGHT if not ticket else UNHEARD.format(ticket["at"]) if ticket.get("lost") else ""
         head = head.replace(HEAD["T进"], HEAD_BACK).replace(HEAD["T出"], HEAD_ALONE) if alone else head
         full = kind == CLUE and not acts and sum(e["kind"] == CLUE and not e["acts"] for e in self.doc["log"]) >= MAX_ALERTS
-        self.doc["sent"].update({k: _stamp(now) for k in (*acts, key) if k})
-        entry = {"id": self._id(now), "at": f"{now:%H:%M}", "kind": kind, "head": head, "text": text, "quote": quote, "acts": acts, "price": values.get("t_price"), "slot": _slot(now), "after": {}, "alone": alone, "quiet": full}
+        self.doc["sent"].update({k: _stamp(now) for k in (*([LONE] if lone else acts), key) if k})
+        entry = {"id": self._id(now), "at": f"{now:%H:%M}", "kind": kind, "head": head, "text": text, "quote": quote, "acts": acts, "price": values.get("t_price"), "slot": _slot(now), "after": {}, "alone": alone, "quiet": full or lone}
         self.doc["log"] = [*self.doc["log"], entry][-LOG_MAX:]
         if acts and kind != "判断变了":  # 程序自己叫的，页面上的判断也跟着换，不然和推送说的对不上
             view = self.doc.get("view") or {}
@@ -628,18 +641,22 @@ class AlangWatch:
             low = round(price / (1 + values.get("t_low", 0) / 100), 4)  # 当时的当天最低，止损看它
             self.doc["ticket"] = {"date": f"{now:%Y-%m-%d}", "at": f"{now:%H:%M}", "slot": _slot(now), "price": price, "low": low, "id": entry["id"]}
             self.doc["sent"].pop("T出", None)
+            if LONE in self.doc["sent"]:  # 网页上写过的那次卖，在成绩单里到这一刻接回
+                self.score.finish("卖", now, price)
             score.append(self.score.line("买"))
             self.score.start("买", now, price)
+        elif lone:
+            if price:
+                self.score.start("卖", now, price)
         elif "T出" in acts:
             self.doc["ticket"], sold = None, ticket
-            score.append(self.score.line("卖") if not ticket else _result(self.score.finish("买", now, price) if price else None))
-            if not ticket and price:
-                self.score.start("卖", now, price)
+            score.append(_result(self.score.finish("买", now, price) if price else None))
         if "加仓" in acts and price:
             score.append(self.score.line("加"))
             self.score.start("加", now, price)
         self._mark_t(values)  # 做T到哪一步变了，后面接着判断的都要用新的
-        if full:
+        if full or lone:
+            self._save()
             return []
         buying = [*self._buy_points(values, f"{now:%H:%M}"), CUT.format(self._stop) if self._stop else "", f"仓位：{self._size_text()}" if self.book.size else ""] if "加仓" in acts else []
         leave = self._exit_text(self.doc["ticket"]) if "T进" in acts and not back and price else ""
@@ -863,8 +880,8 @@ class AlangWatch:
         return next((e["alone"] for e in reversed(self.doc.get("log", [])) if act in e["acts"]), "")
 
     def _t_word(self, view: dict[str, Any]) -> str:
-        if view["t"] == "可以买" and self._alone_note(view):
-            return "可以接回"
+        if view["t"] in ("可以买", "该卖了") and self._alone_note(view):
+            return "可以接回" if view["t"] == "可以买" else "低位接过的，该卖了"
         return "等" if view["t"] == "拿着" and not self.doc["ticket"] else view["t"]  # 程序刚提醒过卖，模型还没重看
 
     def _view_out(self, view: dict[str, Any]) -> dict[str, Any]:

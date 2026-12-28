@@ -213,7 +213,7 @@
     const c = m.call;
     return [
       title(m, `AI 提醒「${c.head}」`),
-      h('p', null, c.text, (c.lost || c.quiet) && h('span', { class: `tag ${c.lost ? 'tag-warn' : ''}` }, c.lost ? '没推出去' : '太多了，没推')),
+      h('p', null, c.text, App.wolf.unsent(c)),
       App.wolf.after(c.after),
       App.wolf.quote(c.quote),
     ];
