@@ -16,7 +16,6 @@ import json
 import math
 import statistics
 from typing import Any, Iterable
-from urllib import request as urllib_request
 
 from core import market_data, strategy
 
@@ -137,9 +136,7 @@ def clock_of(slot: int) -> str:
 
 
 def _json(url: str, timeout: float) -> dict[str, Any]:
-    req = urllib_request.Request(url, headers={"User-Agent": market_data._DEFAULT_UA, "Referer": "https://gu.qq.com/"})
-    with urllib_request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read())
+    return json.loads(market_data.fetch_bytes(url, timeout))
 
 
 def fetch_days(code: str, timeout: float = 6.0) -> list[Day]:

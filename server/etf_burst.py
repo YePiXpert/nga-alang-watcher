@@ -12,7 +12,6 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-import gzip
 import json
 import logging
 import math
@@ -21,7 +20,6 @@ import statistics
 import threading
 import time
 from typing import Any, Iterable
-from urllib import request as urllib_request
 
 from core import market_data
 
@@ -115,10 +113,7 @@ def _trading_second(now: datetime) -> int:
 
 
 def _get(url: str) -> bytes:
-    headers = {"User-Agent": market_data._DEFAULT_UA, "Referer": "https://gu.qq.com/", "Accept-Encoding": "gzip"}
-    with urllib_request.urlopen(urllib_request.Request(url, headers=headers), timeout=TIMEOUT_SEC) as resp:
-        raw = resp.read()
-        return gzip.decompress(raw) if resp.headers.get("Content-Encoding") == "gzip" else raw
+    return market_data.fetch_bytes(url, TIMEOUT_SEC)
 
 
 def fetch_days(code: str) -> list[tuple[str, Minutes, float]]:

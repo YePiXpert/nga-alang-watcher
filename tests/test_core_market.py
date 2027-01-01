@@ -1,7 +1,11 @@
+import gzip
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sys
+import threading
 import unittest
 from unittest import mock
 
@@ -163,6 +167,65 @@ class TestCoreMarketData(unittest.TestCase):
         # 拆股前历史使用 qfq（1.193 而非 3.579），最新日保留不复权 3 位小数（0.754 而非 0.75）
         self.assertEqual(rows[0][2], "1.193")
         self.assertEqual(rows[-1][2], "0.754")
+
+
+class TestFetchBytes(unittest.TestCase):
+    def setUp(self) -> None:
+        self.connections = 0
+        self.asked: list[tuple[str, str]] = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def setup(self) -> None:
+                outer.connections += 1
+                super().setup()
+
+            def do_GET(self) -> None:
+                outer.asked.append((self.path, self.headers.get("Accept-Encoding", "")))
+                body = self.path.encode() * 40
+                self.send_response(404 if "missing" in self.path else 200)
+                if "zip" in self.path:
+                    body = gzip.compress(body)
+                    self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.close_connection = "drop" in self.path  # 不打招呼就断开
+
+            def log_message(self, *args) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.host = f"127.0.0.1:{server.server_port}"
+        for patcher in (
+            mock.patch.object(market_data.http.client, "HTTPSConnection", http.client.HTTPConnection),
+            mock.patch.object(market_data.urllib_request, "getproxies", return_value={}),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(lambda: market_data._URL_CLIENTS.pop(self.host)._close_conn())
+
+    def get(self, path: str) -> bytes:
+        return market_data.fetch_bytes(f"https://{self.host}{path}", timeout=5)
+
+    def test_one_handshake_for_many_requests(self) -> None:
+        for path in ("/zip?code=a", "/zip?code=b", "/plain"):
+            self.assertEqual(self.get(path), path.encode() * 40)
+        self.assertEqual(self.asked, [(p, "gzip") for p in ("/zip?code=a", "/zip?code=b", "/plain")])
+        self.assertEqual(self.connections, 1)
+
+    def test_reconnects_when_the_server_hung_up(self) -> None:
+        self.assertEqual([self.get(p) for p in ("/drop", "/zip")], [b"/drop" * 40, b"/zip" * 40])
+        self.assertEqual(self.connections, 2)
+
+    def test_an_error_page_is_an_error(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "404"):
+            self.get("/missing")
 
 
 if __name__ == "__main__":

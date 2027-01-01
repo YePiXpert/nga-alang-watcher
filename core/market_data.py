@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
 import math
@@ -12,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from urllib import request as urllib_request
+from urllib.parse import urlsplit
 
 BEIJING_TZ = timezone(timedelta(hours=8))
 SLOT_LUNCH = 120
@@ -61,6 +63,10 @@ class _KeepAliveHostClient:
                 pass
             self._local.conn = None
 
+    @staticmethod
+    def _unpack(resp: Any, data: bytes, compressed: bool) -> bytes:
+        return gzip.decompress(data) if compressed and resp.headers.get("Content-Encoding") == "gzip" else data
+
     def _has_https_proxy(self) -> bool:
         try:
             proxies = urllib_request.getproxies()
@@ -68,12 +74,14 @@ class _KeepAliveHostClient:
             return False
         return bool(proxies.get("https") or proxies.get("all"))
 
-    def get_bytes(self, path: str, timeout: float = 3.5) -> bytes:
+    def get_bytes(self, path: str, timeout: float = 3.5, compressed: bool = False) -> bytes:
         headers = {
             "User-Agent": _DEFAULT_UA,
             "Referer": self._referer,
             "Connection": "keep-alive",
         }
+        if compressed:
+            headers["Accept-Encoding"] = "gzip"
         if self._has_https_proxy():
             req = urllib_request.Request(
                 f"https://{self._host}{path}",
@@ -81,7 +89,7 @@ class _KeepAliveHostClient:
                 method="GET",
             )
             with urllib_request.urlopen(req, timeout=timeout) as resp:
-                return resp.read()
+                return self._unpack(resp, resp.read(), compressed)
 
         last_exc: Optional[Exception] = None
         for attempt in range(2):
@@ -102,7 +110,7 @@ class _KeepAliveHostClient:
                     if resp.status >= 500:
                         self._close_conn()
                     raise _HttpStatusError(resp.status)
-                return data
+                return self._unpack(resp, data, compressed)
             except _HttpStatusError:
                 raise
             except (http.client.HTTPException, OSError) as exc:
@@ -120,6 +128,18 @@ _SINA_CLIENT = _KeepAliveHostClient("hq.sinajs.cn", "https://finance.sina.com.cn
 _IFZQ_CLIENT = _KeepAliveHostClient("ifzq.gtimg.cn", "https://gu.qq.com/")
 _QQ_PROXY_CLIENT = _KeepAliveHostClient("proxy.finance.qq.com", "https://gu.qq.com/")
 _SEARCH_CLIENT = _KeepAliveHostClient("smartbox.gtimg.cn", "https://gu.qq.com/")
+
+_URL_CLIENTS_LOCK = threading.Lock()
+_URL_CLIENTS: Dict[str, _KeepAliveHostClient] = {"ifzq.gtimg.cn": _IFZQ_CLIENT}
+
+
+def fetch_bytes(url: str, timeout: float = 6.0) -> bytes:
+    """取一个腾讯行情网址，压缩着传。同一个线程接连取同一家只握一次手：离国内远的机器，握一次手就要一秒。"""
+    parts = urlsplit(url)
+    with _URL_CLIENTS_LOCK:
+        client = _URL_CLIENTS.setdefault(parts.netloc, _KeepAliveHostClient(parts.netloc, "https://gu.qq.com/"))
+    return client.get_bytes(f"{parts.path}?{parts.query}" if parts.query else parts.path, timeout=timeout, compressed=True)
+
 
 # 短周期负缓存：避免自选里有退市/无效代码时每 2 秒触发一次新浪兜底请求
 _MISSING_QUOTE_LOCK = threading.Lock()
