@@ -396,6 +396,11 @@ class TestManager(unittest.TestCase):
             self.manager._check_bursts(at(clock, day))
         self.assertEqual((self.looked, self.sent), ([], []))
 
+    def test_rests_on_a_holiday(self) -> None:
+        with patch.object(market_data, "is_market_holiday", return_value=True):
+            self.manager._check_bursts(at("14:17:05"))
+        self.assertEqual((self.looked, self.sent), ([], []))
+
     def test_the_switch_on_the_page(self) -> None:
         self.assertTrue(self.manager.get_index_board()["bursts"]["push"], "没设置过就是开着")
         self.assertEqual(self.looked, ["page"])

@@ -2434,7 +2434,7 @@ def check_nightly_review_once(
     notify_fn: Callable[..., list[str]] | None = None,
     snapshot_path: Path | None = None,
 ) -> dict[str, Any] | None:
-    """检查并按需执行盘后深度复盘（工作日 nightly_review_time 起 90 分钟窗口内自动触发一次，按日去重）。"""
+    """检查并按需执行盘后深度复盘（交易日 nightly_review_time 起 90 分钟窗口内自动触发一次，按日去重）。"""
     ai_cfg = cfg.get("ai") or {}
     if not str(ai_cfg.get("api_key", "")).strip():
         return None
@@ -2458,6 +2458,11 @@ def check_nightly_review_once(
         if not is_nightly_review_window(now_bj, target_t, window_minutes=90):
             return None
         if s_state.get("nightly_review_date") == today_str:
+            return None
+        if market_data.is_market_holiday(now_bj):
+            if s_state.get("nightly_holiday_date") != today_str:
+                s_state["nightly_holiday_date"] = today_str
+                logger.info("今天 %s 休市，不写晚间复盘。", today_str)
             return None
 
     work_snap = dict(snapshot or {})

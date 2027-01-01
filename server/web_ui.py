@@ -1023,7 +1023,7 @@ class MonitorManager:
         now = now or datetime.now(watcher.BEIJING_TZ)
         with self._lock:
             push = etf_burst.push_on(self.cfg)
-        if not push or not market_data.is_continuous_trading(now):
+        if not push or not market_data.is_continuous_trading(now) or market_data.is_market_holiday(now):
             return
         self.burst_watch.update(now)
         board = self.burst_watch.payload(now)

@@ -421,6 +421,31 @@ class TestSentinel(unittest.TestCase):
                 # 同晚第二次不重复触发
                 self.assertIsNone(sentinel.check_nightly_review_once(cfg, state, snap, rec_path, crowd_path, rev_path, logger, now_ts=_bj(2026, 12, 16, 20, 55).timestamp(), notify_fn=fake_notify))
 
+    def test_nightly_review_rests_on_a_holiday(self) -> None:
+        logger = watcher.setup_logging()
+        cfg = {"ai": {"api_key": "k"}, "sentinel": {"nightly_review_push": False}}
+        review = {"content": "剧本", "model": "m", "days": 5, "alang_count": 0, "holdings_summary": "空仓"}
+        state: dict = {}
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.object(sentinel.market_data, "is_market_holiday", return_value=True),
+            patch.object(sentinel, "generate_nightly_review", return_value=review) as write,
+        ):
+            base = Path(td)
+
+            def check(minute: int, **extra):  # noqa: ANN003
+                return sentinel.check_nightly_review_once(
+                    cfg, state, {"sentiment": {"summary": "有了"}}, base / "recent.jsonl", base / "crowd.jsonl", base / "review.json", logger,
+                    now_ts=_bj(2026, 12, 16, 20, minute).timestamp(), **extra,
+                )
+
+            with self.assertLogs(logger, "INFO") as seen:
+                self.assertEqual([check(35), check(45)], [None, None])
+            self.assertEqual(len(seen.output), 1, "一天只记一行")
+            write.assert_not_called()
+            self.assertNotIn("nightly_review_date", state["sentinel"])
+            self.assertEqual(check(50, force=True), review, "手动生成照旧")
+
     def test_nightly_review_quotes_only_his_own_words(self) -> None:
         logger = watcher.setup_logging()
         cfg = watcher.default_config()

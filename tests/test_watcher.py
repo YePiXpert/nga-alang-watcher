@@ -175,6 +175,40 @@ class TestNgaWatcher(unittest.TestCase):
         # 2026-12-05 为周六
         self.assertFalse(watcher.is_a_share_trading_time(datetime(2026, 12, 5, 10, 0, tzinfo=watcher.BEIJING_TZ)))
 
+    def test_a_holiday_is_watched_like_a_weekend(self) -> None:
+        trading_dt = datetime(2026, 12, 4, 14, 15, tzinfo=watcher.BEIJING_TZ)
+        with patch.object(watcher.core_market_data, "is_market_holiday", return_value=True) as asked:
+            self.assertFalse(watcher.is_a_share_trading_time(trading_dt))
+            self.assertTrue(300 <= watcher.compute_next_sleep_seconds(watcher.default_config(), trading_dt) <= 600)
+            asked.reset_mock()
+            self.assertFalse(watcher.is_a_share_trading_time(trading_dt.replace(hour=20)))
+            asked.assert_not_called()
+
+    def test_no_digest_on_a_holiday(self) -> None:
+        cfg = watcher.default_config()
+        cfg["notify"] = {"windows_toast": False}
+        cfg["features"]["attach_market_quote"] = False
+        cfg["crowd"]["digest_times"] = ["10:30"]
+        post = watcher.NgaPost(
+            tid=47288722, pid=1000, lou=156800, author_id=11111, author_name="路人甲",
+            post_date="2026-12-10 09:58", timestamp=1000, raw_content="缩量阴跌", body_text="缩量阴跌不敢买半导体",
+            score=2, category="盘面", url="https://bbs.nga.cn/read.php?tid=47288722&pid=1000&to=1",
+        )
+        for holiday, pushes in ((True, 0), (False, 1)):
+            with (
+                self.subTest(holiday=holiday),
+                tempfile.TemporaryDirectory() as tmpdir,
+                patch.object(watcher.core_market_data, "is_market_holiday", return_value=holiday),
+                patch.object(watcher, "fetch_full_thread_recent", return_value=(7842, [post])),
+                patch.object(watcher, "send_notifications", return_value=["bark"]) as send,
+            ):
+                state = watcher.load_state(Path(tmpdir) / "state.json")
+                for clock in ((10, 0), (10, 32)):  # 头一次只建基线
+                    now_ts = datetime(2026, 12, 10, *clock, tzinfo=watcher.BEIJING_TZ).timestamp()
+                    watcher.check_crowd_once(cfg, state, Path(tmpdir) / "crowd_posts.jsonl", watcher.setup_logging(), now_ts=now_ts)
+                self.assertEqual(send.call_count, pushes)
+                self.assertEqual(state["crowd_sent_digests"], ["2026-12-10 10:30"] * pushes)
+
     def test_check_once_baseline_cross_page_and_mute_chat(self) -> None:
         logger = watcher.setup_logging()
         cfg = {

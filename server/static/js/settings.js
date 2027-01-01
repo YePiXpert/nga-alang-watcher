@@ -96,7 +96,7 @@
       groups: [
         {
           title: '晚间复盘',
-          rows: [sw(S, 'nightly_review_enabled', '工作日自动生成'), sw(S, 'nightly_review_push', '完成后推送到手机')],
+          rows: [sw(S, 'nightly_review_enabled', '交易日自动生成'), sw(S, 'nightly_review_push', '完成后推送到手机')],
           fields: [
             f(S, 'nightly_review_time', '生成时间', { type: 'time' }),
             n(S, 'nightly_review_days', '回看发言天数', { unit: '天', int: true, min: 1, max: 14 }),
@@ -105,7 +105,7 @@
         },
         {
           title: '双跌停筛选',
-          rows: [sw(S, 'screener_enabled', '工作日自动筛选'), sw(S, 'screener_push', '完成后推送到手机')],
+          rows: [sw(S, 'screener_enabled', '交易日自动筛选'), sw(S, 'screener_push', '完成后推送到手机')],
           fields: [f(S, 'screener_time', '筛选时间', { type: 'time' })],
         },
       ],

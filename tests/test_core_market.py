@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sys
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -167,6 +168,79 @@ class TestCoreMarketData(unittest.TestCase):
         # 拆股前历史使用 qfq（1.193 而非 3.579），最新日保留不复权 3 位小数（0.754 而非 0.75）
         self.assertEqual(rows[0][2], "1.193")
         self.assertEqual(rows[-1][2], "0.754")
+
+
+class TestMarketHoliday(unittest.TestCase):
+    """休市日看行情停在哪天。两家行情源和今天的日期都是假的，不联网。"""
+
+    HOLIDAY, TRADING = "2027-01-01", "2027-01-04"
+
+    def setUp(self) -> None:
+        self.asked: list[str] = []
+        self.stuck: dict[str, str] = {}  # 行情源 → 停在哪天；没写的就是取不到
+        self.today = self.HOLIDAY
+        market_data._HOLIDAY.update(day="", closed=None, again=0.0)
+        self.addCleanup(market_data._HOLIDAY.update, day="", closed=None, again=0.0)
+        for name, fake in (
+            ("_today", lambda: self.today),
+            ("fetch_quotes_tencent", lambda codes, timeout=0: self._quotes("腾讯")),
+            ("fetch_quotes_sina", lambda codes, timeout=0: self._quotes("新浪")),
+        ):
+            patcher = mock.patch.object(market_data, name, fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _quotes(self, source: str) -> dict:
+        self.asked.append(source)
+        if source not in self.stuck:
+            raise OSError("断网")
+        return {"sh000001": SimpleNamespace(date=self.stuck[source])}
+
+    def closed(self, clock: str = "10:00", day: str = "") -> bool:
+        return market_data.is_market_holiday(datetime.fromisoformat(f"{day or self.today} {clock}").replace(tzinfo=BEIJING_TZ))
+
+    def test_a_trading_day_is_asked_about_once(self) -> None:
+        self.today = self.TRADING
+        self.stuck = {"腾讯": self.TRADING}
+        self.assertEqual([self.closed(c) for c in ("09:35", "10:00", "14:30", "20:30")], [False] * 4)
+        self.assertEqual(self.asked, ["腾讯"])
+
+    def test_a_holiday_takes_both_sources_and_is_checked_again(self) -> None:
+        self.stuck = {"腾讯": "2026-12-31", "新浪": "2026-12-31"}
+        self.assertEqual([self.closed(), self.closed("20:30")], [True, True])
+        self.assertEqual(self.asked, ["腾讯", "新浪"], "十分钟内不重复问")
+        market_data._HOLIDAY["again"] = 0.0
+        self.stuck["新浪"] = self.today
+        self.assertFalse(self.closed(), "后来发现开市了，就改过来")
+
+    def test_unsure_counts_as_open(self) -> None:
+        for stuck in ({}, {"腾讯": "2026-12-31"}, {"新浪": "2026-12-31"}, {"腾讯": "2026-12-31", "新浪": self.HOLIDAY}, {"腾讯": "", "新浪": "2026-12-31"}, {"腾讯": "0000-00-00", "新浪": "0000-00-00"}):
+            market_data._HOLIDAY.update(day="", closed=None, again=0.0)
+            self.stuck = stuck
+            with self.subTest(stuck=stuck):
+                self.assertFalse(self.closed())
+
+    def test_a_failed_recheck_does_not_change_the_answer(self) -> None:
+        self.stuck = {"腾讯": "2026-12-31", "新浪": "2026-12-31"}
+        self.assertTrue(self.closed())
+        market_data._HOLIDAY["again"] = 0.0
+        self.stuck = {}
+        self.assertTrue(self.closed())
+
+    def test_a_new_day_starts_over(self) -> None:
+        self.stuck = {"腾讯": "2026-12-31", "新浪": "2026-12-31"}
+        self.assertTrue(self.closed())
+        self.today = self.TRADING
+        self.stuck = {"腾讯": self.TRADING}
+        self.assertFalse(self.closed())
+
+    def test_does_not_ask_when_quotes_cannot_tell(self) -> None:
+        self.stuck = {"腾讯": "2026-12-31", "新浪": "2026-12-31"}
+        self.assertFalse(self.closed("09:34"), "刚开盘，行情源可能还没换日期")
+        self.assertFalse(self.closed(day="2026-12-25"), "问的不是今天")
+        self.today = "2027-01-02"
+        self.assertFalse(self.closed(), "周末由各处自己判断")
+        self.assertEqual(self.asked, [])
 
 
 class TestFetchBytes(unittest.TestCase):

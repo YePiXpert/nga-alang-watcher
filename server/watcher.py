@@ -1889,13 +1889,13 @@ class FailureTracker:
 
 
 def is_a_share_trading_time(now_bj: datetime) -> bool:
-    """判断是否处于 A 股交易高频监控窗口（周一至周五 09:15-11:35 / 12:55-15:30）。"""
+    """判断是否处于 A 股交易高频监控窗口（交易日 09:15-11:35 / 12:55-15:30，节假日休市不算）。"""
     if now_bj.weekday() >= 5:
         return False
     t = now_bj.time()
     morning = dt_time(9, 15) <= t <= dt_time(11, 35)
     afternoon = dt_time(12, 55) <= t <= dt_time(15, 30)
-    return morning or afternoon
+    return (morning or afternoon) and not core_market_data.is_market_holiday(now_bj)
 
 
 def is_burst_mode_active(
@@ -2615,7 +2615,7 @@ def check_crowd_once(
     state["crowd_pushed_hot_pids"] = sorted(pushed_hot)
 
     # 3) 交易日定时全楼观察简报（默认 10:30 / 11:32 / 14:40 / 15:08，开启 AI 时优先用 AI 总结并可无缝降级）
-    if bool(crowd_cfg.get("digest_enabled", True)) and now_bj.weekday() < 5:
+    if bool(crowd_cfg.get("digest_enabled", True)) and now_bj.weekday() < 5 and not core_market_data.is_market_holiday(now_bj):
         sent_digests = list(state.get("crowd_sent_digests") or [])
         today_str = now_bj.strftime("%Y-%m-%d")
         now_min = now_bj.hour * 60 + now_bj.minute

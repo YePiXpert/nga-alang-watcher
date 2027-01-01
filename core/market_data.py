@@ -300,6 +300,51 @@ def should_poll_quotes_fast(now: Optional[datetime] = None) -> bool:
     return (91500 <= hms <= 113030) or (125955 <= hms <= 150030)
 
 
+_HOLIDAY_RECHECK_SEC = 600.0  # 认定休市以后，隔这么久再核对一次
+_HOLIDAY_RETRY_SEC = 60.0  # 行情没取全，隔这么久再问
+_HOLIDAY_LOCK = threading.Lock()
+_HOLIDAY: Dict[str, Any] = {"day": "", "closed": None, "again": 0.0}  # closed：None 还不知道，False 开市，True 休市
+
+
+def _today() -> str:
+    return datetime.now(BEIJING_TZ).strftime("%Y-%m-%d")
+
+
+def _index_day(fetch: Callable[..., Dict[str, "Quote"]]) -> str:
+    """这家行情源的上证指数停在哪天；没取到、日期不像话都返回空串。"""
+    try:
+        quote = fetch(["sh000001"], timeout=3.5).get("sh000001")
+    except Exception:
+        return ""
+    return quote.date if quote and re.fullmatch(r"20\d\d-\d\d-\d\d", quote.date) else ""
+
+
+def is_market_holiday(now: Optional[datetime] = None) -> bool:
+    """今天是不是工作日里的休市日（元旦、春节这类）。看上证指数的行情停在哪天，不用每年维护日历。
+
+    两家行情源都还停在以前才算休市。拿不准就当开市，宁可多推也不漏推：09:35 以前、行情没取全、
+    问的不是今天（行情只答得出今天），都返回 False。周末也返回 False，由各处自己判断。
+    """
+    dt = _to_beijing_dt(now)
+    day = dt.strftime("%Y-%m-%d")
+    if dt.weekday() >= 5 or dt.hour * 100 + dt.minute < 935 or day != _today():
+        return False
+    with _HOLIDAY_LOCK:
+        if _HOLIDAY["day"] != day:
+            _HOLIDAY.update(day=day, closed=None, again=0.0)
+        if _HOLIDAY["closed"] is not False and time.monotonic() >= _HOLIDAY["again"]:
+            days = [_index_day(fetch_quotes_tencent)]
+            if days[0] < day:
+                days.append(_index_day(fetch_quotes_sina))
+            if max(days) >= day:
+                _HOLIDAY["closed"] = False  # 开市了，当天不用再问
+            elif all(days):
+                _HOLIDAY.update(closed=True, again=time.monotonic() + _HOLIDAY_RECHECK_SEC)
+            else:
+                _HOLIDAY["again"] = time.monotonic() + _HOLIDAY_RETRY_SEC  # 原来怎么认定的，先不变
+        return bool(_HOLIDAY["closed"])
+
+
 def _safe_float(val: str, default: float = 0.0) -> float:
     try:
         v = float(val)

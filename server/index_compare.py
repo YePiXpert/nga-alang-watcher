@@ -190,6 +190,8 @@ class IndexBoard:
         codes, base = conf["codes"], conf["base"]
         status, _ = market_data.get_market_status()
         live = market_data.should_poll_quotes_fast()
+        if market_data.is_market_holiday():
+            status, live = "休市", False
         groups = (
             (self._main, [c for c in codes if not c.startswith(CSI)]),
             (self._csi, [c for c in codes if c.startswith(CSI)]),

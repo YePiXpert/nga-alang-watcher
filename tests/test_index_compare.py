@@ -118,10 +118,10 @@ class TestBoard(unittest.TestCase):
             return {}, "超时"
         return {c: quote(c, -0.5) for c in codes}, None
 
-    def payload(self, conf=None, live=True, csi=None):  # noqa: ANN001
+    def payload(self, conf=None, live=True, csi=None, holiday=False):  # noqa: ANN001
         with patch.object(market_data, "fetch_quotes", side_effect=self._main), patch.object(
             market_data, "should_poll_quotes_fast", return_value=live
-        ), patch.object(ic, "_csindex", side_effect=csi or self._csi):
+        ), patch.object(market_data, "is_market_holiday", return_value=holiday), patch.object(ic, "_csindex", side_effect=csi or self._csi):
             return self.board.payload(conf or self.CONF)
 
     @staticmethod
@@ -137,6 +137,10 @@ class TestBoard(unittest.TestCase):
         self.assertEqual(self.main_calls, 1)
         self.payload({"codes": ["sh000300", "sh000688"], "base": "sh000300"})
         self.assertEqual(self.main_calls, 2, "名单里多了新的就要重取")
+
+    def test_a_holiday_is_called_closed(self) -> None:
+        got = self.payload(holiday=True)
+        self.assertEqual((got["status"], got["live"]), ("休市", False))
 
     def test_keeps_old_numbers_and_says_so(self) -> None:
         self.payload()
