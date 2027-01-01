@@ -2209,17 +2209,26 @@ def generate_ai_alert_brief(
         f"当前盘面与持仓快照：\n{ctx}\n\n"
         f"阿狼近期关键发言：\n" + ("\n".join(alang_lines) if alang_lines else "（暂无）")
     )
-    timeout_sec = min(20, max(10, int(ai_cfg.get("timeout_sec", 45) or 45)))
+    timeout_sec = min(30, max(15, int(ai_cfg.get("timeout_sec", 45) or 45)))
+    max_tokens = max(4096, int(ai_cfg.get("max_tokens", 4096) or 4096))
     try:
-        txt, _, _ = _call_chat_completion(
+        txt, finish_reason, r_tokens = _call_chat_completion(
             endpoint,
             api_key,
             model,
             [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}],
             temperature=0.25,
-            max_tokens=1024,
+            max_tokens=max_tokens,
             timeout_sec=timeout_sec,
         )
+        if not txt:
+            logger.warning(
+                "盘面哨兵 AI 实时研判返回正文为空（%s, finish_reason=%s, reasoning_tokens=%s）",
+                model,
+                finish_reason,
+                r_tokens,
+            )
+            return ""
         return txt[:300]
     except Exception as exc:
         logger.warning("盘面哨兵 AI 实时研判失败（已降级为纯规则推送）：%s", exc)
@@ -2287,9 +2296,10 @@ def ask_sentinel_ai(
     user_parts.append("</untrusted_forum_posts>")
     user_parts.append(f"\n【用户提问】\n{q_clean}")
 
-    timeout_sec = max(30, int(ai_cfg.get("timeout_sec", 45) or 45))
+    timeout_sec = max(45, int(ai_cfg.get("timeout_sec", 45) or 45))
+    max_tokens = max(8192, int(ai_cfg.get("max_tokens", 4096) or 4096))
     try:
-        txt, _, _ = _call_chat_completion(
+        txt, finish_reason, r_tokens = _call_chat_completion(
             endpoint,
             api_key,
             model,
@@ -2298,10 +2308,16 @@ def ask_sentinel_ai(
                 {"role": "user", "content": "\n".join(user_parts)},
             ],
             temperature=0.25,
-            max_tokens=2048,
+            max_tokens=max_tokens,
             timeout_sec=timeout_sec,
         )
         if not txt:
+            logger.warning(
+                "实时问答 AI 返回正文为空（%s, finish_reason=%s, reasoning_tokens=%s）",
+                model,
+                finish_reason,
+                r_tokens,
+            )
             return None
         return {
             "question": q_clean,
